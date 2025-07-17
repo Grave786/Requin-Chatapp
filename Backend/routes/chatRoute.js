@@ -1,0 +1,11 @@
+const express = require("express")
+const { createGroup, getAllChats, rename, removeGroup, exitGroup, removeParticipant, addMemberToGroup } = require("../controllers/chatController")
+const router = express.Router()
+router.post("/create",createGroup)
+router.get("/allChats/:id",getAllChats)
+router.put("/rename/:id",rename)
+router.put("/removeGroup",removeGroup)
+router.put("/exitGroup",exitGroup)
+router.post("/removeParticipant",removeParticipant)
+router.put("/addMemberToGroup",addMemberToGroup)
+module.exports = router
