@@ -39,4 +39,9 @@ const chatSchema = new mongoose.Schema({
     timestamps: true
 });
 
-module.exports = mongoose.model("Chat", chatSchema);
+const { getChatDB } = require("../config/db");
+chatSchema.index({ "users.userId": 1, updatedAt: -1 });
+chatSchema.index({ "users.userId": 1, createdAt: -1 });
+const chatDB = getChatDB();
+
+module.exports = chatDB.models.Chat || chatDB.model("Chat", chatSchema);

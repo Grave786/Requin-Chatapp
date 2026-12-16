@@ -1,4 +1,5 @@
 const Notes = require("../models/notesModel");
+const { hydrateDocsWithHrmsUsers } = require("../utils/hrmsIdentityResolver");
 const AWS = require("aws-sdk");
 const s3 = new AWS.S3({
   endpoint: "https://nyc3.digitaloceanspaces.com",
@@ -36,8 +37,8 @@ const addNote = async (req, res, next) => {
 
     const savedNote = await notes.save();
 
-    // Populate the user details in the saved note
-    const populatedNote = await Notes.findById(savedNote._id).populate("user");
+    // Hydrate user details from HRMS
+    const [populatedNote] = await hydrateDocsWithHrmsUsers([savedNote.toObject()], ["user"]);
 
     return res.json({
       status: 200,
@@ -55,9 +56,26 @@ const addNote = async (req, res, next) => {
 
 const getNotes = async (req, res, next) => {
   try {
-    const notes = await Notes.find({ user: req.params.id }).sort({
-      isPinned: -1,date: -1
-    });
+    const hasLimit =
+      req.query.limit !== undefined && String(req.query.limit).trim() !== "";
+
+    let query = Notes.find({ user: req.params.id });
+    if (hasLimit) {
+      const parsedLimit = parseInt(req.query.limit, 10);
+      const limit = Math.min(
+        50,
+        Math.max(1, Number.isNaN(parsedLimit) ? 20 : parsedLimit)
+      );
+      const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+      query = query
+        .sort({ isPinned: -1, date: -1, _id: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit);
+    } else {
+      query = query.sort({ isPinned: -1, date: -1 });
+    }
+
+    const notes = await query;
 
     if (notes.length === 0) {
       return res.status(404).json({
@@ -159,8 +177,8 @@ const updateNotes = async (req, res, next) => {
       { new: true }
     );
 
-    // Return the updated note with populated user details
-    const populatedNote = await Notes.findById(updatedNote._id).populate("user");
+    // Return the updated note with HRMS user details
+    const [populatedNote] = await hydrateDocsWithHrmsUsers([updatedNote.toObject()], ["user"]);
 
     console.log("populatedNote",populatedNote);
     return res.status(200).json({
@@ -207,10 +225,11 @@ const getNoteById = async(req,res,next) =>{
         //console.log("req.params",req.params);
         
    // Find the note
-   const note = await Notes.findById({_id:noteId}).populate("user", "username email"); // Populating user fields if needed
-   if (!note) {
+   const rawNote = await Notes.findById({_id:noteId});
+   if (!rawNote) {
        return res.status(404).json({ success: false, message: "Note not found" });
    }
+   const [note] = await hydrateDocsWithHrmsUsers([rawNote.toObject()], ["user"]);
 
    console.log("note",note);
    
@@ -286,8 +305,8 @@ const getNoteUploadFile = async (req, res) => {
     // Save the note
     const savedNote = await newNote.save();
 
-    // Populate the user details in the saved note (optional)
-    const populatedNote = await Notes.findById(savedNote._id).populate("user");
+    // Hydrate user details from HRMS
+    const [populatedNote] = await hydrateDocsWithHrmsUsers([savedNote.toObject()], ["user"]);
 
     return res.json({
       status: 200,

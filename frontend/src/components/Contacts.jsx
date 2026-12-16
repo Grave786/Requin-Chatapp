@@ -1,15 +1,16 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { Users, MessageSquare } from "lucide-react";
 import { allGroupRoute } from "../utilis/APIRoutes";
 import { UnreadNotificationFunc } from "../utilis/UnreadNotification";
 import axios from "axios";
-import { CgProfile } from "react-icons/cg";
-import { FaAngleDown } from "react-icons/fa";
-import { FaAngleRight } from "react-icons/fa";
+import GroupChatModal from "./GroupChatModal";
+import { SidebarSection, SidebarItem, Avatar, EmptyState, SidebarListSkeleton, Spinner } from "./ui";
 
 const Contacts = ({
   contacts,
   showChannel,
   currentUser,
+  currentChat,
   userDetails,
   changeChat,
   onlineUsers,
@@ -17,52 +18,50 @@ const Contacts = ({
   showChat,
   handleShowChat,
   markThisNotificationAsRead,
+  contactsLoading = false,
+  contactsLoadingMore = false,
+  contactsHasMore = false,
+  onLoadMoreContacts,
+  refreshKey = 0,
+  onGroupsLoaded,
 }) => {
-  const [currentUserName, setCurrentUserName] = useState("");
   const [currentSelected, setCurrentSelected] = useState(null);
-  const [sortedContacts, setSortedContacts] = useState([]);
   const [currentSelectedGroup, setCurrentSelectedGroup] = useState(null);
-  const UnreadNotifications = UnreadNotificationFunc(notifications);
+  const UnreadNotifications = useMemo(
+    () => UnreadNotificationFunc(notifications) || [],
+    [notifications]
+  );
   const [groupChats, setGroupChats] = useState([]);
-  const [openContacts, setOpenContacts] = useState(true);
-  const [openGroups, setOpenGroups] = useState(true);
+  const [loadingGroups, setLoadingGroups] = useState(false);
+  const [loadingMoreGroups, setLoadingMoreGroups] = useState(false);
+  const [groupsPage, setGroupsPage] = useState(1);
+  const [hasMoreGroups, setHasMoreGroups] = useState(false);
+  const groupsInFlight = useRef(false);
+  const dmSentinelRef = useRef(null);
 
+  const sortedContacts = useMemo(() => {
+    const list = Array.isArray(contacts?.users) ? contacts.users : [];
+    if (list.length === 0) return [];
 
-  useEffect(() => {
-    if (currentUser) {
-      setCurrentUserName(userDetails?.username);
+    const latestBySender = new Map();
+    for (const n of UnreadNotifications) {
+      const ts = new Date(n?.date || 0).getTime();
+      const prev = latestBySender.get(n.senderName) || 0;
+      if (ts > prev) latestBySender.set(n.senderName, ts);
     }
-  }, [currentUser, userDetails]);
 
-  const getLastMessageTime = (contact) => {
-    const userNotifications = UnreadNotifications.filter(
-      (n) => n.senderName === contact.username
-    );
-    if (userNotifications.length > 0) {
-      return new Date(
-        userNotifications[userNotifications.length - 1]?.date || 0
-      ).getTime();
-    }
-    const latestMessage = contact.messages?.[contact.messages.length - 1];
-    return latestMessage ? new Date(latestMessage).getTime() : 0;
-  };
-
-  useEffect(() => {
-    const sorted = contacts.users
-      ?.slice()
-      .sort((a, b) => getLastMessageTime(b) - getLastMessageTime(a));
-
-    if (JSON.stringify(sorted) !== JSON.stringify(sortedContacts)) {
-      setSortedContacts(sorted);
-    }
-  }, [contacts?.users, notifications]);
+    return list.slice().sort((a, b) => {
+      const ta = latestBySender.get(a.username) || 0;
+      const tb = latestBySender.get(b.username) || 0;
+      return tb - ta;
+    });
+  }, [contacts?.users, UnreadNotifications]);
 
   const handleChangeCurrentChat = (index, contact) => {
     setCurrentSelected(index);
     setCurrentSelectedGroup("");
     changeChat(contact);
   };
-
 
   const handleChangeGroupChat = (index, group) => {
     setCurrentSelectedGroup(index);
@@ -71,209 +70,172 @@ const Contacts = ({
     handleShowChat();
   };
 
-  const fetchGroups = useCallback(async () => {
-    if (!currentUser) {
-      return;
-    }
-    try {
-      const response = await axios.get(`${allGroupRoute}/${currentUser}`);
-      const userGroups = response.data.chat.filter((group) =>
-        group.users.some((user) => user.userId?._id === currentUser)
-      );
-
-      const sortedUserGroups = userGroups.sort((a, b) => {
-        return new Date(b.createdAt) - new Date(a.createdAt);
-      });
-
-      if (sortedUserGroups.every((group) => group.chatName)) {
-        setGroupChats(sortedUserGroups);
+  const fetchGroups = useCallback(
+    async (pageNum = 1, { append = false, background = false } = {}) => {
+      if (!currentUser || groupsInFlight.current) return;
+      groupsInFlight.current = true;
+      if (!background) {
+        if (append) setLoadingMoreGroups(true);
+        else setLoadingGroups(true);
       }
-    } catch (error) {
-      console.error("Error fetching groups:", error);
-    }
-  }, [currentUser, setGroupChats]);
+      try {
+        const response = await axios.get(`${allGroupRoute}/${currentUser}`, {
+          params: { page: pageNum, limit: 20 },
+        });
+        const rawList = Array.isArray(response.data?.chat) ? response.data.chat : [];
+        const userGroups = rawList
+          .filter(
+            (group) =>
+              group.chatName &&
+              group.users?.some((u) => String(u.userId?._id || u.userId) === String(currentUser))
+          )
+          .sort((a, b) => new Date(b.updatedAt || b.createdAt) - new Date(a.updatedAt || a.createdAt));
+
+        setGroupChats((prev) => {
+          if (!append) return userGroups;
+          const seen = new Set(prev.map((g) => String(g._id)));
+          const merged = [...prev];
+          for (const g of userGroups) {
+            if (!seen.has(String(g._id))) {
+              seen.add(String(g._id));
+              merged.push(g);
+            }
+          }
+          return merged;
+        });
+        setGroupsPage(pageNum);
+        setHasMoreGroups(Boolean(response.data?.hasMore));
+      } catch (error) {
+        console.error("Error fetching groups:", error);
+      } finally {
+        groupsInFlight.current = false;
+        setLoadingGroups(false);
+        setLoadingMoreGroups(false);
+      }
+    },
+    [currentUser]
+  );
 
   useEffect(() => {
-    fetchGroups();
+    onGroupsLoaded?.(groupChats);
+  }, [groupChats, onGroupsLoaded]);
 
+  useEffect(() => {
+    if (!currentUser) return;
+    fetchGroups(1, { append: false, background: groupChats.length > 0 });
     const interval = setInterval(() => {
-      fetchGroups();
-    }, 1000);
-
+      fetchGroups(1, { append: false, background: true });
+    }, 60000);
     return () => clearInterval(interval);
-  }, [fetchGroups]);
+  }, [currentUser, refreshKey, fetchGroups]);
+
+  useEffect(() => {
+    const el = dmSentinelRef.current;
+    if (!el || !contactsHasMore || !onLoadMoreContacts) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          onLoadMoreContacts();
+        }
+      },
+      { rootMargin: "120px" }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [contactsHasMore, onLoadMoreContacts, sortedContacts.length]);
 
 
   return (
-    // <div
-    //   className={`lg:relative absolute md:ml-[3rem] ml-14 inset-0 bg-card bg-gray-200 text-foreground text-gray-800 h-screen w-auto z-20 md:w-auto lg:w-60 transition-transform transform pt-[4.3rem] overflow-y-auto hide-scrollbar ${showChat ? 'translate-x-0' : '-translate-x-full'
-    //     } lg:translate-x-0 flex flex-col shadow-lg `}
-    // >
+    <div className="px-2 py-1 space-y-2">
+      {/* Groups Section */}
+      <SidebarSection
+        title="Groups"
+        count={groupChats?.length || 0}
+      >
+        <div className="px-2 pb-1 flex items-center justify-between text-xs text-rq-muted">
+          <span>New group</span>
+          <GroupChatModal userDetails={userDetails} />
+        </div>
+        {loadingGroups && groupChats.length === 0 ? (
+          <SidebarListSkeleton count={4} avatarShape="square" />
+        ) : groupChats?.length === 0 ? (
+          <EmptyState
+            icon={Users}
+            title="No groups yet"
+            hint="Create a group using the button above"
+          />
+        ) : (
+          <>
+            {groupChats?.map((group, index) => (
+              <SidebarItem
+                key={group._id}
+                icon={Users}
+                label={group.chatName}
+                active={currentChat?._id === group._id || index === currentSelectedGroup}
+                onClick={() => {
+                  setCurrentSelectedGroup(index);
+                  handleChangeGroupChat(index, group);
+                }}
+              />
+            ))}
+            {hasMoreGroups && (
+              <button
+                type="button"
+                disabled={loadingMoreGroups}
+                onClick={() => fetchGroups(groupsPage + 1, { append: true })}
+                className="w-full py-1.5 text-xs font-medium text-rq-accent hover:bg-rq-hover rounded-lg transition flex items-center justify-center gap-1.5"
+              >
+                {loadingMoreGroups ? (
+                  <>
+                    <Spinner size={12} />
+                    <span>Loading groups...</span>
+                  </>
+                ) : (
+                  <span>Load more groups</span>
+                )}
+              </button>
+            )}
+          </>
+        )}
+      </SidebarSection>
 
-    //   <h2 onClick={() => setOpenContacts(!openContacts)} className="text-lg items-center  font-semibold flex gap-4 text-gray-700 p-1 ml-8 cursor-pointer">
-    //     <div>Contact</div>
-    //     <div className="text-base font-thin">{openContacts ? <FaAngleDown /> : <FaAngleRight />}</div>
-    //   </h2>
-
-
-    //   {/* Display Sorted Contacts (One-on-One) */}
-
-    //   {openContacts && <ul className="space-y-1">
-    //     {sortedContacts?.map((contact, index) => {
-    //       const thisUserNotifications = UnreadNotifications?.filter(
-    //         (n) => n.senderName === contact.username
-    //       );
-
-    //       return (
-    //         <div
-    //           key={contact._id}
-    //           onClick={() => {
-    //             if (thisUserNotifications?.length !== 0) {
-    //               markThisNotificationAsRead(
-    //                 thisUserNotifications,
-    //                 notifications
-    //               );
-    //             }
-    //           }}
-    //         >
-    //           <div onClick={() => handleShowChat()}>
-    //             <li
-    //               key={contact._id}
-    //               className={`flex items-center w-auto md:w-full py-2 cursor-pointer transition-all duration-300 ease-in-out ${index === currentSelected ? 'bg-blue-500 text-gray-100' : ''} border-b-2 border-gray-300`}
-    //               onClick={() => handleChangeCurrentChat(index, contact)}
-    //             >
-    //               <div className='flex flex-col items-start'>
-    //                 <div className='flex flex-row items-center justify-between w-full'>
-    //                   <div className='flex flex-row items-center gap-2 pl-6'>
-    //                     <div className='relative flex items-center gap-1 pl-1'>
-    //                       {contact?.profilePicture ? (
-    //                         <img
-    //                           src={contact?.profilePicture}
-    //                           alt="ProfilePicture"
-    //                           className='w-10 h-10 rounded-full border-4 border-white'
-    //                         />
-    //                       ) : (
-    //                         <CgProfile size={"1.5rem"} className='text-gray-800 opacity-70' />
-    //                       )}
-    //                       <span className={`absolute bottom-0 right-0 rounded-full h-3 w-3 mt-0 ${onlineUsers?.some((user) => user?.userId === contact.username)
-    //                         ? 'bg-green-500'
-    //                         : ''
-    //                         }`}></span>
-    //                     </div>
-    //                     <div className='flex items-center gap-1'>
-    //                       <span className="ml-2 text-sm">{contact.username.charAt(0).toUpperCase() + contact.username.slice(1)}</span>
-    //                     </div>
-    //                   </div>
-
-    //                   {thisUserNotifications?.length > 0 && (
-    //                     <span className="bg-textColor text-[#666362] text-xs font-bold rounded-full w-4 ml-14 flex items-center justify-center">
-    //                       {thisUserNotifications.length}
-    //                     </span>
-    //                   )}
-    //                 </div>
-    //                 <div className='ml-20 text-xs text-grayAccent pl-1'>
-    //                   {thisUserNotifications.map((msg, i) => {
-    //                     if (i === thisUserNotifications.length - 1) {
-    //                       return <span key={i}>{thisUserNotifications[thisUserNotifications.length - 1].msg}</span>;
-    //                     }
-    //                     return null;
-    //                   })}
-    //                 </div>
-    //               </div>
-    //             </li>
-    //           </div>
-    //         </div>
-    //       );
-    //     })}
-    //   </ul>}
-
-    //   {/* Display Group Chats */}
-    //   <h2
-    //     onClick={() => setOpenGroups(!openGroups)}
-    //     className="text-2xl items-center font-semibold flex gap-4 text-gray-700 p-1 ml-8 cursor-pointer"
-    //   >
-    //     <div>Groups</div>
-    //     <div className="text-base font-thin">
-    //       {openGroups ? <FaAngleDown /> : <FaAngleRight />}
-    //     </div>
-    //   </h2>
-
-    //   {openGroups && (
-    //     <ul className="space-y-1">
-    //       {groupChats?.map((group, index) => {
-    //         return (
-    //           <div
-    //             key={group._id}
-    //             onClick={() => handleShowChat()}
-    //           >
-    //             <li
-    //               className={`flex items-center w-auto md:w-full py-3 cursor-pointer transition-all duration-300 ease-in-out ${index === currentSelectedGroup ? 'bg-[#76abff] text-black' : ''} border-b-2 border-gray-300`}
-    //               onClick={() => handleChangeGroupChat(index, group)}
-    //             >
-    //               <div className='flex flex-col items-start gap-0'>
-    //                 <div className='flex flex-row items-center justify-between w-full'>
-    //                   <div className='flex flex-row items-center gap-2 pl-6'>
-    //                     <div className='relative flex items-center gap-1 pl-1'>
-    //                       {group.profilePic ? (
-    //                         <img
-    //                           src={group.profilePic}
-    //                           alt="Group Profile Picture"
-    //                           className='w-10 h-10 rounded-full border-4 border-white'
-    //                         />
-    //                       ) : (
-    //                         <CgProfile size={"1.5rem"} className='text-gray-800 opacity-70' />
-    //                       )}
-    //                     </div>
-    //                     <div className='flex items-center gap-1'>
-    //                       <span className="ml-2 text-base">{group.chatName}</span>
-    //                     </div>
-    //                   </div>
-    //                 </div>
-    //               </div>
-    //             </li>
-    //           </div>
-    //         );
-    //       })}
-    //     </ul>
-    //   )}
-
-
-    // </div>
-
-    // <div className="absolute inset-0 bg-gray-100 text-gray-800 h-screen w-72 pt-16 overflow-y-auto hide-scrollbar">
-    <div
-      className={`lg:relative absolute md:ml-[3rem] ml-14 inset-0 bg-card geist bg-[#202731] text-foreground text-gray-800 h-screen w-auto z-20 md:w-auto transition-transform transform pt-[4.3rem] overflow-y-auto hide-scrollbar ${showChat && !showChannel ? 'translate-x-0' : '-translate-x-full'
-        } lg:translate-x-0 flex flex-col shadow-lg `}
-    >
-      {/* Contacts Section */}
-      <div className="mb-6">
-        <h2
-          onClick={() => setOpenContacts(!openContacts)}
-          className="text-sm font-bold flex items-center gap-2 px-6 py-3 bg-[#202731] cursor-pointer text-white hover:bg-[#2f3947]"
-        >
-          <span>Contacts</span>
-          {/* {openContacts ? (
-            <FaAngleDown className="text-gray-500" />
-          ) : (
-            <FaAngleRight className="text-gray-500" />
-          )} */}
-        </h2>
-
-        {openContacts && (
-          <ul className="space-y-1 px-4 py-2">
-            {sortedContacts?.map((contact, index) => {
+      {/* Direct Messages Section */}
+      <SidebarSection
+        title="Direct Messages"
+        count={contacts?.total || sortedContacts?.length || 0}
+      >
+        {contactsLoading && sortedContacts.length === 0 ? (
+          <SidebarListSkeleton count={6} avatarShape="circle" />
+        ) : !sortedContacts || sortedContacts.length === 0 ? (
+          <EmptyState
+            icon={MessageSquare}
+            title="No direct messages"
+            hint="Contacts will appear here"
+          />
+        ) : (
+          <>
+            {sortedContacts.map((contact, index) => {
               const thisUserNotifications = UnreadNotifications?.filter(
                 (n) => n.senderName === contact.username
               );
+              const isOnline = onlineUsers?.some(
+                (user) => user?.userId === contact.username
+              );
 
               return (
-                <li
+                <SidebarItem
                   key={contact._id}
-                  className={`flex items-center gap-3 px-3 py-1 text-white rounded-md transition-all cursor-pointer ${index === currentSelected
-                    ? 'bg-accent'
-                    : 'bg-[#202731] hover:bg-[#2f3947]'
-        
-                    }`}
+                  avatar={
+                    <Avatar
+                      src={contact?.profilePicture}
+                      name={contact.username}
+                      size={28}
+                      online={Boolean(isOnline)}
+                    />
+                  }
+                  label={contact.username}
+                  badge={thisUserNotifications?.length || 0}
+                  active={currentChat?._id === contact._id || index === currentSelected}
                   onClick={() => {
                     if (thisUserNotifications?.length !== 0) {
                       markThisNotificationAsRead(thisUserNotifications, notifications);
@@ -282,105 +244,32 @@ const Contacts = ({
                     handleChangeCurrentChat(index, contact);
                     handleShowChat();
                   }}
-                >
-                  {/* Profile Image */}
-                  <div className="relative flex-shrink-0">
-                    {contact?.profilePicture ? (
-                      <img
-                        src={contact?.profilePicture}
-                        alt="Profile"
-                        className="w-10 h-10 rounded-full border border-gray-300"
-                      />
-                    ) : (
-                      <CgProfile size={30} className="text-gray-500" />
-                    )}
-                    <span
-                      className={`absolute bottom-0 right-0 h-3 w-3 rounded-full ${onlineUsers?.some(
-                        (user) => user?.userId === contact.username
-                      )
-                        ? 'bg-green-500'
-                        : 'bg-gray-400'
-                        }`}
-                    ></span>
-                  </div>
-
-                  {/* Contact Details */}
-                  <div className="flex-1">
-                    <div className="flex justify-between items-center">
-                      <span className="text-sm font-medium">
-                        {contact.username}
-                      </span>
-                      {thisUserNotifications?.length > 0 && (
-                        <span className="text-xs font-semibold text-blue-600 bg-blue-100 px-2 py-1 rounded-full">
-                          {thisUserNotifications.length}
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-xs text-gray-500 truncate">
-                      {thisUserNotifications[
-                        thisUserNotifications.length - 1
-                      ]?.msg}
-                    </p>
-                  </div>
-                </li>
+                />
               );
             })}
-          </ul>
-        )}
-      </div>
-
-      {/* Groups Section */}
-      <div className="mb-6">
-        <h2
-          onClick={() => setOpenGroups(!openGroups)}
-          className="text-sm font-bold flex items-center gap-2 px-6 py-3 bg-[#202731] cursor-pointer text-white hover:bg-[#2f3947]"
-        >
-          <span>Groups</span>
-          {openGroups ? (
-            <FaAngleDown className="text-gray-500" />
-          ) : (
-            <FaAngleRight className="text-gray-500" />
-          )}
-        </h2>
-
-        {openGroups && (
-          <ul className="space-y-1 px-4 py-2">
-            {groupChats?.map((group, index) => (
-              <li
-                key={group._id}
-                className={`flex items-center gap-3 px-3 py-1 text-white rounded-md transition-all cursor-pointer ${index === currentSelectedGroup
-                  ? 'bg-accent'
-                  : 'bg-[#202731] hover:bg-[#2f3947]'
-                  }`}
-                onClick={() => {
-                  setCurrentSelectedGroup(index);
-                  handleChangeGroupChat(index, group);
-                  // handleShowChat();
-                }}
-              >
-                <div className="relative flex-shrink-0">
-                  {group.profilePic ? (
-                    <img
-                      src={group.profilePic}
-                      alt="Group"
-                      className="w-10 h-10 rounded-full border border-gray-300"
-                    />
-                  ) : (
-                    <CgProfile size={30} className="text-gray-500" />
-                  )}
-                </div>
-                <div className="flex-1">
-                  <div className="flex justify-between items-center">
-                    <span className="text-sm font-medium">{group.chatName}</span>
+            {contactsHasMore && (
+              <div ref={dmSentinelRef} className="py-2 flex items-center justify-center">
+                {contactsLoadingMore ? (
+                  <div className="flex items-center gap-2 text-xs text-rq-muted">
+                    <Spinner size={14} />
+                    <span>Loading more chats...</span>
                   </div>
-                </div>
-              </li>
-            ))}
-          </ul>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onLoadMoreContacts}
+                    className="text-xs text-rq-accent hover:underline"
+                  >
+                    Load more
+                  </button>
+                )}
+              </div>
+            )}
+          </>
         )}
-      </div>
-     </div>
-);
+      </SidebarSection>
+    </div>
+  );
 };
 
 export default Contacts;

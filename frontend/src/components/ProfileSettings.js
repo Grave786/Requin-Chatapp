@@ -1,189 +1,166 @@
-import React, {useEffect, useState} from 'react';
-import { RxCross2 } from "react-icons/rx";
-import { SlSettings } from "react-icons/sl";
-import { CgProfile } from "react-icons/cg";
-import { GoPencil } from "react-icons/go";
-import { GrUserManager } from "react-icons/gr";
-import { FiMenu } from "react-icons/fi";
+import React, { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { ArrowLeft, Pencil } from 'lucide-react';
 import ProfileEditForm from './ProfileEditForm';
 import axios from 'axios';
 import { fetchingCurrentUserDetails } from '../utilis/APIRoutes';
+import { getStoredUser } from '../utilis/authStorage';
+import { Avatar, IconButton } from './ui';
 
-        const ProfileSettings = ({openProfileSettings, closeProfileSettings, onClose, currentUser}) => {
-            
-            const [isSidebarOpen, setIsSidebarOpen] = useState(false);
-            const [editProfile, setEditProfile] = useState(false);
-            const [userDetails, setUserDetails] = useState();
+const ProfileSettings = ({ openProfileSettings, closeProfileSettings, onClose, currentUser }) => {
+  const navigate = useNavigate();
+  const [editProfile, setEditProfile] = useState(false);
+  const [userDetails, setUserDetails] = useState();
 
-            useEffect(()=>{
-                const fetchData = async () => {
-                    try {
-                        const response = await axios.get(`${fetchingCurrentUserDetails}/${currentUser}`)
-                        
-                        setUserDetails(response.data.user)
-                    } catch (error) {
-                        //console to get the error
-                    }
-                };
-                fetchData()
-            }, [currentUser]);
-            
-            const toggleSidebar = () => {
-                setIsSidebarOpen(!isSidebarOpen);
-            };
+  const effectiveUserId = currentUser || getStoredUser();
 
-            return (
-                openProfileSettings && !onClose ?   
-                (
-                    <>
-                    <div className='fixed inset-0 bg-black opacity-70 z-10'></div>
-                <div className='bg-gray-100 md:w-[90%] md:h-[95%] w-[100%] h-[100%] fixed md:top-5 top-0 left-1/2 transform -translate-x-1/2 z-20 shadow-2xl overflow-y-auto'>
-                    <div className='flex justify-between items-center w-full h-20 bg-gray-200 p-4'>
-                        <div className='flex flex-row gap-2 ml-3'>
-                            <SlSettings size={"2rem"} className='text-gray-400' />
-                            <h1 className='text-3xl font-bold'>Personalize</h1>
-                        </div>
-                        <div className='flex items-center'>
-                        <div className='lg:hidden mr-4' onClick={toggleSidebar}>
-                                <FiMenu size={"2rem"} className='text-gray-500 cursor-pointer' />
-                            </div>
-                        <div className='bg-white rounded-full h-8 w-8 flex justify-center items-center hover:opacity-45 cursor-pointer mr-8'>
-                            <RxCross2 size={"2.5rem"} className='text-gray-500' onClick={closeProfileSettings} />
-                        </div>
-                        </div>
-                        
-                    </div>
-                    <div className='flex'>
-                        {/* Sidebar */}
-                        <div
-                            className={`${
-                                isSidebarOpen ? 'block' : 'hidden'
-                            } lg:block md:w-1/6 w-4/6 md:h-auto h-[84rem] bg-white p-2 absolute md:relative lg:translate-x-0 top-0 left-0 z-40`}
-                        >
-                            <div className='flex flex-row gap-2 justify-center mt-12 text-slate-700 hover:bg-[#00b4d8] p-4 rounded-md'>
-                                <div className='h-10 w-10 bg-gray-200 flex justify-center items-center rounded-full'>
-                                    <GrUserManager size={"1.5rem"} />
-                                </div>
-                                <h2 className='text-xl font-bold'>Personal Information</h2>
-                            </div>
-                        </div>
-                        {/* Main Content */}
-                        {editProfile ?  (
-                            <ProfileEditForm currentUser={currentUser} userDetails={userDetails}/>
-                        ) : (
-                            <div className='w-full md:w-5/6'>
-                            <div className='h-[100vh]md:h-[80vh] shadow-2xl m-4 md:m-12 rounded-lg overflow-y-auto'>
-                                {/* Profile Section */}
-                                <div className='h-auto md:h-72 bg-slate-100 p-4'>
-                                    <div className='flex w-full h-10 justify-center items-center md:justify-start border-b-2'>
-                                        <h2 className="text-3xl font-semibold p-2">Profile</h2>
-                                    </div>
-                                    <div className='flex flex-col md:flex-row gap-4 md:gap-80 items-center mt-5'>
-                                        <div className='flex flex-col md:flex-row gap-11 items-center'>
-                                            
-                                            <div className='flex items-center justify-center relative w-48 h-48 rounded-full overflow-hidden border-8 border-white p-0'>
-                                                {userDetails?.profilePicture ? <img src={userDetails?.profilePicture}  alt='profile picture' className='h-48 w-48'/> : <CgProfile size={"15rem"} className='text-white cursor-pointer p-0' />}
-                                                
-                                            </div>
-                                                <div className='mt-1 md:mt-10'>
-                                                <h1 className='text-2xl font-bold'>{userDetails?.username}</h1>
-                                                <p className='text-xl text-slate-600'>{userDetails?.email}</p>
-                                            </div>
-                                        </div>
-                                        <div className='bg-[#4361ee] w-full md:w-48 h-14 flex justify-center items-center text-center rounded-full hover:opacity-80 cursor-pointer'>
-                                            <GoPencil size={"1.5rem"} className='m-2 text-white' />
-                                            <button className='text-xl font-semibold text-white cursor-pointer' onClick={()=>setEditProfile(true)}>Edit Profile</button>
-                                        </div>
-                                    </div>
-                                </div>
-                                {/* Contact Section */}
-                                <div className='h-auto md:h-72'>
-                                    <div className='w-full h-10 flex items-center bg-gray-200'>
-                                        <h2 className="text-3xl font-semibold p-2">Contact</h2>
-                                    </div>
-                                    <div className='flex flex-col md:flex-row gap-0 md:gap-[34rem]'>
-                                        <div className='flex flex-col gap-4 md:gap-12 m-2 md:m-8'>
-                                            <h2 className='flex justify-between text-xl font-medium text-slate-600'>
-                                                First Name: <span className='text-black ml-5'>{userDetails?.firstName}</span>
-                                            </h2>
-                                            <h2 className='flex justify-between text-xl font-medium text-slate-600'>
-                                                Email: <span className='text-black ml-5'>{userDetails?.email}</span>
-                                            </h2>
-                                            <h2 className='flex justify-between text-xl font-medium text-slate-600 mb-2'>
-                                                Personal Mobile: {userDetails?.personalMobile ? <span className='text-black ml-5'>{userDetails?.personalMobile}</span> : " - "}
-                                            </h2>
-                                        </div>
-                                        <div className='flex flex-col gap-4 md:gap-12 m-2 md:m-8'>
-                                            <h2 className='flex justify-between text-xl font-medium text-slate-600'>
-                                                Last Name: <span className='text-black ml-5'>{userDetails?.lastName}</span>
-                                            </h2>
-                                            <h2 className='flex justify-between text-xl font-medium text-slate-600'>
-                                                Work Phone: {userDetails?.workPhone ? <span className='text-black ml-5'>{userDetails?.workPhone}</span> : " - "}
-                                            </h2>
-                                            <h2 className='flex justify-between text-xl font-medium text-slate-600 pb-2'>
-                                                Extension: {userDetails?.extension ? <span className='text-black ml-5'>{userDetails?.extension}</span> : " - "}
-                                            </h2>
-                                        </div>
-                                    </div>
-                                </div>
-                                {/* Work Section */}
-                                <div className='h-auto md:h-72'>
-                                    <div className='w-full h-10 flex items-center bg-gray-200'>
-                                        <h2 className="text-3xl font-semibold p-2">Work</h2>
-                                    </div>
-                                    <div className='flex flex-col md:flex-row gap-0 md:gap-[42rem]'>
-                                        <div className='flex flex-col gap-4 md:gap-12 m-2 md:m-8'>
-                                            <h2 className='flex justify-between text-xl font-medium text-slate-600'>
-                                                Designation: {userDetails?.designation ? <span className='text-black ml-5'>{userDetails?.designation}</span> : " - "}
-                                            </h2>
-                                            <h2 className='flex justify-between text-xl font-medium text-slate-600'>
-                                                Reporting To: {userDetails?.ReportingTo ? <span className='text-black ml-5'>{userDetails?.ReportingTo}</span> : " - "}
-                                            </h2>
-                                            <h2 className='flex justify-between text-xl font-medium text-slate-600 mb-2'>
-                                                Employee Id: {userDetails?.employeeId ? <span className='text-black ml-5'>{userDetails?.employeeId}</span> : " - "}
-                                            </h2>
-                                        </div>
-                                        <div className='flex flex-col gap-4 md:gap-12 m-2 md:m-8'>
-                                            <h2 className='flex justify-between text-xl font-medium text-slate-600'>
-                                                Department: {userDetails?.department ? <span className='text-black ml-5'>{userDetails?.department}</span> : " - "}
-                                            </h2>
-                                        </div>
-                                    </div>
-                                </div>
-                                {/* Geo Location Section */}
-                                <div className='h-auto md:h-40'>
-                                    <div className='w-full h-10 flex items-center bg-gray-200'>
-                                        <h2 className="text-3xl font-semibold p-2">Geo Location</h2>
-                                    </div>
-                                    <div className='flex flex-col md:flex-row gap-4 md:gap-[45rem] mt-4 md:mt-10 ml-2 mr-2 md:ml-6'>
-                                        <h2 className='flex justify-between text-xl font-medium text-slate-600'>
-                                            Country: <span className='text-black ml-5'>India</span>
-                                        </h2>
-                                        <h2 className='flex justify-between text-xl font-medium text-slate-600'>
-                                            Time Zone: <span className='text-black ml-5'>Asia/Kolkata</span>
-                                        </h2>
-                                    </div>
-                                </div>
-                                {/* Additional Section */}
-                                <div className='h-auto md:h-40'>
-                                    <div className='w-full h-10 flex items-center bg-gray-200'>
-                                        <h2 className="text-3xl font-semibold p-2">Additional</h2>
-                                    </div>
-                                    <div className='flex flex-col md:flex-row gap-4 md:gap-[45rem] mt-4 md:mt-10 ml-2 mr-2 md:ml-6'>
-                                        <h2 className='flex justify-between text-xl font-medium text-slate-600'>
-                                            Language: <span className='text-black ml-5'>English</span>
-                                        </h2>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                        )}
-                        
-                    </div>
+  useEffect(() => {
+    const fetchData = async () => {
+      if (!effectiveUserId) return;
+      try {
+        const response = await axios.get(`${fetchingCurrentUserDetails}/${effectiveUserId}`);
+        setUserDetails(response.data.user);
+      } catch (error) {
+        //console to get the error
+      }
+    };
+    fetchData();
+  }, [effectiveUserId]);
+
+  if (openProfileSettings === false || onClose) {
+    return null;
+  }
+
+  const handleBack = () => {
+    if (closeProfileSettings) {
+      closeProfileSettings();
+    } else {
+      navigate('/');
+    }
+  };
+
+  return (
+    <div className="rq-app fixed inset-0 z-[1200] h-screen overflow-y-auto rq-scroll bg-rq-panel px-4 py-8">
+      <div className="mx-auto max-w-3xl rounded-2xl border border-rq-line bg-rq-elevated p-6 shadow-xl rq-fade-in">
+        <div className="flex items-center justify-between pb-4 border-b border-rq-line">
+          <div className="flex items-center gap-3">
+            <IconButton icon={ArrowLeft} label="Back" onClick={handleBack} />
+            <h1 className="text-lg font-semibold text-rq-text">Profile Settings</h1>
+          </div>
+          {!editProfile && (
+            <button
+              type="button"
+              onClick={() => setEditProfile(true)}
+              className="inline-flex items-center gap-2 bg-rq-accent text-white rounded-lg px-4 py-2 text-sm font-medium hover:opacity-90 transition"
+            >
+              <Pencil size={15} />
+              <span>Edit Profile</span>
+            </button>
+          )}
+        </div>
+
+        {editProfile ? (
+          <ProfileEditForm
+            currentUser={effectiveUserId}
+            userDetails={userDetails}
+            onCancel={() => setEditProfile(false)}
+          />
+        ) : (
+          <div className="mt-6 space-y-6">
+            <div className="flex items-center gap-4">
+              <Avatar
+                src={userDetails?.profilePicture}
+                name={userDetails?.username || ''}
+                size={72}
+              />
+              <div>
+                <h2 className="text-xl font-semibold text-rq-text">
+                  {userDetails?.username}
+                </h2>
+                <p className="text-sm text-rq-muted">{userDetails?.email}</p>
+              </div>
+            </div>
+
+            <div>
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-rq-muted mb-2">
+                Contact
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-xl border border-rq-line bg-rq-panel p-4 text-sm">
+                <div>
+                  <span className="text-xs text-rq-muted">First Name</span>
+                  <p className="font-medium text-rq-text">{userDetails?.firstName || '-'}</p>
                 </div>
-                </>) : null
-            
-            );
-        };
+                <div>
+                  <span className="text-xs text-rq-muted">Last Name</span>
+                  <p className="font-medium text-rq-text">{userDetails?.lastName || '-'}</p>
+                </div>
+                <div>
+                  <span className="text-xs text-rq-muted">Email</span>
+                  <p className="font-medium text-rq-text">{userDetails?.email || '-'}</p>
+                </div>
+                <div>
+                  <span className="text-xs text-rq-muted">Personal Mobile</span>
+                  <p className="font-medium text-rq-text">{userDetails?.personalMobile || '-'}</p>
+                </div>
+                <div>
+                  <span className="text-xs text-rq-muted">Work Phone</span>
+                  <p className="font-medium text-rq-text">{userDetails?.workPhone || '-'}</p>
+                </div>
+                <div>
+                  <span className="text-xs text-rq-muted">Extension</span>
+                  <p className="font-medium text-rq-text">{userDetails?.extension || '-'}</p>
+                </div>
+              </div>
+            </div>
 
-        export default ProfileSettings;
+            <div>
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-rq-muted mb-2">
+                Work
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-xl border border-rq-line bg-rq-panel p-4 text-sm">
+                <div>
+                  <span className="text-xs text-rq-muted">Designation</span>
+                  <p className="font-medium text-rq-text">{userDetails?.designation || '-'}</p>
+                </div>
+                <div>
+                  <span className="text-xs text-rq-muted">Department</span>
+                  <p className="font-medium text-rq-text">{userDetails?.department || '-'}</p>
+                </div>
+                <div>
+                  <span className="text-xs text-rq-muted">Reporting To</span>
+                  <p className="font-medium text-rq-text">{userDetails?.ReportingTo || '-'}</p>
+                </div>
+                <div>
+                  <span className="text-xs text-rq-muted">Employee Id</span>
+                  <p className="font-medium text-rq-text">{userDetails?.employeeId || '-'}</p>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-rq-muted mb-2">
+                Geo Location &amp; Additional
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 rounded-xl border border-rq-line bg-rq-panel p-4 text-sm">
+                <div>
+                  <span className="text-xs text-rq-muted">Country</span>
+                  <p className="font-medium text-rq-text">India</p>
+                </div>
+                <div>
+                  <span className="text-xs text-rq-muted">Time Zone</span>
+                  <p className="font-medium text-rq-text">Asia/Kolkata</p>
+                </div>
+                <div>
+                  <span className="text-xs text-rq-muted">Language</span>
+                  <p className="font-medium text-rq-text">English</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export default ProfileSettings;

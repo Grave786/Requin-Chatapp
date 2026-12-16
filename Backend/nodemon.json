@@ -1,0 +1,18 @@
+{
+  "watch": [
+    "index.js",
+    "s3.js",
+    "controllers",
+    "middlewares",
+    "models",
+    "routes"
+  ],
+  "ext": "js,json",
+  "ignore": [
+    "node_modules/**",
+    ".git/**",
+    ".vs/**",
+    "*.log"
+  ],
+  "delay": "500"
+}

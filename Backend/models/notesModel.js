@@ -34,4 +34,8 @@ const NotesSchema = new mongoose.Schema({
     }
 })
 
-module.exports = mongoose.model("Notes",NotesSchema)
+const { getChatDB } = require("../config/db");
+NotesSchema.index({ user: 1, isPinned: -1, date: -1 });
+const chatDB = getChatDB();
+
+module.exports = chatDB.models.Notes || chatDB.model("Notes", NotesSchema);

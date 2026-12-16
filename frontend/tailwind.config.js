@@ -2,6 +2,7 @@
 // tailwind.config.js
 
 module.exports = {
+  darkMode: "class",
   content: [
     './pages/**/*.{html,js,jsx,ts,tsx}',
     './src/**/*.{html,js,jsx,ts,tsx}',
@@ -30,6 +31,38 @@ module.exports = {
         accentText:"#f3fdfe",
         highlight: "#fffffe", // White Smoke
         complementary: "#8A8D8F", // Slate Gray
+        brand: {
+          50: "#EFF6FF",
+          100: "#DBEAFE",
+          500: "#3B82F6",
+          600: "#2563EB",
+          700: "#1D4ED8",
+        },
+        ink: {
+          900: "#0F172A",
+          700: "#334155",
+          500: "#64748B",
+        },
+        surface: {
+          DEFAULT: "#F8FAFC",
+          card: "#FFFFFF",
+          line: "#E2E8F0",
+        },
+        rq: {
+          app: "var(--rq-app)",
+          sidebar: "var(--rq-sidebar)",
+          panel: "var(--rq-panel)",
+          elevated: "var(--rq-elevated)",
+          line: "var(--rq-line)",
+          text: "var(--rq-text)",
+          muted: "var(--rq-muted)",
+          faint: "var(--rq-faint)",
+          accent: "var(--rq-accent)",
+          "accent-soft": "var(--rq-accent-soft)",
+          hover: "var(--rq-hover)",
+          danger: "var(--rq-danger)",
+          online: "var(--rq-online)",
+        },
 
       },
       fontFamily: {
@@ -37,7 +70,12 @@ module.exports = {
         body: ["Nunito", "sans-serif"], // Clean, modern sans-serif for body
         accent: ["Raleway", "sans-serif"], // Stylish sans-serif for buttons/highlights
         elegant: ["Lora", "serif"],
-        geist: ["geist", "sans-serif"] // Optional elegant serif font
+        geist: ["geist", "sans-serif"], // Optional elegant serif font
+        sans: ["Inter", "system-ui", "sans-serif"],
+        inter: ["Inter", "system-ui", "sans-serif"],
+      },
+      boxShadow: {
+        soft: "0 1px 2px rgba(15,23,42,0.06), 0 4px 12px rgba(15,23,42,0.06)",
       },
     },
     screens:{

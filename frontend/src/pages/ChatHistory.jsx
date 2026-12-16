@@ -1,21 +1,17 @@
-import { AgGridReact } from "ag-grid-react";
-import "ag-grid-community/styles/ag-grid.css";
-import "ag-grid-community/styles/ag-theme-quartz.css";
-import React, { useMemo, useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo } from "react";
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
+import { ArrowLeft, FileText, Image, Mic, MessageSquare } from "lucide-react";
+import { FaRegImage, FaRegFilePdf } from "react-icons/fa";
+import { MdKeyboardVoice } from "react-icons/md";
 import { getAllMessageHistory, fetchingCurrentUserDetails } from '../utilis/APIRoutes';
+import { getStoredUser } from '../utilis/authStorage';
 import ErrorRoute from './ErrorRoute';
-import { FaRegFilePdf } from "react-icons/fa6";
 import PreviewPdf from '../components/PreviewPdf';
 import PreviewImages from '../components/PreviewImages';
-import { FaRegImage } from "react-icons/fa6";
-import { MdKeyboardVoice } from "react-icons/md";
 import '../index.css';
 import PreviewVoiceRecording from "../components/PreviewVoiceRecording";
-import { MdGroups } from "react-icons/md";
-import CustomPagination from "../components/CustomPagination";
-import { FaUser } from "react-icons/fa";
+import { IconButton, Spinner, EmptyState, ThemeToggle } from "../components/ui";
 
 const ChatHistory = () => {
   const navigate = useNavigate();
@@ -38,10 +34,11 @@ const ChatHistory = () => {
   // Fetch current user details
   useEffect(() => {
     const fetchCurrentUser = async () => {
-      if (!localStorage.getItem("chat-app-user")) {
+      const storedUser = getStoredUser();
+      if (!storedUser) {
         navigate("/login");
       } else {
-        const user = await JSON.parse(localStorage.getItem("chat-app-user"));
+        const user = JSON.parse(storedUser);
         setCurrentUser(user);
       }
     };
@@ -265,73 +262,139 @@ const ChatHistory = () => {
 
   if (loading) {
     return (
-      <div className="relative flex min-h-screen items-center justify-center">
-        <svg className="motion-reduce:hidden animate-spin h-10 w-10 text-greenAccent" viewBox="0 0 24 24">
-          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8h8a8 8 0 01-8 8v-8H4z"></path>
-        </svg>
-        <span className="ml-4 text-xl text-greenAccent">Loading...</span>
+      <div className="rq-app flex min-h-screen items-center justify-center gap-3">
+        <Spinner size={24} />
+        <span className="text-sm text-rq-muted">Loading...</span>
       </div>
     );
   }
 
+  const activeRows = showGrpChatHistory ? groupChatMessages : singleChatMessages;
+
+  const renderMessageCell = (row) => {
+    const messageText = row?.message?.text || "";
+    if (messageText.startsWith("http")) {
+      if (messageText.endsWith("jpg") || messageText.endsWith("png")) {
+        return (
+          <button
+            type="button"
+            className="inline-flex items-center gap-2 text-rq-accent hover:underline"
+            onClick={() => { setOpenImgFile(true); setMsgId(row._id); }}
+          >
+            <Image size={15} />
+            <span>{row.messageDetails?.files?.name || "Image File"}</span>
+          </button>
+        );
+      }
+      if (messageText.endsWith("pdf")) {
+        return (
+          <button
+            type="button"
+            className="inline-flex items-center gap-2 text-rq-accent hover:underline"
+            onClick={() => { setOpenPdfFile(true); setMsgId(row._id); }}
+          >
+            <FileText size={15} />
+            <span>{row.messageDetails?.files?.name || "Pdf File"}</span>
+          </button>
+        );
+      }
+      if (messageText.endsWith("webm")) {
+        return (
+          <button
+            type="button"
+            className="inline-flex items-center gap-2 text-rq-accent hover:underline"
+            onClick={() => { setOpenAudioRecording(true); setMsgId(row._id); }}
+          >
+            <Mic size={15} />
+            <span>Voice Recording File</span>
+          </button>
+        );
+      }
+      if (messageText.endsWith("call")) {
+        return <span className="text-rq-faint text-xs">Call log</span>;
+      }
+    }
+    return <span className="text-rq-text">{messageText}</span>;
+  };
+
   return (
     <>
       {role === "admin" ? (
-        <div className="h-[100vh] bg-[#314559] xs:w-full lg:w-5/6 md:w-full ml-auto z-10 relative sm:pt-10 overflow-y-auto">
-          <div className="relative p-4">
-            <h1 className="sm:text-3xl xs:text-2xl xs:font-bold lg:font-bold xs:p-2 sm:p-4 lg:p-2 lg:text-4xl text-center lg:text-shadow-sm text-[#6bcf9e]">Chat History of All Users</h1>
-            <button
-            className="md:absolute xs:hidden md:block md:right-4 md:top-1/2 transform -translate-y-1/2 bg-blue-500 text-white px-4 py-2 rounded-md hover:bg-blue-600"
-            onClick={() => setShowGroupChatHistory(!showGrpChatHistory)}
-            >
-            {showGrpChatHistory ? "Show Single Chat" : "Show Group Chat"}
-            </button>
-            {
-              showGrpChatHistory ? <FaUser className="absolute xs:block md:hidden h-10 w-10 p-2 text-darkBackground right-2 bg-textColor shadow-xl shadow-darkBackground rounded-full"  onClick={() => setShowGroupChatHistory(!showGrpChatHistory)}/>
-              :<MdGroups className="absolute xs:block md:hidden h-10 w-10 p-2 text-darkBackground right-2 bg-textColor shadow-xl shadow-darkBackground rounded-full"  onClick={() => setShowGroupChatHistory(!showGrpChatHistory)}/>
-            }
-            
+        <div className="rq-app h-screen overflow-y-auto rq-scroll flex flex-col">
+          <div className="h-16 px-6 border-b border-rq-line bg-rq-sidebar flex items-center justify-between shrink-0">
+            <div className="flex items-center gap-3">
+              <IconButton icon={ArrowLeft} label="Back to chat" onClick={() => navigate("/")} />
+              <h1 className="text-lg font-semibold text-rq-text">
+                {showGrpChatHistory ? "Group Chat History" : "Single Chat History"}
+              </h1>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                className="bg-rq-accent text-white px-3 py-1.5 rounded-lg text-xs font-medium hover:opacity-90 transition"
+                onClick={() => setShowGroupChatHistory(!showGrpChatHistory)}
+              >
+                {showGrpChatHistory ? "Show Single Chat" : "Show Group Chat"}
+              </button>
+              <ThemeToggle />
+            </div>
           </div>
-          {
-            showGrpChatHistory ? (
-              <div className="ag-theme-quartz md:h-[85%] xs:h-[80%] w-100%">
-              <h2 className="text-2xl font-bold text-center text-gray-400  p-2">Group Chat Messages</h2>
-              <AgGridReact
-                rowData={groupChatMessages}
-                columnDefs={groupColumnDefs}
-                rowSelection="multiple"
-                pagination={true}
-                paginationPageSize={10}
-                frameworkComponents={{
-                  customPagination: CustomPagination,
-                }}
-                components={{
-                  agPaginationPanel: 'customPagination',
-                }}
-              />
-            </div>
+
+          <div className="p-6 flex-1 min-h-0 overflow-y-auto rq-scroll">
+            {activeRows.length === 0 ? (
+              <EmptyState icon={MessageSquare} title="No chat history" />
             ) : (
-            <div className="ag-theme-quartz md:h-[85%] xs:h-[80%] w-100%">
-              <h2 className="text-2xl font-bold text-center text-gray-400  p-2">Single Chat Messages</h2>
-              <AgGridReact
-                rowData={singleChatMessages}
-                columnDefs={columnDefs}
-                rowSelection="multiple"
-                pagination={true}
-                paginationPageSize={10}
-                frameworkComponents={{
-                  customPagination: CustomPagination,
-                }}
-                components={{
-                  agPaginationPanel: 'customPagination',
-                }}
-              />
-            </div>
-            ) 
-          }
-          
-          {/* Preview Modals for PDF, Image, and Audio Recording */}
+              <div className="rounded-xl border border-rq-line overflow-x-auto bg-rq-panel">
+                <table className="w-full text-left text-sm">
+                  <thead className="sticky top-0 bg-rq-elevated text-xs uppercase text-rq-muted border-b border-rq-line">
+                    <tr>
+                      <th className="px-4 py-3 font-semibold">#</th>
+                      {showGrpChatHistory ? (
+                        <>
+                          <th className="px-4 py-3 font-semibold">Group Name</th>
+                          <th className="px-4 py-3 font-semibold">Sender</th>
+                        </>
+                      ) : (
+                        <>
+                          <th className="px-4 py-3 font-semibold">Sender</th>
+                          <th className="px-4 py-3 font-semibold">Receiver</th>
+                        </>
+                      )}
+                      <th className="px-4 py-3 font-semibold">Message</th>
+                      <th className="px-4 py-3 font-semibold">Date</th>
+                      <th className="px-4 py-3 font-semibold">Time</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {activeRows.map((row, idx) => (
+                      <tr key={row._id || idx} className="border-b border-rq-line hover:bg-rq-hover transition">
+                        <td className="px-4 py-3 text-rq-faint">{idx + 1}</td>
+                        {showGrpChatHistory ? (
+                          <>
+                            <td className="px-4 py-3 text-rq-text font-medium">{row.chatName}</td>
+                            <td className="px-4 py-3 text-rq-muted">{row.senderName}</td>
+                          </>
+                        ) : (
+                          <>
+                            <td className="px-4 py-3 text-rq-text font-medium">{row.users?.[0]}</td>
+                            <td className="px-4 py-3 text-rq-muted">{row.users?.[1]}</td>
+                          </>
+                        )}
+                        <td className="px-4 py-3 max-w-md truncate">{renderMessageCell(row)}</td>
+                        <td className="px-4 py-3 text-rq-muted whitespace-nowrap">
+                          {new Date(row.createdAt).toLocaleDateString()}
+                        </td>
+                        <td className="px-4 py-3 text-rq-faint whitespace-nowrap">
+                          {new Date(row.createdAt).toLocaleTimeString()}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
           <PreviewPdf openPdfFile={openPdfFile} ClosePreviewPdf={() => setOpenPdfFile(false)} pdfs={pdfs} msgId={msgId} />
           <PreviewImages openImgFile={openImgFile} ClosePreviewImg={() => setOpenImgFile(false)} msgId={msgId} images={images} />
           <PreviewVoiceRecording ClosePreviewRecording={() => setOpenAudioRecording(false)} openAudioRecording={openAudioRecording} voiceRecordings={voiceRecordings} msgId={msgId} />

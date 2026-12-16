@@ -1,10 +1,108 @@
 const Messages = require("../models/messageModel");
 const Chat = require("../models/chatModel");
 const Channel = require("../models/ChannelModel")
-const User = require("../models/userModel")
+const { hydrateDocsWithHrmsUsers, findHrmsUserById, listAuthorizedChatUsers } = require("../utils/hrmsIdentityResolver");
+const { buildNotificationPreview, createAndDispatchNotifications, setSocketContext } = require("../utils/notificationService");
 const AWS = require("aws-sdk");
 const path = require("path"); // Import path module
 require("dotenv").config();
+
+async function dispatchDmNotification({ req, toUsername, text, messageDetails, messageId, type = "dm" }) {
+  try {
+    const senderId = req.identity?.subjectId || req.user?.id;
+    if (!senderId || !toUsername) return;
+    const orgId = req.identity?.orgId || "";
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+
+    const [senderUser, candidates] = await Promise.all([
+      findHrmsUserById(senderId),
+      listAuthorizedChatUsers({
+        excludeId: senderId,
+        search: toUsername,
+        orgId,
+        isGlobalSuper,
+      }),
+    ]);
+
+    const targetKey = String(toUsername).trim().toLowerCase();
+    const recipient = (candidates || []).find(
+      (u) => String(u?.username || "").trim().toLowerCase() === targetKey
+    );
+    if (!recipient?._id) return;
+
+    await createAndDispatchNotifications({
+      senderId,
+      senderName: senderUser?.username || req.identity?.username || "Someone",
+      senderAvatar: senderUser?.profilePicture || "",
+      orgId,
+      isGlobalSuper,
+      recipientIds: [recipient._id],
+      type,
+      conversationId: String(senderId),
+      conversationName: "",
+      messageId: messageId ? String(messageId) : "",
+      preview: buildNotificationPreview({ text, messageDetails, type }),
+    });
+  } catch (err) {
+    // Never fail message send due to notification dispatch
+  }
+}
+
+async function dispatchGroupNotification({ req, chat, senderId, senderName, text, messageDetails, messageId, type = "group" }) {
+  try {
+    if (!chat?._id || !senderId) return;
+    const orgId = req.identity?.orgId || "";
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+    const senderUser = await findHrmsUserById(senderId);
+    const eligibleIds = (chat.users || [])
+      .filter((u) => u?.userId && u?.status !== "left")
+      .map((u) => u.userId);
+
+    await createAndDispatchNotifications({
+      senderId,
+      senderName: senderUser?.username || senderName || "Someone",
+      senderAvatar: senderUser?.profilePicture || "",
+      orgId,
+      isGlobalSuper,
+      recipientIds: eligibleIds,
+      type,
+      conversationId: String(chat._id),
+      conversationName: chat.chatName || "Group",
+      messageId: messageId ? String(messageId) : "",
+      preview: buildNotificationPreview({ text, messageDetails, type }),
+    });
+  } catch (err) {
+    // Never fail group send
+  }
+}
+
+async function dispatchChannelNotification({ req, channel, senderId, senderName, text, messageDetails, messageId, type = "channel" }) {
+  try {
+    if (!channel?._id || !senderId) return;
+    const orgId = req.identity?.orgId || "";
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+    const senderUser = await findHrmsUserById(senderId);
+    const participantIds = (channel.participants || [])
+      .map((p) => p?.user?._id || p?.user)
+      .filter(Boolean);
+
+    await createAndDispatchNotifications({
+      senderId,
+      senderName: senderUser?.username || senderName || "Someone",
+      senderAvatar: senderUser?.profilePicture || "",
+      orgId,
+      isGlobalSuper,
+      recipientIds: participantIds,
+      type,
+      conversationId: String(channel._id),
+      conversationName: channel.name || "Channel",
+      messageId: messageId ? String(messageId) : "",
+      preview: buildNotificationPreview({ text, messageDetails, type }),
+    });
+  } catch (err) {
+    // Never fail channel send
+  }
+}
 
 const s3 = new AWS.S3({
   endpoint: "https://nyc3.digitaloceanspaces.com",
@@ -26,14 +124,13 @@ const addMessage = async (req, res, next) => {
           sender: from, 
       });
 
-      await User.findOneAndUpdate(
-          { username: from },
-          { $push: { messages: data.createdAt } }
-      );
-      await User.findOneAndUpdate(
-          { username: to },
-          { $push: { messages: data.createdAt } }
-      );
+      dispatchDmNotification({
+        req,
+        toUsername: to,
+        text: message,
+        messageId: data._id,
+        type: "dm",
+      });
 
       return res.json({
           status: 200,
@@ -51,46 +148,353 @@ const addMessage = async (req, res, next) => {
   }
 };
 
-// api to get all the text messages for single user
+// api to get all the text messages for single user (supports optional limit & before cursor)
 const getallMessage = async (req, res) => {
   try {
     const { from, to } = req.body;
+    const rawLimit = req.body.limit ?? req.query.limit;
+    const rawBefore = req.body.before ?? req.query.before;
+    const hasPagination = rawLimit !== undefined || rawBefore !== undefined;
 
-    const messages = await Messages.find({
+    const query = {
       users: {
         $all: [from, to],
       },
-    }).sort({ updatedAt: 1 });
+      parentMessageId: null,
+      $and: [
+        { $or: [{ chat: { $exists: false } }, { chat: null }] },
+        { $or: [{ channels: { $exists: false } }, { channels: null }] },
+      ],
+    };
 
-    const projectedMessages = messages.map((msg) => {
-      return {
-        fromSelf: msg.sender.toString() === from,
-        message: msg.message.text,
+    if (rawBefore) {
+      const beforeDate = new Date(rawBefore);
+      if (!isNaN(beforeDate.getTime())) {
+        query.createdAt = { $lt: beforeDate };
+      }
+    }
+
+    if (hasPagination) {
+      const safeLimit = Math.max(1, Math.min(100, Number(rawLimit) || 30));
+      const docs = await Messages.find(query)
+        .sort({ createdAt: -1 })
+        .limit(safeLimit + 1)
+        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1 })
+        .lean();
+
+      const hasMore = docs.length > safeLimit;
+      const sliced = docs.slice(0, safeLimit).reverse();
+      const projectedMessages = sliced.map((msg) => ({
+        fromSelf: msg.sender?.toString() === from,
+        message: msg.message?.text || "",
         messageDetails: msg.messageDetails,
+        messageType: msg.messageType || undefined,
+        call: msg.call || null,
         date: msg.createdAt,
+        deliveredAt: msg.deliveredAt || null,
+        readAt: msg.readAt || null,
+        replyCount: Number(msg.replyCount || 0),
+        lastReplyAt: msg.lastReplyAt || null,
+        lastReplySenderName: msg.lastReplySenderName || "",
+        isDeleted: Boolean(msg.isDeleted),
+        editedAt: msg.editedAt || null,
         Id: msg._id,
-      };
-    });
+        id: msg._id,
+      }));
+      const nextCursor = projectedMessages.length > 0 ? projectedMessages[0].date : null;
+
+      return res.json({
+        success: true,
+        data: projectedMessages,
+        hasMore,
+        nextCursor,
+      });
+    }
+
+    const messages = await Messages.find(query)
+      .sort({ createdAt: 1 })
+      .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1 })
+      .lean();
+
+    const projectedMessages = messages.map((msg) => ({
+      fromSelf: msg.sender?.toString() === from,
+      message: msg.message?.text || "",
+      messageDetails: msg.messageDetails,
+      messageType: msg.messageType || undefined,
+      call: msg.call || null,
+      date: msg.createdAt,
+      deliveredAt: msg.deliveredAt || null,
+      readAt: msg.readAt || null,
+      replyCount: Number(msg.replyCount || 0),
+      lastReplyAt: msg.lastReplyAt || null,
+      lastReplySenderName: msg.lastReplySenderName || "",
+      isDeleted: Boolean(msg.isDeleted),
+      editedAt: msg.editedAt || null,
+      Id: msg._id,
+      id: msg._id,
+    }));
     res.json(projectedMessages);
   } catch (error) {
     return res.json({
       status: 400,
-      msg: error.msg,
+      msg: error.msg || error.message,
     });
   }
 };
 
-const getMsgHistory = async (req, res, next) => {
+const getMsgHistory = async (req, res) => {
   try {
-    const allMessages = await Messages.find({});
+    const subjectId = String(req.identity?.subjectId || "");
+    const orgId = req.identity?.orgId || "";
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+    const actor = await findHrmsUserById(subjectId);
+    if (!actor?.username) {
+      return res.status(401).json({ status: 401, msg: "Unauthorized" });
+    }
+
+    const myUsername = actor.username;
+    const myUsernameLower = myUsername.trim().toLowerCase();
+
+    // 1. Groups and Channels the user is currently a member of
+    const [memberChats, memberChannels, orgUsers] = await Promise.all([
+      Chat.find({
+        users: { $elemMatch: { userId: subjectId, status: { $ne: "left" } } },
+      })
+        .select("_id chatName")
+        .lean(),
+      Channel.find({
+        isChannel: true,
+        $or: [
+          { "participants.user": subjectId },
+          { privacy: "public", status: "approved" },
+        ],
+      })
+        .select("_id name createdBy")
+        .lean(),
+      listAuthorizedChatUsers({
+        excludeId: null,
+        orgId,
+        isGlobalSuper,
+      }),
+    ]);
+
+    const chatMap = new Map(memberChats.map((c) => [String(c._id), c]));
+    const allowedChannels = [];
+    for (const ch of memberChannels) {
+      if (!isGlobalSuper && orgId && ch.createdBy) {
+        const creator = await findHrmsUserById(ch.createdBy);
+        if (creator?.orgId && creator.orgId !== String(orgId)) continue;
+      }
+      allowedChannels.push(ch);
+    }
+    const channelMap = new Map(allowedChannels.map((c) => [String(c._id), c]));
+
+    const userByUsernameLower = new Map(
+      (orgUsers || []).map((u) => [
+        String(u.username || "").trim().toLowerCase(),
+        u,
+      ])
+    );
+
+    const orClauses = [
+      { users: myUsername, chat: null, channels: null },
+      { sender: subjectId, chat: null, channels: null },
+    ];
+    if (memberChats.length > 0) {
+      orClauses.push({ chat: { $in: memberChats.map((c) => c._id) } });
+    }
+    if (allowedChannels.length > 0) {
+      orClauses.push({ channels: { $in: allowedChannels.map((c) => c._id) } });
+    }
+
+    const rawFiles = await Messages.find({
+      isDeleted: { $ne: true },
+      "message.text": { $regex: /^https?:\/\//i },
+      $or: orClauses,
+    })
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const hydrated = await hydrateDocsWithHrmsUsers(rawFiles, ["sender"]);
+
+    const classifyFile = (url, details) => {
+      const mime = String(
+        details?.mimeType || details?.files?.type || details?.type || ""
+      ).toLowerCase();
+      let pathname = "";
+      try {
+        pathname = new URL(url).pathname.toLowerCase();
+      } catch {
+        pathname = String(url).split("?")[0].split("#")[0].toLowerCase();
+      }
+
+      if (
+        mime.startsWith("image/") ||
+        /\.(jpe?g|png|gif|webp|svg|bmp|avif)$/i.test(pathname)
+      ) {
+        return { category: "media", mediaKind: "image" };
+      }
+      if (
+        mime.startsWith("video/") ||
+        /\.(mp4|mov|avi|mkv|m4v)$/i.test(pathname)
+      ) {
+        return { category: "media", mediaKind: "video" };
+      }
+      if (
+        mime.startsWith("audio/") ||
+        /\.(webm|weba|ogg|opus|mp3|wav|m4a|aac)$/i.test(pathname)
+      ) {
+        return { category: "media", mediaKind: "audio" };
+      }
+      if (mime === "application/pdf" || pathname.endsWith(".pdf")) {
+        return { category: "docs", mediaKind: "pdf" };
+      }
+      return { category: "docs", mediaKind: "doc" };
+    };
+
+    const enriched = [];
+    for (const msg of hydrated) {
+      const url = String(msg.message?.text || "");
+      const details = msg.messageDetails || {};
+      const { category, mediaKind } = classifyFile(url, details);
+
+      let senderName = msg.senderName || "";
+      let senderAvatar = "";
+      let fromSelf = false;
+
+      if (msg.sender && typeof msg.sender === "object" && msg.sender.username) {
+        senderName = msg.sender.username;
+        senderAvatar = msg.sender.profilePicture || "";
+        fromSelf = String(msg.sender._id) === subjectId;
+      } else {
+        const senderStr = String(msg.sender || senderName || "");
+        const matched = userByUsernameLower.get(senderStr.trim().toLowerCase());
+        senderName = matched?.username || senderStr || "Unknown";
+        senderAvatar = matched?.profilePicture || "";
+        fromSelf =
+          senderStr === subjectId ||
+          senderStr.trim().toLowerCase() === myUsernameLower;
+      }
+
+      let conversationType = "dm";
+      let conversationId = "";
+      let conversationName = "";
+
+      if (msg.chat) {
+        conversationType = "group";
+        conversationId = String(msg.chat);
+        conversationName =
+          chatMap.get(conversationId)?.chatName || msg.chatName || "Group";
+      } else if (msg.channels) {
+        conversationType = "channel";
+        conversationId = String(msg.channels);
+        conversationName =
+          channelMap.get(conversationId)?.name || "Channel";
+      } else {
+        const otherUsername =
+          (msg.users || []).find(
+            (u) => String(u || "").trim().toLowerCase() !== myUsernameLower
+          ) || myUsername;
+        const otherUser = userByUsernameLower.get(
+          String(otherUsername || "").trim().toLowerCase()
+        );
+        // Enforce org isolation for DM files
+        if (!otherUser && otherUsername.trim().toLowerCase() !== myUsernameLower && !isGlobalSuper) {
+          continue;
+        }
+        conversationType = "dm";
+        conversationId = otherUser?._id ? String(otherUser._id) : "";
+        conversationName = otherUser?.username || otherUsername;
+      }
+
+      let fallbackName = "";
+      try {
+        fallbackName = decodeURIComponent(path.basename(new URL(url).pathname));
+      } catch {
+        fallbackName = "File";
+      }
+      const fileName =
+        details?.fileName || details?.files?.name || fallbackName || "File";
+      const fileSize = Number(details?.fileSize || details?.files?.size || 0) || null;
+
+      enriched.push({
+        _id: String(msg._id),
+        url,
+        message: msg.message,
+        messageDetails: details,
+        fileName,
+        fileSize,
+        mimeType: details?.mimeType || details?.files?.type || "",
+        category,
+        mediaKind,
+        senderName,
+        senderAvatar,
+        fromSelf,
+        conversationType,
+        conversationId,
+        conversationName,
+        users: msg.users,
+        chat: msg.chat,
+        channels: msg.channels,
+        createdAt: msg.createdAt,
+      });
+    }
+
+    const tab = String(req.query.tab || "all").toLowerCase();
+    const sharedBy = String(req.query.sharedBy || "all").trim();
+
+    // Filter by sharedBy first so tab counts reflect the selected person
+    const bySender = enriched.filter((item) => {
+      if (!sharedBy || sharedBy.toLowerCase() === "all") return true;
+      if (sharedBy.toLowerCase() === "me") return item.fromSelf;
+      return item.senderName.trim().toLowerCase() === sharedBy.toLowerCase();
+    });
+
+    const counts = {
+      all: bySender.length,
+      media: bySender.filter((i) => i.category === "media").length,
+      docs: bySender.filter((i) => i.category === "docs").length,
+    };
+
+    const filtered =
+      tab === "media"
+        ? bySender.filter((i) => i.category === "media")
+        : tab === "docs"
+        ? bySender.filter((i) => i.category === "docs")
+        : bySender;
+
+    const senders = [
+      ...new Set(enriched.map((i) => i.senderName).filter(Boolean)),
+    ].sort((a, b) => a.localeCompare(b));
+
+    const hasPagination = req.query.limit !== undefined || req.query.page !== undefined;
+    if (hasPagination) {
+      const limit = Math.max(1, Math.min(60, Number(req.query.limit) || 24));
+      const page = Math.max(1, Number(req.query.page) || 1);
+      const start = (page - 1) * limit;
+      const paged = filtered.slice(start, start + limit);
+      return res.json({
+        status: 200,
+        data: paged,
+        hasMore: start + limit < filtered.length,
+        total: filtered.length,
+        page,
+        counts,
+        senders,
+      });
+    }
 
     return res.json({
       status: 200,
-      data: allMessages,
+      data: filtered,
+      total: filtered.length,
+      counts,
+      senders,
     });
   } catch (error) {
-    return res.json({
-      status: 400,
+    console.error("getMsgHistory error:", error.message);
+    return res.status(500).json({
+      status: 500,
       msg: error.message,
     });
   }
@@ -135,6 +539,15 @@ const getUploadFile = async (req, res) => {
     });
     await data.save();
 
+    dispatchDmNotification({
+      req,
+      toUsername: to,
+      text: uploadedFileUrl,
+      messageDetails: { fileName },
+      messageId: data._id,
+      type: "dm",
+    });
+
     return res.status(200).json({
       status: 200,
       msg: "File uploaded successfully.",
@@ -162,14 +575,17 @@ const getaudioUrl = async (req, res) => {
       });
     }
 
-    const base64Data = audio.replace(/^data:audio\/\w+;base64,/, "");
+    const isMp3 = /^data:audio\/(mp3|mpeg)/i.test(audio);
+    const ext = isMp3 ? "mp3" : "webm";
+    const contentType = isMp3 ? "audio/mpeg" : "audio/webm";
+    const base64Data = audio.replace(/^data:audio\/[^;]+(?:;[^;]+)*;base64,/i, "");
     const buffer = Buffer.from(base64Data, "base64");
 
     const params = {
       Bucket: process.env.AWS_BUCKETNAME,
-      Key: `audio/${Date.now()}.webm`,
+      Key: `audio/${Date.now()}.${ext}`,
       Body: buffer,
-      ContentType: "audio/webm",
+      ContentType: contentType,
       ACL:'public-read'
     };
 
@@ -182,6 +598,14 @@ const getaudioUrl = async (req, res) => {
     });
 
     await data.save();
+
+    dispatchDmNotification({
+      req,
+      toUsername: to,
+      text: awsUploadResponse.Location,
+      messageId: data._id,
+      type: "dm",
+    });
 
     return res.status(200).json({
       status: 200,
@@ -259,16 +683,13 @@ const sendMessageToGroup = async (req, res) => {
   // }
 
   try {
-    const chat = await Chat.findById(chatId).populate({
-      path: "users.userId",
-      select: "username email profilePicture",
-    });
+    const chat = await Chat.findById(chatId);
 
     if (!chat) {
       return res.status(404).json({ error: "Chat not found." });
     }
     const userInChat = chat.users.find(
-      (user) => user.userId._id.toString() === senderId.toString()
+      (user) => user.userId && user.userId.toString() === senderId.toString()
     );
 
     if (!userInChat) {
@@ -293,16 +714,27 @@ const sendMessageToGroup = async (req, res) => {
 
     chat.latestMessage = savedMessage._id;
     await chat.save();
-    const populatedMessage = await Messages.findById(savedMessage._id)
-      .populate("sender", "username profilePicture email")
-      .populate({
-        path: "chat",
-        populate: {
-          path: "users.userId",
-          select: "username email profilePicture",
-        },
-      });
+    const populatedMsgDoc = await Messages.findById(savedMessage._id)
+      .populate("chat");
+    const msgObj = populatedMsgDoc ? populatedMsgDoc.toObject() : savedMessage.toObject();
+    const [hydratedMsg] = await hydrateDocsWithHrmsUsers([msgObj], ["sender"]);
+    if (hydratedMsg.chat) {
+      const [hydratedChat] = await hydrateDocsWithHrmsUsers([hydratedMsg.chat], ["users.userId"]);
+      hydratedMsg.chat = hydratedChat;
+    }
+    const populatedMessage = hydratedMsg;
       // console.log("populatedMessage",populatedMessage);
+
+    dispatchGroupNotification({
+      req,
+      chat,
+      senderId,
+      senderName,
+      text: messageContent,
+      messageDetails,
+      messageId: savedMessage._id,
+      type: "group",
+    });
      
     res.status(200).json(populatedMessage);
   } catch (error) {
@@ -316,14 +748,12 @@ const sendMessageToGroup = async (req, res) => {
 const getGroupMessages = async (req, res) => {
   try {
     const { chatId, userId } = req.params;
+    const rawLimit = req.query.limit;
+    const rawBefore = req.query.before;
+    const hasPagination = rawLimit !== undefined || rawBefore !== undefined;
 
-    const chat = await Chat.findById(chatId).populate(
-      "users.userId",
-      "-password"
-    );
+    const chat = await Chat.findById(chatId).select("isGroupChat users").lean();
 
-    console.log("chat", chat);
-    
     if (!chat || !chat.isGroupChat) {
       return res
         .status(404)
@@ -331,7 +761,7 @@ const getGroupMessages = async (req, res) => {
     }
 
     const userDetail = chat.users.find(
-      (item) => item.userId._id.toString() === userId
+      (item) => item.userId && item.userId.toString() === userId
     );
     if (!userDetail) {
       return res.status(403).json({
@@ -340,35 +770,67 @@ const getGroupMessages = async (req, res) => {
       });
     }
 
-    const condition = { chat: chatId };
-    if (userDetail.status === "left" && userDetail.leftAt) {
-      condition.createdAt = { $lt: userDetail.leftAt };
-    } else {
-      //console.log("User is active in the group, fetching all messages.");
+    const condition = { chat: chatId, parentMessageId: null };
+    const upperBound =
+      userDetail.status === "left" && userDetail.leftAt
+        ? new Date(userDetail.leftAt)
+        : null;
+    const beforeDate = rawBefore ? new Date(rawBefore) : null;
+
+    if (upperBound && beforeDate && !isNaN(beforeDate.getTime())) {
+      condition.createdAt = { $lt: beforeDate < upperBound ? beforeDate : upperBound };
+    } else if (upperBound) {
+      condition.createdAt = { $lt: upperBound };
+    } else if (beforeDate && !isNaN(beforeDate.getTime())) {
+      condition.createdAt = { $lt: beforeDate };
     }
 
-    const messages = await Messages.find(condition)
-      .populate("sender", "username profilePicture email")
-      .sort({ createdAt: 1 });
+    let rawMessages;
+    let hasMore = false;
+    if (hasPagination) {
+      const safeLimit = Math.max(1, Math.min(100, Number(rawLimit) || 30));
+      const docs = await Messages.find(condition)
+        .sort({ createdAt: -1 })
+        .limit(safeLimit + 1)
+        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1 })
+        .lean();
+      hasMore = docs.length > safeLimit;
+      rawMessages = docs.slice(0, safeLimit).reverse();
+    } else {
+      rawMessages = await Messages.find(condition)
+        .sort({ createdAt: 1 })
+        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1 })
+        .lean();
+    }
+
+    const messages = await hydrateDocsWithHrmsUsers(rawMessages, ["sender"]);
 
     const projectedMessages = messages.map((msg) => ({
-      message: msg.message.text,
+      message: msg.message?.text || "",
       messageDetails: msg.messageDetails,
       date: msg.createdAt,
       id: msg._id,
-      fromSelf: msg.sender._id.toString() === userId,
+      replyCount: Number(msg.replyCount || 0),
+      lastReplyAt: msg.lastReplyAt || null,
+      lastReplySenderName: msg.lastReplySenderName || "",
+      isDeleted: Boolean(msg.isDeleted),
+      editedAt: msg.editedAt || null,
+      fromSelf: msg.sender?._id?.toString() === userId,
       sender: {
-        id: msg.sender._id,
-        username: msg.sender.username,
-        profilePicture: msg.sender.profilePicture,
-        email: msg.sender.email,
+        id: msg.sender?._id,
+        username: msg.sender?.username,
+        profilePicture: msg.sender?.profilePicture,
+        email: msg.sender?.email,
       },
     }));
+
+    const nextCursor = projectedMessages.length > 0 ? projectedMessages[0].date : null;
 
     return res.json({
       success: true,
       data: projectedMessages,
       users: chat.users,
+      ...(hasPagination ? { hasMore, nextCursor } : {}),
     });
   } catch (error) {
     //console.error("Error fetching group messages:", error);
@@ -391,10 +853,7 @@ const getUploadFileForGroup = async (req, res) => {
       });
     }
 
-    const chat = await Chat.findById(chatId).populate({
-      path: "users.userId",
-      select: "username email profilePicture",
-    });
+    const chat = await Chat.findById(chatId);
 
     if (!chat || !chat.isGroupChat) {
       return res.status(404).json({
@@ -404,7 +863,7 @@ const getUploadFileForGroup = async (req, res) => {
     }
 
     const userInChat = chat.users.find(
-      (user) => user.userId._id.toString() === sender.toString()
+      (user) => user.userId && user.userId.toString() === sender.toString()
     );
 
     if (!userInChat) {
@@ -443,6 +902,17 @@ const getUploadFileForGroup = async (req, res) => {
     
     await data.save();
 
+    dispatchGroupNotification({
+      req,
+      chat,
+      senderId: sender,
+      senderName,
+      text: awsuploads.data,
+      messageDetails: { fileName },
+      messageId: data._id,
+      type: "group",
+    });
+
     return res.status(200).json({
       status: 200,
       msg: "File uploaded to group chat",
@@ -469,13 +939,13 @@ const getAudioUrlForGroup = async (req, res) => {
       });
     }
 
-    const base64Data = audio.replace(/^data:audio\/\w+;base64,/, "");
+    const isMp3 = /^data:audio\/(mp3|mpeg)/i.test(audio);
+    const ext = isMp3 ? "mp3" : "webm";
+    const contentType = isMp3 ? "audio/mpeg" : "audio/webm";
+    const base64Data = audio.replace(/^data:audio\/[^;]+(?:;[^;]+)*;base64,/i, "");
     const buffer = Buffer.from(base64Data, "base64");
 
-    const chat = await Chat.findById(chatId).populate(
-      "users",
-      "username email profilePicture"
-    );
+    const chat = await Chat.findById(chatId);
 
     if (!chat) {
       return res.status(404).json({
@@ -492,7 +962,7 @@ const getAudioUrlForGroup = async (req, res) => {
     }
 
     const userInChat = chat.users.find(
-      (user) => user.userId._id.toString() === sender.toString()
+      (user) => user.userId && user.userId.toString() === sender.toString()
     );
 
     if (!userInChat) {
@@ -514,9 +984,9 @@ const getAudioUrlForGroup = async (req, res) => {
     // Prepare S3 upload parameters
     const params = {
       Bucket: process.env.AWS_BUCKETNAME,
-      Key: `audio/group/${Date.now()}.webm`,
+      Key: `audio/group/${Date.now()}.${ext}`,
       Body: buffer,
-      ContentType: "audio/webm",
+      ContentType: contentType,
       ACL:'public-read'
     };
 
@@ -532,6 +1002,16 @@ const getAudioUrlForGroup = async (req, res) => {
     });
 
     await messageData.save();
+
+    dispatchGroupNotification({
+      req,
+      chat,
+      senderId: sender,
+      senderName,
+      text: awsUploadResponse.Location,
+      messageId: messageData._id,
+      type: "group",
+    });
 
     return res.status(200).json({
       status: 200,
@@ -552,12 +1032,27 @@ const startCall = async(req, res) => {
       const { from, to, message } = req.body;
 
       const voiceCall = await Messages.create({
-          message: { text: message },
+          message: { text: message || "Voice Call" },
           users: [from, to],
           sender: from,
+          messageType: "call",
+          call: {
+            kind: "voice",
+            status: "ringing",
+            startedAt: null,
+            endedAt: null,
+            durationSec: 0,
+          },
       });
       
       if (voiceCall) {
+          dispatchDmNotification({
+            req,
+            toUsername: to,
+            text: message,
+            messageId: voiceCall._id,
+            type: "voice_call",
+          });
           res.status(201).json({
               status: 201,
               success: true,
@@ -584,12 +1079,27 @@ const startVideoCall = async (req, res) => {
   try {
     const { from, to, message } = req.body;
     const videoCall = await Messages.create({
-      message: { text: message },
+      message: { text: message || "Video Call" },
       users: [from, to],
       sender: from,
+      messageType: "call",
+      call: {
+        kind: "video",
+        status: "ringing",
+        startedAt: null,
+        endedAt: null,
+        durationSec: 0,
+      },
     });
 
     if (videoCall) {
+      dispatchDmNotification({
+        req,
+        toUsername: to,
+        text: message,
+        messageId: videoCall._id,
+        type: "video_call",
+      });
       res.status(201).json({
         status: 201,
         success: true,
@@ -614,10 +1124,7 @@ const startVideoCall = async (req, res) => {
 const startGroupCall = async (req, res) => {
   try {
     const { from, chatId, message } = req.body;
-    const chat = await Chat.findById(chatId).populate(
-      "users",
-      "username email profilePicture"
-    );
+    const chat = await Chat.findById(chatId);
 
     const groupVoiceCall = await Messages.create({
       message: { text: message },
@@ -627,6 +1134,15 @@ const startGroupCall = async (req, res) => {
     });
 
     if (groupVoiceCall) {
+      dispatchGroupNotification({
+        req,
+        chat,
+        senderId: req.identity?.subjectId || from,
+        senderName: from,
+        text: message,
+        messageId: groupVoiceCall._id,
+        type: "group_voice_call",
+      });
       res.status(201).json({
         status: 201,
         success: true,
@@ -651,10 +1167,7 @@ const startGroupCall = async (req, res) => {
 const startGroupVideoCall = async (req, res) => {
   try {
     const { from, chatId, message } = req.body;
-    const groupChat = await Chat.findById(chatId).populate(
-      "users",
-      "username email profilePicture"
-    );
+    const groupChat = await Chat.findById(chatId);
 
     const groupVideoCall = await Messages.create({
       message: { text: message },
@@ -663,6 +1176,15 @@ const startGroupVideoCall = async (req, res) => {
       sender: from,
     });
     if (groupVideoCall) {
+      dispatchGroupNotification({
+        req,
+        chat: groupChat,
+        senderId: req.identity?.subjectId || from,
+        senderName: from,
+        text: message,
+        messageId: groupVideoCall._id,
+        type: "group_video_call",
+      });
       res.status(201).json({
         status: 201,
         success: true,
@@ -687,7 +1209,7 @@ const startGroupVideoCall = async (req, res) => {
 const sendMessageToChannel = async (req,res)=>{
 try {
   const {channelId, senderId,senderName, messageContent, messageDetails} = req.body
-  const channel = await Channel.findById(channelId).populate({path:"participants.user",select:"username email profilePicture"})
+  const channel = await Channel.findById(channelId)
   if(!channel){
     return res.status(404).json({message:"Channel Not Found"})
   }
@@ -710,11 +1232,25 @@ try {
   channel.messages.push(newMessage._id)
   await channel.save()
  
-  const populatedChannelMessage = await Messages.findById(newMessage._id)
-  .populate("sender","username profilePicture email") .populate({path:"channels",populate:{
-    path:"participants.user", select:"username email profilePicture"
-  }})
+  const rawChannelMessage = await Messages.findById(newMessage._id).populate("channels").lean();
+  const [hydratedChannelMsg] = await hydrateDocsWithHrmsUsers([rawChannelMessage], ["sender"]);
+  if (hydratedChannelMsg && hydratedChannelMsg.channels) {
+    const [hydratedChannel] = await hydrateDocsWithHrmsUsers([hydratedChannelMsg.channels], ["participants.user"]);
+    hydratedChannelMsg.channels = hydratedChannel;
+  }
+  const populatedChannelMessage = hydratedChannelMsg;
 //  console.log("populatedChannelMessage",populatedChannelMessage);
+
+  dispatchChannelNotification({
+    req,
+    channel,
+    senderId,
+    senderName,
+    text: messageContent,
+    messageDetails,
+    messageId: newMessage._id,
+    type: "channel",
+  });
   
   return res.status(201).json({message:"Message Sent",data:populatedChannelMessage})
 } catch (error) {
@@ -726,14 +1262,14 @@ try {
 const getChannelMessages = async (req, res) => {
   try {
     const { channelId, userId } = req.params;
+    const rawLimit = req.query.limit;
+    const rawBefore = req.query.before;
+    const hasPagination = rawLimit !== undefined || rawBefore !== undefined;
 
-    // Find the channel and populate participant details
-    const channel = await Channel.findById(channelId).populate(
-      "participants.user",
-      "username email profilePicture"
-    );
+    const channel = await Channel.findById(channelId)
+      .select("isChannel participants")
+      .lean();
 
-    
     // Check if the channel exists and is a valid channel
     if (!channel || !channel.isChannel) {
       return res.status(404).json({
@@ -742,45 +1278,64 @@ const getChannelMessages = async (req, res) => {
       });
     }
 
-    // // Check if the user is part of the channel
-    // const userIsParticipant = channel.participants.some(
-    //   (participant) => participant.user._id.toString() === userId
-    // );
+    const condition = { channels: channelId, parentMessageId: null };
+    if (rawBefore) {
+      const beforeDate = new Date(rawBefore);
+      if (!isNaN(beforeDate.getTime())) {
+        condition.createdAt = { $lt: beforeDate };
+      }
+    }
 
-    // if (!userIsParticipant) {
-    //   return res.status(403).json({
-    //     success: false,
-    //     message: "You are not a participant of this channel.",
-    //   });
-    // }
+    let rawMessages;
+    let hasMore = false;
+    if (hasPagination) {
+      const safeLimit = Math.max(1, Math.min(100, Number(rawLimit) || 30));
+      const docs = await Messages.find(condition)
+        .sort({ createdAt: -1 })
+        .limit(safeLimit + 1)
+        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1 })
+        .lean();
+      hasMore = docs.length > safeLimit;
+      rawMessages = docs.slice(0, safeLimit).reverse();
+    } else {
+      rawMessages = await Messages.find(condition)
+        .sort({ createdAt: 1 })
+        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1 })
+        .lean();
+    }
 
-    // Fetch the messages associated with this channel
-    const messages = await Messages.find({ channels: channelId })
-      .populate("sender", "username profilePicture email")
-      .sort({ createdAt: 1 });
-      
+    const messages = await hydrateDocsWithHrmsUsers(rawMessages, ["sender"]);
+
     // Project the messages to match the desired response structure
     const projectedChannelMessages = messages.map((msg) => ({
-      message: msg.message.text,
+      message: msg.message?.text || "",
       messageDetails: msg.messageDetails,
       date: msg.createdAt,
       id: msg._id,
-      fromSelf: msg.sender._id.toString() === userId,
+      replyCount: Number(msg.replyCount || 0),
+      lastReplyAt: msg.lastReplyAt || null,
+      lastReplySenderName: msg.lastReplySenderName || "",
+      isDeleted: Boolean(msg.isDeleted),
+      editedAt: msg.editedAt || null,
+      fromSelf: msg.sender?._id?.toString() === userId,
       sender: {
-        id: msg.sender._id,
-        username: msg.sender.username,
-        profilePicture: msg.sender.profilePicture,
-        email: msg.sender.email,
+        id: msg.sender?._id,
+        username: msg.sender?.username,
+        profilePicture: msg.sender?.profilePicture,
+        email: msg.sender?.email,
       },
     }));
 
-    
+    const nextCursor =
+      projectedChannelMessages.length > 0 ? projectedChannelMessages[0].date : null;
+
     // Return the response
     return res.status(200).json({
       success: true,
       message: "Messages fetched successfully.",
       data: projectedChannelMessages,
       participants: channel.participants,
+      ...(hasPagination ? { hasMore, nextCursor } : {}),
     });
   } catch (error) {
     console.error("Error fetching channel messages:", error);
@@ -802,10 +1357,7 @@ const getUploadFileForChannel = async (req, res) => {
     return res.status(400).json({ message: "Channel ID and sender are required." });
   }
 
-  const channel = await Channel.findById(channelId).populate({
-    path: "participants.user", 
-    select: "username email profilePicture",
-  })
+  const channel = await Channel.findById(channelId)
 
   if (!channel || !channel.isChannel) {
     return res.status(404).json({ message: "Channel not found." });
@@ -829,6 +1381,16 @@ const getUploadFileForChannel = async (req, res) => {
   })
 
   await newMessage.save()
+  dispatchChannelNotification({
+    req,
+    channel,
+    senderId: sender,
+    senderName,
+    text: awsuploads.data,
+    messageDetails: { fileName },
+    messageId: newMessage._id,
+    type: "channel",
+  });
   return res.status(200).json({ message: "File uploaded successfully." ,data: newMessage });
  } catch (error) {
   console.error("Error uploading file:", error);
@@ -842,22 +1404,22 @@ const getAudioForChannel = async(req, res) => {
     if(!audio || !channelId){
       return res.status(400).json({message:"Audio and Channel ID are required"})
     }
-    const base64Data = audio.replace(/^data:audio\/\w+;base64,/, "");
+    const isMp3 = /^data:audio\/(mp3|mpeg)/i.test(audio);
+    const ext = isMp3 ? "mp3" : "webm";
+    const contentType = isMp3 ? "audio/mpeg" : "audio/webm";
+    const base64Data = audio.replace(/^data:audio\/[^;]+(?:;[^;]+)*;base64,/i, "");
     const buffer = Buffer.from(base64Data, "base64");
 
-    const channel = await Channel.findById(channelId).populate({
-      path: "participants.user", 
-      select: "username email profilePicture",
-    })
+    const channel = await Channel.findById(channelId)
 
     if (!channel || !channel.isChannel) {        
       return res.status(404).json({ message: "Channel not found." });
     }
     const params = {
       Bucket: process.env.AWS_BUCKETNAME,
-      Key: `audio/channel/${Date.now()}.webm`,
+      Key: `audio/channel/${Date.now()}.${ext}`,
       Body: buffer,
-      ContentType: "audio/webm",
+      ContentType: contentType,
       ACL:'public-read'
     };
 
@@ -873,6 +1435,15 @@ const getAudioForChannel = async(req, res) => {
     })
 
     await newMessage.save()
+    dispatchChannelNotification({
+      req,
+      channel,
+      senderId: sender,
+      senderName,
+      text: awsUploadResponse.Location,
+      messageId: newMessage._id,
+      type: "channel",
+    });
     return res.status(200).json({ message: "Audio uploaded successfully." ,data: newMessage });
   } catch (error) {
     console.error("Error uploading audio:", error);
@@ -880,9 +1451,405 @@ const getAudioForChannel = async(req, res) => {
     }
  
 }
+const getRecentChats = async (req, res) => {
+  try {
+    const userId = req.user?.id || req.identity?.subjectId;
+    const hrmsUser = await findHrmsUserById(userId);
+    if (!hrmsUser || !hrmsUser.username) {
+      return res.status(401).json({ status: false, msg: "Unauthorized" });
+    }
+
+    const myUsername = hrmsUser.username;
+    const fortyEightHoursAgo = new Date(Date.now() - 48 * 60 * 60 * 1000);
+
+    const dmPromise = Messages.aggregate([
+      {
+        $match: {
+          users: myUsername,
+          parentMessageId: null,
+          createdAt: { $gte: fortyEightHoursAgo },
+          $and: [
+            { $or: [{ chat: { $exists: false } }, { chat: null }] },
+            { $or: [{ channels: { $exists: false } }, { channels: null }] },
+          ],
+        },
+      },
+      {
+        $project: {
+          createdAt: 1,
+          otherUser: {
+            $first: {
+              $filter: {
+                input: "$users",
+                as: "u",
+                cond: { $ne: ["$$u", myUsername] },
+              },
+            },
+          },
+        },
+      },
+      {
+        $match: {
+          otherUser: { $type: "string", $ne: "" },
+        },
+      },
+      {
+        $group: {
+          _id: "$otherUser",
+          lastMessageAt: { $max: "$createdAt" },
+        },
+      },
+      { $sort: { lastMessageAt: -1 } },
+      { $limit: 5 },
+      {
+        $project: {
+          _id: 0,
+          type: { $literal: "dm" },
+          username: "$_id",
+          lastMessageAt: 1,
+        },
+      },
+    ]);
+
+    const groupPromise = (async () => {
+      const userGroups = await Chat.find({
+        isGroupChat: true,
+        users: {
+          $elemMatch: {
+            userId: userId,
+            status: { $ne: "left" },
+          },
+        },
+      })
+        .select("_id chatName")
+        .lean();
+
+      if (!userGroups.length) return [];
+
+      const groupIds = userGroups.map((g) => g._id);
+      const nameById = new Map(userGroups.map((g) => [String(g._id), g.chatName]));
+
+      const groupAgg = await Messages.aggregate([
+        {
+          $match: {
+            chat: { $in: groupIds },
+            createdAt: { $gte: fortyEightHoursAgo },
+          },
+        },
+        {
+          $group: {
+            _id: "$chat",
+            lastMessageAt: { $max: "$createdAt" },
+          },
+        },
+        { $sort: { lastMessageAt: -1 } },
+        { $limit: 5 },
+      ]);
+
+      return groupAgg.map((g) => ({
+        type: "group",
+        chatId: String(g._id),
+        chatName: nameById.get(String(g._id)) || "",
+        lastMessageAt: g.lastMessageAt,
+      }));
+    })();
+
+    const [dmRecent, groupRecent] = await Promise.all([dmPromise, groupPromise]);
+
+    const recent = [...dmRecent, ...groupRecent]
+      .sort((a, b) => new Date(b.lastMessageAt) - new Date(a.lastMessageAt))
+      .slice(0, 5);
+
+    return res.status(200).json({ status: true, data: recent });
+  } catch (error) {
+    console.error("Error fetching recent chats:", error.message);
+    return res.status(500).json({ status: false, msg: "Server error" });
+  }
+};
+
+const markMessagesDelivered = async (req, res) => {
+  try {
+    const userId = req.identity?.subjectId || req.user?.id;
+    const recipient = await findHrmsUserById(userId);
+    if (!recipient?.username) {
+      return res.status(401).json({ status: false, msg: "Unauthorized" });
+    }
+
+    const orgId = req.identity?.orgId || "";
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+    const { messageIds, fromUsername } = req.body || {};
+
+    if (fromUsername) {
+      const candidates = await listAuthorizedChatUsers({
+        excludeId: userId,
+        search: fromUsername,
+        orgId,
+        isGlobalSuper,
+      });
+      const targetKey = String(fromUsername).trim().toLowerCase();
+      const senderUser = (candidates || []).find(
+        (u) => String(u?.username || "").trim().toLowerCase() === targetKey
+      );
+      if (!senderUser) {
+        return res.status(403).json({ status: false, msg: "Forbidden" });
+      }
+    }
+
+    const filter = {
+      users: recipient.username,
+      sender: fromUsername ? String(fromUsername) : { $ne: recipient.username },
+      deliveredAt: null,
+      $and: [
+        { $or: [{ chat: { $exists: false } }, { chat: null }] },
+        { $or: [{ channels: { $exists: false } }, { channels: null }] },
+      ],
+    };
+
+    if (Array.isArray(messageIds) && messageIds.length > 0) {
+      filter._id = { $in: messageIds };
+    }
+
+    const pending = await Messages.find(filter)
+      .select("_id sender")
+      .lean();
+
+    if (pending.length === 0) {
+      return res.status(200).json({ status: true, updatedCount: 0 });
+    }
+
+    const now = new Date();
+    const ids = pending.map((m) => m._id);
+    await Messages.updateMany(
+      { _id: { $in: ids }, deliveredAt: null },
+      { $set: { deliveredAt: now } }
+    );
+
+    // Notify online senders by socket
+    const bySender = new Map();
+    for (const m of pending) {
+      if (!m.sender) continue;
+      if (!bySender.has(m.sender)) bySender.set(m.sender, []);
+      bySender.get(m.sender).push(String(m._id));
+    }
+
+    const io = req.app?.get("io");
+    const onlineUsers = global.onlineUsers;
+    if (io) {
+      for (const [senderUsername, msgIds] of bySender.entries()) {
+        const senderCandidates = await listAuthorizedChatUsers({
+          excludeId: userId,
+          search: senderUsername,
+          orgId,
+          isGlobalSuper,
+        });
+        const skey = String(senderUsername).trim().toLowerCase();
+        const senderMatch = (senderCandidates || []).find(
+          (u) => String(u?.username || "").trim().toLowerCase() === skey
+        );
+        const statusPayload = {
+          ids: msgIds,
+          deliveredAt: now,
+          recipientUsername: recipient.username,
+        };
+        if (senderMatch?._id) {
+          io.to(`user:${String(senderMatch._id)}`).emit("messages:status", statusPayload);
+        }
+        const senderSocketId = onlineUsers?.get(senderUsername);
+        if (senderSocketId) {
+          io.to(senderSocketId).emit("messages:status", statusPayload);
+        }
+      }
+    }
+
+    return res.status(200).json({ status: true, updatedCount: ids.length, deliveredAt: now });
+  } catch (error) {
+    console.error("markMessagesDelivered error:", error.message);
+    return res.status(500).json({ status: false, msg: "Server error" });
+  }
+};
+
+const markMessagesRead = async (req, res) => {
+  try {
+    const userId = req.identity?.subjectId || req.user?.id;
+    const reader = await findHrmsUserById(userId);
+    if (!reader?.username) {
+      return res.status(401).json({ status: false, msg: "Unauthorized" });
+    }
+
+    const { fromUsername, messageIds } = req.body || {};
+    if (!fromUsername) {
+      return res.status(400).json({ status: false, msg: "fromUsername is required" });
+    }
+
+    const orgId = req.identity?.orgId || "";
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+    const candidates = await listAuthorizedChatUsers({
+      excludeId: userId,
+      search: fromUsername,
+      orgId,
+      isGlobalSuper,
+    });
+    const targetKey = String(fromUsername).trim().toLowerCase();
+    const senderUser = (candidates || []).find(
+      (u) => String(u?.username || "").trim().toLowerCase() === targetKey
+    );
+    if (!senderUser) {
+      return res.status(403).json({ status: false, msg: "Forbidden" });
+    }
+
+    const filter = {
+      users: { $all: [reader.username, senderUser.username] },
+      sender: senderUser.username,
+      readAt: null,
+      $and: [
+        { $or: [{ chat: { $exists: false } }, { chat: null }] },
+        { $or: [{ channels: { $exists: false } }, { channels: null }] },
+      ],
+    };
+
+    if (Array.isArray(messageIds) && messageIds.length > 0) {
+      filter._id = { $in: messageIds };
+    }
+
+    const unread = await Messages.find(filter).select("_id deliveredAt").lean();
+    if (unread.length === 0) {
+      return res.status(200).json({ status: true, updatedCount: 0 });
+    }
+
+    const now = new Date();
+    const allIds = unread.map((m) => m._id);
+    const undeliveredIds = unread.filter((m) => !m.deliveredAt).map((m) => m._id);
+
+    await Messages.updateMany(
+      { _id: { $in: allIds }, readAt: null },
+      { $set: { readAt: now } }
+    );
+    if (undeliveredIds.length > 0) {
+      await Messages.updateMany(
+        { _id: { $in: undeliveredIds }, deliveredAt: null },
+        { $set: { deliveredAt: now } }
+      );
+    }
+
+    const io = req.app?.get("io");
+    const onlineUsers = global.onlineUsers;
+    if (io) {
+      const statusPayload = {
+        ids: allIds.map(String),
+        deliveredAt: now,
+        readAt: now,
+        recipientUsername: reader.username,
+      };
+      // Emit to ALL sockets/tabs of the sender via their authenticated user:<id> room
+      io.to(`user:${String(senderUser._id)}`).emit("messages:status", statusPayload);
+      const senderSocketId = onlineUsers?.get(senderUser.username);
+      if (senderSocketId) {
+        io.to(senderSocketId).emit("messages:status", statusPayload);
+      }
+    }
+
+    return res.status(200).json({ status: true, updatedCount: allIds.length, readAt: now });
+  } catch (error) {
+    console.error("markMessagesRead error:", error.message);
+    return res.status(500).json({ status: false, msg: "Server error" });
+  }
+};
+
+const finalizeCallMessage = async (req, res) => {
+  try {
+    const userId = req.identity?.subjectId || req.user?.id;
+    const actor = await findHrmsUserById(userId);
+    if (!actor?.username) {
+      return res.status(401).json({ status: false, msg: "Unauthorized" });
+    }
+
+    const { id } = req.params;
+    const { status, startedAt, endedAt, durationSec } = req.body || {};
+    const allowedStatuses = ["completed", "missed", "declined", "cancelled", "failed"];
+    const safeStatus = allowedStatuses.includes(status) ? status : "completed";
+
+    const existing = await Messages.findById(id).lean();
+    if (!existing) {
+      return res.status(404).json({ status: false, msg: "Call message not found" });
+    }
+
+    const isParticipant =
+      existing.sender === actor.username ||
+      (Array.isArray(existing.users) && existing.users.includes(actor.username));
+    if (!isParticipant) {
+      return res.status(403).json({ status: false, msg: "Forbidden" });
+    }
+
+    const startMs = startedAt ? Date.parse(startedAt) : NaN;
+    const endMs = endedAt ? Date.parse(endedAt) : Date.now();
+    const computedDuration =
+      Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs
+        ? Math.round((endMs - startMs) / 1000)
+        : Math.max(0, Number(durationSec) || 0);
+
+    const nextCall = {
+      kind: existing.call?.kind || (/video/i.test(existing.message?.text || "") ? "video" : "voice"),
+      status: safeStatus,
+      startedAt: Number.isFinite(startMs) ? new Date(startMs) : existing.call?.startedAt || null,
+      endedAt: Number.isFinite(endMs) ? new Date(endMs) : new Date(),
+      durationSec: safeStatus === "completed" ? computedDuration : 0,
+    };
+
+    const updated = await Messages.findByIdAndUpdate(
+      id,
+      {
+        $set: {
+          messageType: "call",
+          call: nextCall,
+        },
+      },
+      { new: true }
+    ).lean();
+
+    const io = req.app?.get("io");
+    const onlineUsers = global.onlineUsers;
+    const callUpdatePayload = {
+      id: String(updated._id),
+      messageId: String(updated._id),
+      messageType: "call",
+      call: updated.call,
+    };
+    if (io && Array.isArray(updated.users)) {
+      const orgUsers = await listAuthorizedChatUsers({
+        excludeId: null,
+        orgId: req.identity?.orgId || "",
+        isGlobalSuper: req.identity?.globalRole === "super_admin",
+      }).catch(() => []);
+      const nameToId = new Map(
+        (orgUsers || []).map((u) => [String(u.username || "").trim().toLowerCase(), String(u._id)])
+      );
+      for (const uname of updated.users) {
+        const uid = nameToId.get(String(uname || "").trim().toLowerCase());
+        if (uid) {
+          io.to(`user:${uid}`).emit("messages:call-updated", callUpdatePayload);
+        } else if (onlineUsers) {
+          const sockId = onlineUsers.get(uname);
+          if (sockId) {
+            io.to(sockId).emit("messages:call-updated", callUpdatePayload);
+          }
+        }
+      }
+    }
+
+    return res.status(200).json({ status: true, data: updated });
+  } catch (error) {
+    console.error("finalizeCallMessage error:", error.message);
+    return res.status(500).json({ status: false, msg: "Server error" });
+  }
+};
+
 module.exports = {
   addMessage,
   getallMessage,
+  getRecentChats,
+  markMessagesDelivered,
+  markMessagesRead,
+  finalizeCallMessage,
   getMsgHistory,
   getUploadFile,
   getUploadFileUrl,

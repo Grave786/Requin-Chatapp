@@ -47,8 +47,15 @@ const userSchema = new mongoose.Schema({
     },
     password:{
         type:String,
-        required:true,
         min:8
+    },
+    hrmsIdentityId: {
+        type: mongoose.Schema.Types.ObjectId,
+        index: true,
+    },
+    hrmsIdentityType: {
+        type: String,
+        enum: ["Employee", "SuperAdmin"],
     },
     role:{
         type:String,

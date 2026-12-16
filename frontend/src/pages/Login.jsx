@@ -1,12 +1,20 @@
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ToastContainer, toast } from 'react-toastify';
-import 'react-toastify/dist/ReactToastify.css';
+import {
+  Eye,
+  EyeOff,
+  User,
+  Lock,
+  Check,
+  ArrowRight,
+} from 'lucide-react';
+import { toast } from 'react-toastify';
 import axios from "axios";
 import { loginRoute, fetchingCurrentUserDetails } from '../utilis/APIRoutes';
-import { ReactComponent as Logo } from "../utilis/Images/newLogo.svg";
-import logo_copy2 from "../utilis/Images/logo_copy2.png";
+import { hasActiveSession, saveAuthSession } from '../utilis/authStorage';
+import { TextField, Button } from '../components/ui';
+import AuthShell from '../components/auth/AuthShell';
 
 function Login() {
 
@@ -16,6 +24,16 @@ function Login() {
     password: "",
   });
   const [userRole, setUserRole] = useState();
+  const [showPassword, setShowPassword] = useState(false);
+  const [rememberMe, setRememberMe] = useState(true);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState({ username: "", password: "" });
+  const [shake, setShake] = useState(false);
+  const [caps, setCaps] = useState(false);
+
+  const identifierRef = useRef(null);
+  const passwordRef = useRef(null);
+  const shakeTimerRef = useRef(null);
 
   const toastOptions = {
     position: "top-right",
@@ -26,25 +44,64 @@ function Login() {
   };
 
   useEffect(() => {
-    if (localStorage.getItem("chat-app-user")) {
+    if (hasActiveSession()) {
       navigate("/");
+      return;
     }
+    if (values.username) {
+      passwordRef.current?.focus();
+    } else {
+      identifierRef.current?.focus();
+    }
+    return () => {
+      if (shakeTimerRef.current) clearTimeout(shakeTimerRef.current);
+    };
   }, [navigate]);
+
+  const triggerShake = () => {
+    if (shakeTimerRef.current) clearTimeout(shakeTimerRef.current);
+    setShake(false);
+    requestAnimationFrame(() => {
+      setShake(true);
+      shakeTimerRef.current = setTimeout(() => {
+        setShake(false);
+      }, 500);
+    });
+  };
 
   const handleSubmit = async (event) => {
     event.preventDefault();
+    if (isSubmitting) return;
+
+    const nextErrors = {
+      username: values.username.trim() === "" ? "Enter your email or employee ID" : "",
+      password: values.password === "" ? "Enter your password" : "",
+    };
+    if (nextErrors.username || nextErrors.password) {
+      setFieldErrors(nextErrors);
+      triggerShake();
+      return;
+    }
+
     if (handleValidation()) {
       const { username, password } = values;
+      setIsSubmitting(true);
       try {
         const { data } = await axios.post(loginRoute, {
+          email: username,
           username,
           password,
         });
         if (data.status === 400) {
           toast.error(data.msg, toastOptions);
+          triggerShake();
         }
         if (data.status === 200) {
-          localStorage.setItem("chat-app-user", JSON.stringify(data.data._id));
+          saveAuthSession({
+            userId: data.data._id,
+            token: data.token,
+            remember: rememberMe,
+          });
           
           // Fetch user role immediately after logging in
           const response = await axios.get(`${fetchingCurrentUserDetails}/${data.data._id}`);
@@ -58,7 +115,14 @@ function Login() {
           }
         }
       } catch (error) {
-        toast.error("An error occurred. Please try again.", toastOptions);
+        const msg =
+          error?.response?.data?.msg ||
+          error?.response?.data?.message ||
+          "An error occurred. Please try again.";
+        toast.error(msg, toastOptions);
+        triggerShake();
+      } finally {
+        setIsSubmitting(false);
       }
     }
   };
@@ -76,48 +140,118 @@ function Login() {
   };
 
   const handleChange = (event) => {
-    setValues({ ...values, [event.target.name]: event.target.value });
+    const { name, value } = event.target;
+    setValues({ ...values, [name]: value });
+    if (fieldErrors[name]) {
+      setFieldErrors((prev) => ({ ...prev, [name]: "" }));
+    }
   };
 
   return (
-    <>
-      <div className="flex min-h-screen items-center justify-center p-4">
-        <div className="w-full max-w-md p-8 space-y-6 rounded-lg bg-[#f8faff] shadow-2xl border border-gray-600">
-          <div className='flex items-center justify-center space-x-24 top-0 pt-0 h-20 w-full'>
-            <img src={logo_copy2} alt="" className='h-full w-40 object-cover'/>
+    <AuthShell backTo="/" backLabel="Back to home">
+      <form
+        onSubmit={handleSubmit}
+        noValidate
+        className={`w-full rounded-2xl border border-rq-line bg-rq-sidebar p-8 shadow-xl rq-rise ${
+          shake ? "rq-shake" : ""
+        }`}
+      >
+        <h1 className="text-3xl font-bold text-rq-text">Welcome back</h1>
+        <p className="text-rq-muted mt-1 mb-7 text-sm">
+          Sign in to your Requin Chat workspace
+        </p>
+
+        <div className="space-y-5">
+          <div className="rq-rise" style={{ animationDelay: "120ms" }}>
+            <TextField
+              id="login-identifier"
+              inputRef={identifierRef}
+              label="Email or Employee ID"
+              name="username"
+              icon={User}
+              placeholder="name@requinsolutions.com or REQ123"
+              autoComplete="username"
+              value={values.username}
+              onChange={handleChange}
+              error={fieldErrors.username}
+            />
           </div>
-          <h2 className="text-center text-2xl font-bold text-gray-700">Chat Application</h2>
-          <h3 className="text-center text-medium text-gray-500 mt-2">Enter Credentials to Login</h3>
-          <form onSubmit={handleSubmit} className="space-y-6">
-            <div className="relative">
-              <input
-                type="text"
-                name="username"
-                placeholder="Username"
-                onChange={handleChange}
-                className="w-full p-4 text-lg rounded-lg bg-[#e9e9e9] text-gray-700 border border-greenAccent focus:border-greenPrimary outline-none transition duration-200 shadow-inner"
-              />
-            </div>
-            <div className="relative">
-              <input
-                type="password"
-                name="password"
-                placeholder="Password"
-                onChange={handleChange}
-                className="w-full p-4 text-lg rounded-lg bg-[#e9e9e9] text-gray-700 border border-greenAccent focus:border-greenPrimary outline-none transition duration-200 shadow-inner"
-              />
-            </div>
-            <button
-              type="submit"
-              className="w-full py-2 text-lg font-semibold rounded-xl bg-[#0682f6] text-white hover:bg-gradient-to-l transition duration-200"
+
+          <div className="rq-rise" style={{ animationDelay: "180ms" }}>
+            <TextField
+              id="login-password"
+              inputRef={passwordRef}
+              label="Password"
+              name="password"
+              icon={Lock}
+              type={showPassword ? "text" : "password"}
+              placeholder="Enter your password"
+              autoComplete="current-password"
+              value={values.password}
+              onChange={handleChange}
+              onKeyUp={(e) =>
+                setCaps(
+                  Boolean(
+                    e.getModifierState && e.getModifierState("CapsLock")
+                  )
+                )
+              }
+              hint={caps ? "Caps Lock is on" : undefined}
+              error={fieldErrors.password}
+              rightSlot={
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? "Hide password" : "Show password"}
+                  className="p-1.5 rounded-lg text-rq-faint hover:text-rq-text hover:bg-rq-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rq-accent transition"
+                >
+                  {showPassword ? (
+                    <EyeOff className="h-4 w-4" aria-hidden="true" />
+                  ) : (
+                    <Eye className="h-4 w-4" aria-hidden="true" />
+                  )}
+                </button>
+              }
+            />
+          </div>
+
+          <label className="flex items-center gap-2.5 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={rememberMe}
+              onChange={(e) => setRememberMe(e.target.checked)}
+              className="sr-only peer"
+            />
+            <span
+              aria-hidden="true"
+              className={`h-5 w-5 rounded-md border flex items-center justify-center transition peer-focus-visible:ring-2 peer-focus-visible:ring-rq-accent ${
+                rememberMe
+                  ? "bg-rq-accent border-rq-accent text-white"
+                  : "bg-rq-elevated border-rq-line text-transparent"
+              }`}
             >
-              Login
-            </button>
-          </form>
+              <Check className="h-3.5 w-3.5" />
+            </span>
+            <span className="text-sm text-rq-muted">Remember me</span>
+          </label>
+
+          <Button
+            type="submit"
+            size="lg"
+            fullWidth
+            loading={isSubmitting}
+            loadingText="Signing in..."
+            icon={<ArrowRight className="h-4 w-4" aria-hidden="true" />}
+          >
+            Sign in
+          </Button>
+
+          <p className="text-center text-sm text-rq-muted">
+            Need help signing in? Contact HR or IT support.
+          </p>
         </div>
-      </div>
-      <ToastContainer />
-    </>
+      </form>
+    </AuthShell>
   );
 }
 

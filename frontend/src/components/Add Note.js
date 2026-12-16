@@ -1,104 +1,221 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import axios from "axios";
+import { Check, AlertCircle } from "lucide-react";
+import { host } from "../utilis/APIRoutes";
+import { ModalShell, Spinner } from "./ui";
 
 const NoteEditor = ({ userDetails, onClose, note, onSave }) => {
   const [title, setTitle] = useState("");
   const [tags, setTags] = useState([]);
   const [description, setDescription] = useState("");
+  const [isSaving, setIsSaving] = useState(false);
+  const [saveStatus, setSaveStatus] = useState("idle"); // "idle" | "saving" | "saved" | "error"
+  const [saveError, setSaveError] = useState("");
+  const initializedRef = useRef(false);
+
+  const draftKey = `rq-note-draft:${userDetails?._id || "anon"}:${note?._id || "new"}`;
 
   useEffect(() => {
-    if (note) {
-      setTitle(note.title || "");
-      setTags(note.tags || []);
-      setDescription(note.description || "");
+    let restored = null;
+    try {
+      const raw = sessionStorage.getItem(draftKey);
+      if (raw) restored = JSON.parse(raw);
+    } catch {
+      restored = null;
     }
-  }, [note]);
+
+    if (restored && (restored.title || restored.description || restored.tags?.length)) {
+      setTitle(restored.title || "");
+      setTags(Array.isArray(restored.tags) ? restored.tags : []);
+      setDescription(restored.description || "");
+    } else if (note) {
+      setTitle(note.title || "");
+      setTags(Array.isArray(note.tags) ? note.tags : []);
+      setDescription(note.description || "");
+    } else {
+      setTitle("");
+      setTags([]);
+      setDescription("");
+    }
+    initializedRef.current = true;
+  }, [note, draftKey]);
+
+  // Debounced local draft preservation so unsaved edits survive navigation
+  useEffect(() => {
+    if (!initializedRef.current) return;
+    const timer = setTimeout(() => {
+      try {
+        if (!title && !description && tags.length === 0) {
+          sessionStorage.removeItem(draftKey);
+        } else {
+          sessionStorage.setItem(
+            draftKey,
+            JSON.stringify({ title, description, tags })
+          );
+        }
+      } catch {
+        // ignore storage quota errors
+      }
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [title, description, tags, draftKey]);
+
+  const clearDraft = () => {
+    try {
+      sessionStorage.removeItem(draftKey);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleCancel = () => {
+    if (isSaving) return;
+    clearDraft();
+    onClose?.();
+  };
 
   const handleSave = async () => {
-    // Ensure title and description are not empty before saving
+    if (isSaving) return;
     if (!title.trim() || !description.trim()) {
-      console.error("Title or description cannot be empty");
+      setSaveStatus("error");
+      setSaveError("Title and description are required.");
       return;
     }
 
+    setIsSaving(true);
+    setSaveStatus("saving");
+    setSaveError("");
+
+    const cleanTags = tags.map((t) => String(t).trim()).filter(Boolean);
     const noteData = {
-      title,
-      description,
-      tags,
+      title: title.trim(),
+      description: description.trim(),
+      tags: cleanTags,
     };
 
-    console.log("Note Data to be saved:", noteData); // Log the data being sent
-
     try {
-      if (note && note._id) {
-        console.log("Editing an existing note with ID:", note._id); // Log the note ID
-        const response = await axios.put(
-          `http://localhost:5000/api/notes/editnotes/${userDetails._id}/${note._id}`,
-          noteData
-        );
-        console.log("Edit note response:", response.data); // Log the response
-      } else {
-        console.log("Creating a new note for user ID:", userDetails._id); // Log the user ID
-        const response = await axios.post(
-          `http://localhost:5000/api/notes/addNote/${userDetails._id}`,
-          noteData
-        );
-        console.log("Add note response:", response.data); // Log the response
+      const isEdit = Boolean(note && note._id);
+      const response = isEdit
+        ? await axios.put(
+            `${host}/api/notes/editnotes/${userDetails._id}/${note._id}`,
+            noteData
+          )
+        : await axios.post(
+            `${host}/api/notes/addNote/${userDetails._id}`,
+            noteData
+          );
+
+      const savedNote = response.data?.data;
+      clearDraft();
+      setSaveStatus("saved");
+      if (onSave) {
+        onSave(savedNote, { isEdit });
       }
-      console.log("Note saved successfully"); // Confirmation log
-      onSave(); // Trigger parent callback after saving
-      onClose(); // Close the editor
+      onClose?.();
     } catch (error) {
-      console.error("Error saving note:", error.message); // Log the error message
-      console.error("Error details:", error.response?.data || error); // Log additional error details if available
+      setSaveStatus("error");
+      setSaveError(
+        error?.response?.data?.message ||
+          error?.response?.data?.error ||
+          "Could not save note. Please retry."
+      );
+    } finally {
+      setIsSaving(false);
     }
   };
 
   return (
-    <div className="h-[40rem] lg:w-[30rem] flex flex-col bg-gray-100 p-4 md:p-8 mt-16">
-      {/* Header Section */}
-      <div className="flex items-center justify-between px-4 py-3 bg-blue-600 text-white rounded-md">
-        <input
-          type="text"
-          placeholder="Enter a title..."
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          className="w-full bg-transparent outline-none placeholder-gray-200 text-lg font-semibold"
-        />
-      </div>
+    <ModalShell
+      open={true}
+      onClose={() => {
+        if (!isSaving) onClose?.();
+      }}
+      title={note && note._id ? "Edit Note" : "New Note"}
+      footer={
+        <div className="flex items-center justify-between gap-3">
+          <div className="text-xs flex items-center gap-1.5 min-w-0">
+            {saveStatus === "saving" && (
+              <>
+                <Spinner size={13} />
+                <span className="text-rq-muted">Saving...</span>
+              </>
+            )}
+            {saveStatus === "saved" && (
+              <>
+                <Check size={14} className="text-rq-accent" />
+                <span className="text-rq-accent font-medium">Saved</span>
+              </>
+            )}
+            {saveStatus === "error" && (
+              <>
+                <AlertCircle size={14} className="text-red-500 shrink-0" />
+                <span className="text-red-500 truncate">{saveError}</span>
+              </>
+            )}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={isSaving}
+              onClick={handleCancel}
+              className="bg-rq-elevated text-rq-text border border-rq-line rounded-lg px-4 py-2 text-sm font-medium hover:bg-rq-hover transition disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={isSaving}
+              onClick={handleSave}
+              className="bg-rq-accent text-white rounded-lg px-4 py-2 text-sm font-medium hover:opacity-90 transition inline-flex items-center gap-2 disabled:opacity-60"
+            >
+              {isSaving && <Spinner size={14} />}
+              <span>{saveStatus === "error" ? "Retry Save" : "Save Note"}</span>
+            </button>
+          </div>
+        </div>
+      }
+    >
+      <div className="space-y-4">
+        <div>
+          <label className="block text-sm text-rq-muted mb-1">Title</label>
+          <input
+            type="text"
+            placeholder="Enter a title..."
+            value={title}
+            onChange={(e) => {
+              setTitle(e.target.value);
+              if (saveStatus === "error") setSaveStatus("idle");
+            }}
+            className="h-10 w-full rounded-lg bg-rq-elevated border border-rq-line px-3 text-sm text-rq-text placeholder:text-rq-faint focus:border-rq-accent focus:outline-none"
+          />
+        </div>
 
-      {/* Tags Section */}
-      <div className="flex flex-col mt-4">
-        <label className="text-sm font-medium text-gray-700">Tags</label>
-        <input
-          type="text"
-          placeholder="Enter tags, comma separated"
-          value={tags.join(", ")}
-          onChange={(e) => setTags(e.target.value.split(",").map((tag) => tag.trim()))}
-          className="w-full bg-gray-100 text-black rounded-md border border-gray-300 p-3 focus:outline-none focus:ring-2 focus:ring-blue-400"
-        />
-      </div>
+        <div>
+          <label className="block text-sm text-rq-muted mb-1">Tags</label>
+          <input
+            type="text"
+            placeholder="Enter tags, comma separated"
+            value={tags.join(", ")}
+            onChange={(e) => setTags(e.target.value.split(",").map((tag) => tag.trim()))}
+            className="h-10 w-full rounded-lg bg-rq-elevated border border-rq-line px-3 text-sm text-rq-text placeholder:text-rq-faint focus:border-rq-accent focus:outline-none"
+          />
+        </div>
 
-      {/* Description Section */}
-      <div className="flex-grow mt-4 bg-white shadow-md rounded-lg p-4">
-        <textarea
-          placeholder="Write your note here..."
-          value={description}
-          onChange={(e) => setDescription(e.target.value)}
-          className="w-full h-80 md:h-80 bg-gray-100 text-black rounded-md border border-gray-300 p-3 resize-none focus:outline-none focus:ring-2 focus:ring-blue-400 overflow-auto scrollbar-hide"
-        ></textarea>
+        <div>
+          <label className="block text-sm text-rq-muted mb-1">Description</label>
+          <textarea
+            rows={7}
+            placeholder="Write your note here..."
+            value={description}
+            onChange={(e) => {
+              setDescription(e.target.value);
+              if (saveStatus === "error") setSaveStatus("idle");
+            }}
+            className="w-full rounded-lg bg-rq-elevated border border-rq-line p-3 text-sm text-rq-text placeholder:text-rq-faint resize-none focus:border-rq-accent focus:outline-none rq-scroll"
+          />
+        </div>
       </div>
-
-      {/* Footer Section */}
-      <div className="flex items-center justify-end mt-4">
-        <button
-          className="bg-blue-500 text-white px-6 py-2 rounded-md hover:bg-blue-600 transition-all duration-200"
-          onClick={handleSave}
-        >
-          Save Note
-        </button>
-      </div>
-    </div>
+    </ModalShell>
   );
 };
 

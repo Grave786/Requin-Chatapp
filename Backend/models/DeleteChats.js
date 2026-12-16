@@ -21,4 +21,7 @@ const deletedChatSchema = new mongoose.Schema({
     timestamps: true
 });
 
-module.exports = mongoose.model("DeletedChats", deletedChatSchema);
+const { getChatDB } = require("../config/db");
+const chatDB = getChatDB();
+
+module.exports = chatDB.models.DeletedChats || chatDB.model("DeletedChats", deletedChatSchema);

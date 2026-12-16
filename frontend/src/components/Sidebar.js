@@ -1,22 +1,35 @@
 import React, { useEffect, useState } from 'react';
-import { AiOutlineDoubleLeft } from "react-icons/ai";
+import { MessageSquareText, Bookmark, StickyNote, FolderOpen, Shield } from "lucide-react";
 import Logout from './Logout';
 import { useNavigate } from 'react-router-dom';
-import ShowChat from './ShowChat';
 import SharedFiles from './SharedFiles';
-import GroupChatModal from './GroupChatModal';
-import ShowChannel from './ShowChannel';
-import ShowNotes from './ShowNotes';
+import { Avatar, SidebarItem } from './ui';
+import ProfilePanel from './profile/ProfilePanel';
+import { loadStatus, PRESENCE_OPTIONS } from '../utilis/userStatus';
+import { cleanValue, prettyRole, fullName, jobRole } from '../utilis/format';
 
-const Sidebar = ({ showChannel, setShowChat, setShowChannel, showChat, currentUser, contacts, userDetails, handleCloseChatContainer, groupChats, handleCloseChannelContainer, handleCloseNoteContainer, handleShowNote }) => {
+const Sidebar = ({ showChannel, setShowChat, setShowChannel, showChat, showNote, setShowNote, extraView, setExtraView, currentUser, contacts, userDetails, handleCloseChatContainer, groupChats, handleCloseChannelContainer, handleCloseNoteContainer, handleShowNote }) => {
 
   const [role, setRole] = useState("");
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [userStatus, setUserStatus] = useState(null);
 
   useEffect(() => {
     if (userDetails && userDetails.role) {
       setRole(userDetails.role);
     }
   }, [userDetails]);
+
+  useEffect(() => {
+    const syncStatus = () => setUserStatus(loadStatus(userDetails?._id));
+    syncStatus();
+    window.addEventListener("rq-status-changed", syncStatus);
+    const interval = setInterval(syncStatus, 60000);
+    return () => {
+      window.removeEventListener("rq-status-changed", syncStatus);
+      clearInterval(interval);
+    };
+  }, [userDetails?._id]);
 
   const handleShowChat = () => {
     setShowChat(true)
@@ -28,29 +41,98 @@ const Sidebar = ({ showChannel, setShowChat, setShowChannel, showChat, currentUs
     setShowChannel(true)
   }
   const navigate = useNavigate()
+  const displayName = fullName(userDetails) || "User";
+  const statusDisplay =
+    userStatus && (userStatus.emoji || userStatus.text)
+      ? [userStatus.emoji, userStatus.text].filter(Boolean).join(" ")
+      : "";
+  const presenceColor = userStatus
+    ? PRESENCE_OPTIONS.find((p) => p.key === userStatus.presence)?.color
+    : undefined;
+  const subtitle =
+    statusDisplay ||
+    jobRole(userDetails) ||
+    prettyRole(userDetails?.role);
+
   return (
-    <div className='sm:h-screen xs:h-full w-14 md:w-14 fixed top-0 left-0 bg-white shadow-inner text-greenAccent flex flex-col items-center py-2 z-50'>
-      <Logout />
-      <div className='flex flex-col items-center gap-10 flex-grow mt-4 '>
-        <SharedFiles currentUser={currentUser} userDetails={userDetails} contacts={contacts} />
-        <ShowChat handleShowChat={handleShowChat} showChat={showChat} handleCloseChatContainer={handleCloseChatContainer} />
-        <GroupChatModal userDetails={userDetails} />
-        <ShowNotes handleCloseNoteContainer={handleCloseNoteContainer} handleShowNote={handleShowNote} />
-        {/* <div className='flex flex-col gap-1'>
-        <SlCalender className='h-8 w-8 text-black ml-2'/>
-        <span className='ml-1 text-black text-xs font-semibold'>
-            Calender
-        </span>
-        </div> */}
-        <ShowChannel handleShowChannel={handleShowChannel} showChannel={showChannel} handleCloseChannelContainer={handleCloseChannelContainer} />
+    <div className='contents'>
+      <div className='w-full bg-rq-sidebar border-b border-rq-line px-2 py-2 flex flex-col gap-0.5 shrink-0'>
+        <SidebarItem
+          icon={MessageSquareText}
+          label="Threads"
+          active={!showNote && extraView === "threads"}
+          onClick={() => {
+            setExtraView?.((prev) => (prev === "threads" ? null : "threads"));
+            setShowNote?.(false);
+          }}
+        />
+        <SidebarItem
+          icon={Bookmark}
+          label="Saved items"
+          active={!showNote && extraView === "saved"}
+          onClick={() => {
+            setExtraView?.((prev) => (prev === "saved" ? null : "saved"));
+            setShowNote?.(false);
+          }}
+        />
+        <SidebarItem
+          icon={StickyNote}
+          label="Notes"
+          active={Boolean(showNote)}
+          onClick={() => {
+            handleShowNote?.();
+            handleCloseNoteContainer?.();
+          }}
+        />
+        <div className='relative h-9 px-3 rounded-lg flex items-center gap-3 text-rq-muted hover:bg-rq-hover hover:text-rq-text transition duration-150 cursor-pointer'>
+          <FolderOpen size={16} className='shrink-0' />
+          <span className='text-sm flex-1 truncate'>Files</span>
+          <div className='rq-files-trigger'>
+            <SharedFiles currentUser={currentUser} userDetails={userDetails} contacts={contacts} />
+          </div>
+        </div>
+        {role === "admin" && (
+          <SidebarItem
+            icon={Shield}
+            label="Admin panel"
+            onClick={() => navigate("/admin-panel")}
+          />
+        )}
       </div>
-      {/* Icon with Tooltip */}
-      <div className={`relative group mb-3 ${role === "admin" ? 'block' : 'hidden'}`}>
-        <AiOutlineDoubleLeft fontSize="40px" className='text-textColor font-bold' onClick={() => navigate("/admin-panel")} />
-        <span className="absolute left-12 bottom-1/2 transform translate-y-1/2 px-2 py-1 text-xs text-white bg-gray-700 rounded-md opacity-0 group-hover:opacity-100 transition-opacity duration-200">
-          Admin Panel
-        </span>
+
+      <div className='mt-auto order-last w-full bg-rq-sidebar border-t border-rq-line flex items-center gap-2.5 px-3 py-2.5 shrink-0'>
+        <button
+          type="button"
+          onClick={() => setProfileOpen(true)}
+          className='min-w-0 flex-1 flex items-center gap-2.5 rounded-lg p-1 -m-1 text-left hover:bg-rq-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rq-accent transition'
+        >
+          <Avatar
+            src={userDetails?.profilePicture}
+            name={displayName}
+            size={34}
+            online={true}
+            dotColor={presenceColor}
+          />
+          <div className='min-w-0 flex-1'>
+            <p className='text-sm font-medium text-rq-text truncate'>{displayName}</p>
+            {subtitle && (
+              <p className='text-xs text-rq-muted truncate'>{subtitle}</p>
+            )}
+          </div>
+        </button>
+        <div
+          title="Logout"
+          className='rq-logout-wrap ml-auto shrink-0 rounded-lg p-2 text-rq-muted hover:bg-rq-hover hover:text-rq-danger transition duration-150 flex items-center justify-center'
+        >
+          <Logout />
+        </div>
       </div>
+
+      <ProfilePanel
+        open={profileOpen}
+        onClose={() => setProfileOpen(false)}
+        user={userDetails}
+      />
     </div>
   );
 };

@@ -1,18 +1,22 @@
 import React, { useState, useEffect, useRef } from "react";
-import { BsEmojiSmileFill } from "react-icons/bs";
-import { IoMdSend, IoIosMic } from "react-icons/io";
-import { FaFile } from "react-icons/fa";
-import { BsPaperclip } from "react-icons/bs";
-import { MdInsertPhoto } from "react-icons/md";
-import { IoSend } from "react-icons/io5";
-import { Modal, ModalBody, ModalHeader } from "reactstrap";
+import { Paperclip, Smile, Mic, Send, FileText, Image } from "lucide-react";
 import EmojiPicker from "emoji-picker-react";
-import { ToastContainer, toast } from "react-toastify";
-import "react-toastify/dist/ReactToastify.css";
+import { toast } from "react-toastify";
 import ReadableBytes from "../utilis/ReadableBytes";
 import VoiceRecorder from "./VoiceRecorder";
+import { IconButton, Spinner } from "./ui";
 
-const ChatInput = ({ currentChat,handleSendMsg, handleSendFile, handleAudioFile,handleChannelMsg, handleChannelFile, handleChannelAudio }) => {
+const ChatInput = ({
+  currentChat,
+  handleSendMsg,
+  handleSendFile,
+  handleAudioFile,
+  handleChannelMsg,
+  handleChannelFile,
+  handleChannelAudio,
+  isSending = false,
+  isUploadingFile = false,
+}) => {
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [msg, setMsg] = useState("");
   const [file, setFile] = useState(null);
@@ -43,12 +47,14 @@ const ChatInput = ({ currentChat,handleSendMsg, handleSendFile, handleAudioFile,
 
   const handleFileChange = (event) => {
     event.preventDefault();
-    const selectedFile = event.target.files[0];
+    const selectedFile = event.target.files?.[0];
+    if (!selectedFile) return;
     if (allowedTypes.includes(selectedFile.type)) {
       setFile(selectedFile);
     } else {
-      alert("Invalid file type. Only images and PDFs are allowed.");
+      toast.error("Invalid file type. Only images and PDFs are allowed.");
     }
+    event.target.value = "";
   };
 
   const handleEmojiPickerHideShow = () => {
@@ -107,19 +113,21 @@ setModal(false);
   //   closeRecordModel();
   // };
 
-  const audioFile = () =>{
-    if (audioUrl) {
-      if (currentChat.isGroupChat) {
-        handleAudioFile(audioUrl);
-      } else if (currentChat.isChannel) {
-        handleChannelAudio(audioUrl);
-      } else {
-        handleAudioFile(audioUrl);
-      }
+  const audioFile = async () => {
+    if (!audioUrl) return;
+    let ok = false;
+    if (currentChat.isGroupChat) {
+      ok = await handleAudioFile(audioUrl);
+    } else if (currentChat.isChannel) {
+      ok = await handleChannelAudio(audioUrl);
+    } else {
+      ok = await handleAudioFile(audioUrl);
     }
-    setAudioUrl("");
-    closeRecordModel();
-  }
+    if (ok !== false) {
+      setAudioUrl("");
+      closeRecordModel();
+    }
+  };
   const closeRecordModel = () => {
     setHandleMic(false);
   };
@@ -128,123 +136,151 @@ setModal(false);
     setAudioUrl(blobURL);
   };
 
+  const isDark =
+    typeof document !== "undefined" &&
+    document.documentElement.classList.contains("dark");
+
+  const placeholderText = currentChat?.isChannel
+    ? `Message #${currentChat.name}`
+    : currentChat?.isGroupChat
+    ? `Message ${currentChat.chatName}`
+    : `Message ${currentChat?.username || ""}`;
+
   return (
-    <>
-       <div className="flex flex-row items-center p-2 bg-accent relative">
-        <div className="flex items-center gap-2 flex-grow ml-2">
-        <div className="relative xs:ml-10 sm:ml-8 md:ml-0">
-            <BsEmojiSmileFill
-              className="text-[#fff44f] cursor-pointer md:text-3xl xs:text-xl"
+    <div className="mx-5 mb-5 rounded-2xl border border-rq-line bg-rq-elevated focus-within:border-rq-accent transition relative">
+      {showEmojiPicker && (
+        <div className="absolute bottom-full left-0 mb-2 z-50 shadow-xl rounded-xl overflow-hidden">
+          <EmojiPicker
+            onEmojiClick={handleEmojiClick}
+            theme={isDark ? "dark" : "light"}
+          />
+        </div>
+      )}
+
+      <form onSubmit={sendChat}>
+        <input
+          type="text"
+          placeholder={placeholderText}
+          value={msg}
+          onChange={(e) => {
+            setMsg(e.target.value);
+            setGrpMsgs(e.target.value);
+          }}
+          className="w-full bg-transparent text-sm text-rq-text placeholder:text-rq-faint px-4 py-3 focus:outline-none"
+        />
+
+        <div className="flex items-center justify-between px-3 pb-2.5 pt-1">
+          <div className="flex items-center gap-1">
+            <IconButton
+              icon={Paperclip}
+              label="Attach file"
+              onClick={() => setModal(!modal)}
+            />
+            <IconButton
+              icon={Smile}
+              label="Emoji"
+              active={showEmojiPicker}
               onClick={handleEmojiPickerHideShow}
             />
-            {showEmojiPicker && (
-              <div className="absolute top-[-500px] sm:top-[-470px] bg-[#080420] shadow-lg border-spacing-1 z-50">
-                <EmojiPicker onEmojiClick={handleEmojiClick} />
-              </div>
-            )}
+            <IconButton
+              icon={Mic}
+              label="Voice message"
+              onClick={() => setHandleMic(true)}
+            />
           </div>
-          <div className="relative xs:ml-2 md:ml-0">
-            <button
-              className="text-blue-600 hover:text-blue-800 md:text-3xl xs:text-xl"
-              onClick={() => setModal(!modal)}
-            >
-           <BsPaperclip style={{ fontWeight: "bold", color: "#fff" }} />
-            </button>
-            <Modal isOpen={modal}>
-              <div ref={modalRef}>
-                {file ? (
-                  <>
-                    <div className="md:w-72 w-[12rem]  bg-accent text-accentText p-4 relative md:top-[-260px] top-[-260px] md:left-[30rem] left-[12rem] transform -translate-x-1/2 rounded-lg shadow-lg">
-                      <ModalHeader className="text-2xl">Selected File</ModalHeader>
-                        <ModalBody className="flex flex-col gap-4">
-                        <p>
-                          <span className="font-bold text-greenPrimary">File Name:</span>
-                          {file.name}
-                        </p>
-                        <p>
-                          <span className="font-bold text-greenPrimary">File Size:</span>
-                          {ReadableBytes(file.size)}
-                        </p>
-                        <button
-                          className="bg-transparent text-greenAccent hover:text-greenPrimary flex items-center ml-auto"
-                          onClick={sendFile}
-                          type="button"
-                        >
-                          <IoSend size="1.4rem" />
-                        </button>
-                      </ModalBody>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div className="md:w-72 w-[10rem] text-greenAccent bg-accent text-accentText p-4 absolute md:top-[-200px] top-[-180px] md:left-[30rem] left-[12rem] transform -translate-x-1/2 rounded-lg shadow-lg">
-                      <ModalHeader>Select File:</ModalHeader>
-                      <ModalBody className="flex flex-col gap-4">
-                        <input
-                          type="file"
-                          accept=".pdf, .txt"
-                          id="uploadIcon"
-                          className="hidden"
-                          onChange={handleFileChange}
-                        />
-                        <label htmlFor="uploadIcon"className="flex items-center gap-2 cursor-pointer">
-                          <FaFile className="text-greenPrimary" /> Document
-                        </label>
-                        <input
-                          type="file"
-                          accept=".jpg, .jpeg, .png"
-                          id="photos"
-                          className="hidden"
-                          onChange={handleFileChange}
-                        />
-                        <label htmlFor="photos"className="flex items-center gap-2 cursor-pointer">
-                          <MdInsertPhoto className="text-greenPrimary" /> Photos
-                        </label>
-                      </ModalBody>
-                    </div>
-                  </>
-                )}
-              </div>
-            </Modal>
-          </div>
-        </div>
-        <form
-          className="flex items-center bg-[#ffffff34] md:mx-3 xs:mx-0 md:px-4 xs:px-1 md:py-2 py-0 rounded-full md:w-full sm:w-auto xs:w-40 xs:mr-9 sm:mr-0"
-          onSubmit={sendChat}
-        >
-          <input
-            type="text"
-            placeholder="Type your message....."
-            value={msg}
-            onChange={(e) => {
-              setMsg(e.target.value);
-              setGrpMsgs(e.target.value)
-            }}
-             className="flex-grow bg-transparent text-white border-none md:px-1 xs:px-1 md:py-2 py-1 sm:text-lg xs:text-xs placeholder-white focus:outline-none"
-          />
+
           <button
             type="submit"
-            className="bg-gray-200 md:p-2 p-1 rounded-full flex items-center justify-center md:ml-2 sm:ml-0"
+            disabled={msg.length === 0 || isSending}
+            aria-label="Send message"
+            className="inline-flex items-center justify-center bg-rq-accent text-white rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-40 disabled:cursor-not-allowed transition"
           >
-            {msg.length > 0 ? (
-              <IoMdSend className="text-white text-2xl" />
-            ) : (
-              <IoIosMic
-                className="text-red-600 text-2xl"
-                onClick={() => setHandleMic(true)}
-              />
-            )}
+            {isSending ? <Spinner size={15} /> : <Send size={15} />}
           </button>
-        </form>
-        <VoiceRecorder
-          handleMic={handleMic}
-          closeRecordModel={closeRecordModel}
-          addAudioElement={addAudioElement}
-          audioFile={audioFile}
-        />
-        <ToastContainer />
-      </div>
-    </>
+        </div>
+      </form>
+
+      {modal && (
+        <div
+          ref={modalRef}
+          className="absolute bottom-full mb-2 left-0 z-50 w-64 rounded-xl border border-rq-line bg-rq-panel shadow-xl p-3 rq-fade-in"
+        >
+          <div className="mb-2 pb-2 border-b border-rq-line flex items-center justify-between">
+            <span className="text-xs font-semibold uppercase tracking-wide text-rq-muted">
+              {file ? "Selected File" : "Select File"}
+            </span>
+          </div>
+          {file ? (
+            <div className="flex flex-col gap-3 text-sm">
+              <p className="text-rq-text break-words">
+                <span className="font-semibold text-rq-muted">File Name: </span>
+                {file.name}
+              </p>
+              <p className="text-rq-text">
+                <span className="font-semibold text-rq-muted">File Size: </span>
+                {ReadableBytes(file.size)}
+              </p>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setFile(null)}
+                  className="bg-rq-elevated text-rq-text border border-rq-line rounded-lg px-3 py-1.5 text-xs hover:bg-rq-hover transition"
+                >
+                  Change
+                </button>
+                <button
+                  className="bg-rq-accent text-white rounded-lg px-3 py-1.5 flex items-center gap-1.5 text-xs font-medium hover:opacity-90 disabled:opacity-50 transition"
+                  onClick={sendFile}
+                  disabled={isUploadingFile}
+                  type="button"
+                >
+                  {isUploadingFile ? <Spinner size={14} /> : <Send size={14} />}
+                  <span>{isUploadingFile ? "Sending..." : "Send"}</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-1.5 text-sm">
+              <input
+                type="file"
+                accept=".pdf, .txt"
+                id="uploadIcon"
+                className="hidden"
+                onChange={handleFileChange}
+              />
+              <label
+                htmlFor="uploadIcon"
+                className="flex items-center gap-3 rounded-lg px-3 py-2 cursor-pointer text-rq-text hover:bg-rq-hover transition"
+              >
+                <FileText size={16} className="text-rq-accent" />
+                <span>Document (PDF)</span>
+              </label>
+              <input
+                type="file"
+                accept=".jpg, .jpeg, .png"
+                id="chatPhotoUpload"
+                className="hidden"
+                onChange={handleFileChange}
+              />
+              <label
+                htmlFor="chatPhotoUpload"
+                className="flex items-center gap-3 rounded-lg px-3 py-2 cursor-pointer text-rq-text hover:bg-rq-hover transition"
+              >
+                <Image size={16} className="text-rq-accent" />
+                <span>Photo (JPG, PNG)</span>
+              </label>
+            </div>
+          )}
+        </div>
+      )}
+
+      <VoiceRecorder
+        handleMic={handleMic}
+        closeRecordModel={closeRecordModel}
+        addAudioElement={addAudioElement}
+        audioFile={audioFile}
+      />
+    </div>
   );
 };
 

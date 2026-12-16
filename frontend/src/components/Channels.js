@@ -1,78 +1,84 @@
-import React, { useState, useEffect } from "react";
-import AccountTreeRoundedIcon from "@mui/icons-material/AccountTreeRounded";
-import TagRoundedIcon from "@mui/icons-material/TagRounded";
+import React, { useState, useEffect, useCallback, useRef } from "react";
+import { Hash, Lock } from "lucide-react";
 import axios from "axios";
+import { host } from "../utilis/APIRoutes";
 import { IoMdNotifications } from "react-icons/io";
 import CreateChannel from "./AddChannel";
+import { SidebarSection, SidebarItem, EmptyState, SidebarListSkeleton, ConfirmDialog } from "./ui";
 
-const Channels = ({ channels, showChat, showChannel, setShowChat, setShowChannel, userDetails, changeChannel, socket, handleShowChannel }) => {
+const Channels = ({ channels, currentChat, showChat, showChannel, setShowChat, setShowChannel, userDetails, changeChannel, socket, handleShowChannel, refreshKey = 0, onChannelsLoaded }) => {
   const [channelChats, setChannelChats] = useState([]);
-  const [joinChannels, setJoinChannels] = useState(new Set())
+  const [joinChannels, setJoinChannels] = useState(new Set());
   const [currentSelectedChannel, setCurrentSelectedChannel] = useState(null);
   const [OpenChannelDetails, setOpenChannelDetails] = useState(false);
   const [notificationData, setNotificationData] = useState(null);
+  const [pendingRejectChannel, setPendingRejectChannel] = useState(null);
+  const [rejectingChannel, setRejectingChannel] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const fetchInFlight = useRef(false);
 
   const handleChangeChannel = (index, channel) => {
     setCurrentSelectedChannel(index);
     changeChannel(channel);
   };
-  const fetchChannels = async () => {
-    setIsLoading(true);
+
+  const fetchChannels = useCallback(async ({ background = false } = {}) => {
+    if (!userDetails?._id || !userDetails?.role || fetchInFlight.current) return;
+    fetchInFlight.current = true;
+    if (!background) {
+      setIsLoading(true);
+    }
     try {
-      const response = await axios.get(
-        "http://localhost:5000/api/channel/getChannels",
-        {
-          params: {
-            userId: userDetails._id,
-            role: userDetails.role,
-          },
-        }
-      );
-      console.log("response for channels", response);
+      const response = await axios.get(`${host}/api/channel/getChannels`, {
+        params: {
+          userId: userDetails._id,
+          role: userDetails.role,
+        },
+      });
 
       if (response.data.success) {
-        // Filter out rejected channels
         const filteredChannels = response.data.data.filter(
           (channel) => channel.status !== "rejected"
         );
         setChannelChats(filteredChannels);
+        onChannelsLoaded?.(filteredChannels);
 
-        //Update joinChannels
         const joinedChannels = new Set(
           filteredChannels
-            .filter((channel) => channel.participants.some((participant) => participant.user.toString() === userDetails._id) && channel.status === "approved")
+            .filter(
+              (channel) =>
+                channel.participants.some(
+                  (participant) =>
+                    String(participant.user?._id || participant.user) === String(userDetails._id)
+                ) && channel.status === "approved"
+            )
             .map((channel) => channel._id)
         );
 
         setJoinChannels(joinedChannels);
-        console.log("Joined channels:", joinChannels);
-      } else {
-        console.error("Failed to fetch channels:", response.data.message);
       }
     } catch (error) {
       console.error("Error fetching channels:", error);
-      setChannelChats([]);
     } finally {
+      fetchInFlight.current = false;
       setIsLoading(false);
     }
-  };
+  }, [userDetails?._id, userDetails?.role]);
 
   useEffect(() => {
+    if (!userDetails?._id || !userDetails?.role) return;
+    fetchChannels({ background: channelChats.length > 0 });
     const interval = setInterval(() => {
-      if (userDetails?._id && userDetails?.role) {
-        fetchChannels();
-      }
-    }, 100);
-
+      fetchChannels({ background: true });
+    }, 60000);
     return () => clearInterval(interval);
-  }, [userDetails?._id, userDetails?.role]);
+  }, [userDetails?._id, userDetails?.role, refreshKey, fetchChannels]);
 
   // Handle channel approval
   const handleApproval = async (channelId) => {
     try {
       const response = await axios.put(
-        `http://localhost:5000/api/channel/approve-channel/${channelId}/${userDetails._id}`
+        `${host}/api/channel/approve-channel/${channelId}/${userDetails._id}`
       );
       if (response.data.success) {
         socket.current.emit("channel-approve", {
@@ -96,7 +102,7 @@ const Channels = ({ channels, showChat, showChannel, setShowChat, setShowChannel
   const handleRejection = async (channelId) => {
     try {
       const response = await axios.put(
-        `http://localhost:5000/api/channel/reject-channel/${channelId}/${userDetails._id}`
+        `${host}/api/channel/reject-channel/${channelId}/${userDetails._id}`
       );
 
       if (response.data.success) {
@@ -174,7 +180,7 @@ const Channels = ({ channels, showChat, showChannel, setShowChat, setShowChannel
   const handleJoinChannel = async (channelId) => {
     try {
       const response = await axios.post(
-        `http://localhost:5000/api/channel/join-channel/${channelId}/${userDetails._id}`
+        `${host}/api/channel/join-channel/${channelId}/${userDetails._id}`
       );
       console.log("response for join", response);
 
@@ -192,75 +198,43 @@ const Channels = ({ channels, showChat, showChannel, setShowChat, setShowChannel
   }
   return (
     <>
-      <div
-        className={`lg:relative absolute md:ml-[3rem] ml-14 inset-0 bg-card geist bg-[#202731] text-foreground text-gray-800 h-screen w-auto z-20 md:w-auto transition-transform transform pt-[4.3rem] overflow-y-auto hide-scrollbar ${showChannel && !showChat ? "translate-x-0" : "-translate-x-full"
-          } lg:translate-x-0 flex flex-col shadow-lg`}
-      >
-        <div className="mb-6">
-          <div className="flex items-center justify-between px-6 py-3 bg-[#202731] text-white">
-            <h2 className="text-sm font-bold flex items-center gap-1 px-3 py-3 bg-[#202731] cursor-pointer text-white hover:bg-[#2f3947]">
-              Channels
-            </h2>
-            <button
-              onClick={() => setOpenChannelDetails(true)}
-              className="text-white bg-accent rounded-full w-6 h-6 flex items-center justify-center hover:bg-opacity-80"
-              title="Add new channel"
-            >
-              +
-            </button>
-          </div>
-          <div className="flex items-center gap-1 px-9 py-0 pb-3 bg-[#202731] text-gray-400 text-sm font-semibold">
-            <AccountTreeRoundedIcon fontSize="small" />
-            <span>Organization</span>
-          </div>
-          <ul className="space-y-1 px-5 py-2">
-            {channelChats?.map((channel, index) => (
-              <li
+      <div className="px-2 py-1">
+        <SidebarSection
+          title="Channels"
+          count={channelChats?.length || 0}
+          onAdd={() => setOpenChannelDetails(true)}
+        >
+          {isLoading && channelChats.length === 0 ? (
+            <SidebarListSkeleton count={4} avatarShape="square" />
+          ) : channelChats?.length === 0 ? (
+            <EmptyState
+              icon={Hash}
+              title="No channels"
+              hint="Click + to create a channel"
+            />
+          ) : (
+            channelChats?.map((channel, index) => (
+              <SidebarItem
                 key={channel._id}
-                className={`flex items-center gap-3 px-3 py-1 text-white rounded-md transition-all cursor-pointer ${index === currentSelectedChannel
-                  ? "bg-accent"
-                  : "bg-[#202731] hover:bg-[#2f3947]"
-                  }`}
+                icon={channel.privacy === "private" ? Lock : Hash}
+                label={channel.name}
+                active={currentChat?._id === channel._id || index === currentSelectedChannel}
+                trailing={
+                  channel.status === "pending" ? (
+                    <span className="text-[10px] font-medium text-rq-faint">
+                      Pending
+                    </span>
+                  ) : null
+                }
                 onClick={() => {
                   setCurrentSelectedChannel(index);
                   handleChangeChannel(index, channel);
                   handleShowChannel();
                 }}
-              >
-                <TagRoundedIcon className="text-gray-400" />
-                {/* Channel Details */}
-                <div className="flex-1">
-                  <div className="flex justify-between items-center">
-                    <span className="text-sm font-medium">{channel.name}</span>
-                    {/* {channel.privacy === "public" &&
-                      !channel.joined &&
-                      channel.createdBy.username !== userDetails.username &&
-                      userDetails.role !== "admin" &&
-                      channel.privacy !== "private" &&
-                      channel.status === "approved" && (
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation(); // Prevent parent click
-                            handleJoinChannel(channel._id);
-                          }}
-                          className="text-sm px-3 py-1 bg-blue-500 text-white rounded-md hover:bg-blue-600"
-                        >
-                          Join
-                        </button>
-                      )}
-                    {joinChannels.has(channel._id) && (
-                      <button
-                        className="text-sm px-3 py-1 bg-gray-600 text-white rounded-md"
-                      >
-                        Joined
-                      </button>
-                    )} */}
-                  </div>
-                </div>
-              </li>
-            ))}
-          </ul>
-        </div>
+              />
+            ))
+          )}
+        </SidebarSection>
       </div>
 
       {OpenChannelDetails && (
@@ -276,46 +250,46 @@ const Channels = ({ channels, showChat, showChannel, setShowChat, setShowChannel
       {/* Notification Modal */}
       {notificationData && (
         <div
-          className="fixed inset-0 flex items-center justify-center bg-black bg-opacity-50 z-50"
+          className="fixed inset-0 flex items-center justify-center bg-black/50 z-50"
           onClick={() => setNotificationData(null)}
         >
           <div
-            className="bg-white p-6 sm:p-8 rounded-xl shadow-lg w-full max-w-md sm:max-w-lg relative transform transition-all scale-100"
+            className="bg-rq-panel border border-rq-line p-6 sm:p-8 rounded-2xl shadow-xl w-full max-w-md sm:max-w-lg relative rq-fade-in"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Header Section */}
             <div className="flex items-center space-x-4 mb-6">
-              <IoMdNotifications size={40} className="text-blue-600" />
-              <h3 className="text-xl sm:text-2xl font-semibold text-gray-800">
+              <IoMdNotifications size={36} className="text-rq-accent" />
+              <h3 className="text-xl font-semibold text-rq-text">
                 New Channel Notification
               </h3>
             </div>
 
             {/* Content Section */}
-            <div className="text-gray-700 space-y-4">
-              <p className="text-base">
+            <div className="text-rq-muted space-y-3">
+              <p className="text-sm text-rq-text">
                 A new channel <strong>"{notificationData.channelName}"</strong>{" "}
                 was created by <strong>{notificationData.createdBy}</strong>.
               </p>
-              <p className="text-sm text-gray-500">
+              <p className="text-xs text-rq-muted">
                 {notificationData.message || "Please review the request."}
               </p>
             </div>
 
             {/* Divider */}
-            <div className="my-6 border-t border-gray-200"></div>
+            <div className="my-5 border-t border-rq-line"></div>
 
             {/* Action Buttons */}
-            <div className="flex justify-between">
+            <div className="flex justify-end gap-3">
               <button
-                onClick={() => handleRejection(notificationData.channelId)}
-                className="w-full sm:w-auto px-6 py-2 rounded-full border border-red-500 text-red-500 font-medium hover:bg-red-500 hover:text-white transition duration-200 ease-in-out mr-2"
+                onClick={() => setPendingRejectChannel(notificationData)}
+                className="px-4 py-2 rounded-lg border border-rq-danger text-rq-danger text-sm font-medium hover:bg-rq-hover transition"
               >
                 Reject
               </button>
               <button
                 onClick={() => handleApproval(notificationData.channelId)}
-                className="w-full sm:w-auto px-6 py-2 rounded-full bg-green-500 text-white font-medium hover:bg-green-600 transition duration-200 ease-in-out ml-2"
+                className="px-4 py-2 rounded-lg bg-rq-accent text-white text-sm font-medium hover:opacity-90 transition"
               >
                 Approve
               </button>
@@ -323,6 +297,26 @@ const Channels = ({ channels, showChat, showChannel, setShowChat, setShowChannel
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(pendingRejectChannel)}
+        title="Reject this channel?"
+        message={`"${pendingRejectChannel?.channelName || "This channel"}" will be rejected and cannot be approved later.`}
+        confirmLabel="Reject"
+        tone="danger"
+        loading={rejectingChannel}
+        onConfirm={async () => {
+          if (!pendingRejectChannel) return;
+          setRejectingChannel(true);
+          try {
+            await handleRejection(pendingRejectChannel.channelId);
+            setPendingRejectChannel(null);
+          } finally {
+            setRejectingChannel(false);
+          }
+        }}
+        onCancel={() => setPendingRejectChannel(null)}
+      />
     </>
   );
 };

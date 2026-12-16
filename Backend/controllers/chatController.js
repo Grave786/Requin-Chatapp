@@ -1,6 +1,11 @@
 const Chat = require("../models/chatModel");
-const User = require("../models/userModel");
 const DeletedChats = require("../models/DeleteChats");
+const {
+  findHrmsUserById,
+  findHrmsUsersByIds,
+  hydrateDocsWithHrmsUsers,
+  assertUsersInOrg,
+} = require("../utils/hrmsIdentityResolver");
 const AWS = require("aws-sdk");
 const s3 = new AWS.S3({
   endpoint:"https://nyc3.digitaloceanspaces.com",
@@ -27,15 +32,27 @@ const createGroup = async (req, res) => {
         message: "A group chat with this name already exists.",
       });
     }
-    const userDocs = await User.find({ _id: { $in: users } });
-    if (userDocs.length !== users.length) {
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+    const orgCheck = await assertUsersInOrg(
+      users,
+      req.identity?.orgId || "",
+      isGlobalSuper
+    );
+    const userMap = orgCheck.userMap;
+    if (userMap.size !== users.length) {
       return res.status(400).json({
         success: false,
         message: "Some users are invalid.",
       });
     }
+    if (!orgCheck.ok) {
+      return res.status(403).json({
+        success: false,
+        message: "Cross-organization group creation is not allowed.",
+      });
+    }
 
-    const adminUser = await User.findById(groupAdmin);
+    const adminUser = await findHrmsUserById(groupAdmin);
     if (!adminUser) {
       return res.status(400).json({
         success: false,
@@ -57,9 +74,11 @@ const createGroup = async (req, res) => {
     });
 
     await chat.save();
-    const fullGroupChat = await Chat.findById(chat._id)
-      .populate("users.userId", "-password")
-      .populate("groupAdmin", "-password");
+    const rawGroupChat = await Chat.findById(chat._id).lean();
+    const fullGroupChat = await hydrateDocsWithHrmsUsers(rawGroupChat, [
+      "users.userId",
+      "groupAdmin",
+    ]);
 
     return res.status(200).json({
       success: true,
@@ -130,24 +149,58 @@ const removeParticipant = async (req, res) => {
 
 const getAllChats = async (req, res, next) => {
   try {
-    const chat = await Chat.find({ "users.userId": req.params.id })
-      .sort({ createdAt: -1 })
-      .populate({
-        path: "users.userId",
-        select: "username email profilePicture",
-      })
-      .populate("groupAdmin", "-password")
+    const baseFilter = { "users.userId": req.params.id };
+    if (req.query.search && String(req.query.search).trim()) {
+      baseFilter.chatName = {
+        $regex: String(req.query.search).trim(),
+        $options: "i",
+      };
+    }
+
+    const hasPagination =
+      req.query.limit !== undefined || req.query.page !== undefined;
+    const safeLimit = hasPagination
+      ? Math.max(1, Math.min(100, Number(req.query.limit) || 20))
+      : 0;
+    const safePage = hasPagination ? Math.max(1, Number(req.query.page) || 1) : 1;
+
+    let query = Chat.find(baseFilter)
+      .sort({ updatedAt: -1, createdAt: -1 })
       .select([
         "chatName",
         "isGroupChat",
         "users",
+        "groupAdmin",
         "profilePic",
         "latestMessage",
+        "createdAt",
+        "updatedAt",
         "_id",
-      ])
-      .lean();
+      ]);
 
-      
+    if (hasPagination) {
+      query = query.skip((safePage - 1) * safeLimit).limit(safeLimit + 1);
+    }
+
+    const rawChats = await query.lean();
+    const hasMore = hasPagination ? rawChats.length > safeLimit : false;
+    const slicedChats = hasPagination ? rawChats.slice(0, safeLimit) : rawChats;
+
+    const chat = await hydrateDocsWithHrmsUsers(slicedChats, [
+      "users.userId",
+      "groupAdmin",
+    ]);
+
+    if (hasPagination) {
+      return res.json({
+        status: 200,
+        chat,
+        page: safePage,
+        limit: safeLimit,
+        hasMore,
+      });
+    }
+
     return res.json({
       status: 200,
       chat,
@@ -170,28 +223,29 @@ const removeGroup = async (req, res) => {
       userId: userId,
       reason: "User removed from group",
     });
-    const updatedChat = await Chat.findById(chatId)
-      .populate("users.userId", "-password")
-      .populate("groupAdmin", "-password");
+    const rawUpdatedChat = await Chat.findById(chatId).lean();
 
-    if (!updatedChat) {
+    if (!rawUpdatedChat) {
       return res
         .status(400)
         .json({ success: false, message: "Chat not found" });
     }
 
-    const isAdminRemoved = updatedChat.groupAdmin._id.toString() === userId;
+    const updatedChat = await hydrateDocsWithHrmsUsers(rawUpdatedChat, [
+      "users.userId",
+      "groupAdmin",
+    ]);
+
+    const isAdminRemoved = updatedChat.groupAdmin?._id?.toString() === userId;
 
     if (isAdminRemoved) {
       const sortedUsers = updatedChat.users
         .filter((user) => user.userId._id.toString() !== userId)
         .sort((a, b) => a.userId.username.localeCompare(b.userId.username));
       if (sortedUsers.length > 0) {
-        updatedChat.groupAdmin = sortedUsers[0].userId;
-
-        await updatedChat.save();
-      } else {
-        // console.log('No users left in the group.');
+        await Chat.findByIdAndUpdate(chatId, {
+          $set: { groupAdmin: sortedUsers[0].userId._id },
+        });
       }
     }
 
@@ -203,11 +257,13 @@ const removeGroup = async (req, res) => {
       { new: true }
     );
 
-    const populatedDeletedRecord = await DeletedChats.findById(
-      deletedRecord._id
-    )
+    const rawDeletedRecord = await DeletedChats.findById(deletedRecord._id)
       .populate("chatId")
-      .populate("userId");
+      .lean();
+    const populatedDeletedRecord = await hydrateDocsWithHrmsUsers(
+      rawDeletedRecord,
+      ["userId"]
+    );
 
     return res.status(200).json({
       success: true,
@@ -314,8 +370,9 @@ const exitGroup = async (req, res) => {
       const activeUserIds = chat.users
         .filter((user) => user.status !== "left")
         .map((user) => user.userId);
-      const sortedUsers = await User.find({ _id: { $in: activeUserIds } }).sort(
-        { username: 1 }
+      const userMap = await findHrmsUsersByIds(activeUserIds);
+      const sortedUsers = Array.from(userMap.values()).sort((a, b) =>
+        a.username.localeCompare(b.username)
       );
 
       if (sortedUsers.length > 0) {
@@ -372,11 +429,18 @@ const addMemberToGroup = async (req, res) => {
     }
 
 
-    const userToAdd = await User.findById(userIdToAdd);
+    const userToAdd = await findHrmsUserById(userIdToAdd);
     if (!userToAdd) {
       return res.status(404).json({
         success: false,
         message: "User not found.",
+      });
+    }
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+    if (!isGlobalSuper && req.identity?.orgId && userToAdd.orgId && userToAdd.orgId !== req.identity.orgId) {
+      return res.status(403).json({
+        success: false,
+        message: "Cannot add user from another organization.",
       });
     }
 

@@ -44,7 +44,6 @@ const ProfileCard = ({currentSelected, topBar}) => {
                       <h1 className='text-black m-2 font-medium text-2xl'>Contact</h1>
                       <p className='text-slate-500 ml-2 text-xl'>Display Name: {currentSelected.username}</p>
                       <p className='text-slate-500 ml-2 text-xl'>Email: {currentSelected.email}</p>
-                      <p className='text-slate-500 ml-2 text-xl'>Personal Mobile:{currentSelected.phone ? <span>{currentSelected.phone}</span> : " -- "}</p>
                     </div>
 
                     <hr/>

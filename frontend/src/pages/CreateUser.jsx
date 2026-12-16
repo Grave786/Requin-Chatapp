@@ -1,13 +1,15 @@
 import React, {useState, useEffect} from 'react';
 import { useNavigate } from 'react-router-dom';
-import styled from "styled-components";
-import { ToastContainer, toast } from 'react-toastify';
-import 'react-toastify/dist/ReactToastify.css';
+import { ArrowLeft, Eye, EyeOff } from "lucide-react";
+import { toast } from 'react-toastify';
 import axios from "axios";
 import { registerRoute } from '../utilis/APIRoutes';
-import { IoChevronBackSharp } from "react-icons/io5";
+import logo_copy2 from "../utilis/Images/logo_copy2.png";
+import { useTheme } from "../utilis/theme";
+import { IconButton, ThemeToggle } from "../components/ui";
 
 function CreateUser() {
+    const theme = useTheme();
     const navigate= useNavigate();
     
     const [values, setValues] = useState({
@@ -17,6 +19,8 @@ function CreateUser() {
       password:"",
       confirmPassword:"",
     })
+    const [showPassword, setShowPassword] = useState(false);
+    const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
     const toastOptions = {
       position:"top-right",
@@ -88,71 +92,92 @@ function CreateUser() {
 
   return (
     <>
-      <div className='mx-auto flex min-h-screen w-full items-center justify-center bg-gray-900 text-white'>
-        <button className='absolute top-4 left-4 p-2 bg-none rounded-full'onClick={()=>ClickArrow()}><IoChevronBackSharp size={"2rem"} /></button>
-        <div className='flex w-[30rem] flex-col space-y-10'>
-        <div className="text-center text-4xl font-medium">Create New User</div>
-        <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-          <div className="w-full transform border-b-2 bg-transparent text-lg duration-300 focus-within:border-indigo-500">
-          <input
-            type="text"
-            placeholder="Username"
-            name="username"
-            onChange={(e)=>handleChange(e)}
-            className="w-1/2 border-none bg-transparent outline-none placeholder:italic focus:outline-none"
+      <div className='rq-app relative flex min-h-screen w-full items-center justify-center overflow-y-auto p-4'>
+        <div className='absolute top-4 left-4'>
+          <IconButton icon={ArrowLeft} label="Back to Admin Panel" onClick={() => ClickArrow()} />
+        </div>
+        <div className='absolute top-4 right-4'>
+          <ThemeToggle />
+        </div>
+        <div className='max-w-md w-full rounded-2xl border border-rq-line bg-rq-sidebar p-8 shadow-xl rq-fade-in space-y-6'>
+          <div className='flex flex-col items-center text-center'>
+            <img
+              src={theme === "dark" ? `${process.env.PUBLIC_URL}/white-logo.png` : logo_copy2}
+              alt="Requin Chat"
+              className='h-10 w-auto mb-3 object-contain'
             />
-
-          <input
-            type="file"
-            placeholder="UserProfile"
-            name="UserProfile"
-            onChange={(e)=>handleChange(e)}
-            className="w-1/2 border-none bg-transparent outline-none placeholder:italic focus:outline-none"
-          />
+            <h1 className="text-xl font-bold text-rq-text">Create New User</h1>
           </div>
-          <div className="w-full transform border-b-2 bg-transparent text-lg duration-300 focus-within:border-indigo-500">
-          <input 
-            type='email' 
-            placeholder='Email' 
-            name='email' 
-            onChange={(e)=>handleChange(e)}
-            className="w-full border-none bg-transparent outline-none placeholder:italic focus:outline-none"
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <input
+              type="text"
+              placeholder="Username"
+              name="username"
+              onChange={(e)=>handleChange(e)}
+              className="h-10 w-full rounded-lg bg-rq-elevated border border-rq-line px-3 text-sm text-rq-text placeholder:text-rq-faint focus:border-rq-accent focus:outline-none"
             />
-          </div>
-          <div className="w-full transform border-b-2 bg-transparent text-lg duration-300 focus-within:border-indigo-500">
-          <input 
-            type='text' 
-            placeholder='Enter role' 
-            name='role' 
-            onChange={(e)=>handleChange(e)}
-            className="w-full border-none bg-transparent outline-none placeholder:italic focus:outline-none"
+            <input
+              type="file"
+              placeholder="UserProfile"
+              name="UserProfile"
+              onChange={(e)=>handleChange(e)}
+              className="w-full text-xs text-rq-muted file:mr-3 file:rounded-lg file:border-0 file:bg-rq-elevated file:px-3 file:py-2 file:text-xs file:font-medium file:text-rq-text"
             />
-          </div>
-          <div className="w-full transform border-b-2 bg-transparent text-lg duration-300 focus-within:border-indigo-500">
-          <input
-            type="password"
-            placeholder="Password"
-            name="password"
-            onChange={(e)=>handleChange(e)}
-            className="w-full border-none bg-transparent outline-none placeholder:italic focus:outline-none"
-          />
-          </div>
-          <div className="w-full transform border-b-2 bg-transparent text-lg duration-300 focus-within:border-indigo-500">
-          <input 
-            type='passowrd' 
-            placeholder='Confirm Password' 
-            name='confirmPassword' 
-            onChange={(e)=>handleChange(e)}
-            className="w-full border-none bg-transparent outline-none placeholder:italic focus:outline-none"
+            <input 
+              type='email' 
+              placeholder='Email' 
+              name='email' 
+              onChange={(e)=>handleChange(e)}
+              className="h-10 w-full rounded-lg bg-rq-elevated border border-rq-line px-3 text-sm text-rq-text placeholder:text-rq-faint focus:border-rq-accent focus:outline-none"
             />
-          </div>
+            <input 
+              type='text' 
+              placeholder='Enter role' 
+              name='role' 
+              onChange={(e)=>handleChange(e)}
+              className="h-10 w-full rounded-lg bg-rq-elevated border border-rq-line px-3 text-sm text-rq-text placeholder:text-rq-faint focus:border-rq-accent focus:outline-none"
+            />
+            <div className="relative flex items-center">
+              <input
+                type={showPassword ? "text" : "password"}
+                placeholder="Password"
+                name="password"
+                onChange={(e)=>handleChange(e)}
+                className="h-10 w-full rounded-lg bg-rq-elevated border border-rq-line pl-3 pr-10 text-sm text-rq-text placeholder:text-rq-faint focus:border-rq-accent focus:outline-none"
+              />
+              <IconButton
+                icon={showPassword ? EyeOff : Eye}
+                label={showPassword ? "Hide password" : "Show password"}
+                onClick={() => setShowPassword((p) => !p)}
+                size={16}
+                className="absolute right-1 p-1.5"
+              />
+            </div>
+            <div className="relative flex items-center">
+              <input 
+                type={showConfirmPassword ? "text" : "password"}
+                placeholder='Confirm Password' 
+                name='confirmPassword' 
+                onChange={(e)=>handleChange(e)}
+                className="h-10 w-full rounded-lg bg-rq-elevated border border-rq-line pl-3 pr-10 text-sm text-rq-text placeholder:text-rq-faint focus:border-rq-accent focus:outline-none"
+              />
+              <IconButton
+                icon={showConfirmPassword ? EyeOff : Eye}
+                label={showConfirmPassword ? "Hide password" : "Show password"}
+                onClick={() => setShowConfirmPassword((p) => !p)}
+                size={16}
+                className="absolute right-1 p-1.5"
+              />
+            </div>
             <button
               type="submit"
-              className="transform rounded-sm bg-indigo-600 py-2 font-bold duration-300 hover:bg-indigo-400">Create User</button>
-        </form>
+              className="w-full h-10 rounded-lg bg-rq-accent text-white text-sm font-medium hover:opacity-90 transition"
+            >
+              Create User
+            </button>
+          </form>
         </div>
       </div>
-    <ToastContainer/>
     </>
   )
 }

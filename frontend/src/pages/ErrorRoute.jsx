@@ -10,14 +10,19 @@ const ErrorRoute = () => {
   };
 
   return (
-    <div className="h-screen w-screen bg-[#d7e3fc] flex items-center justify-center">
-      <div className="flex flex-col items-center">
-        <img src={ErrorPage} alt="Error" className="p-8 w-[900px] h-[700px] sm:w-full sm:h-auto sm:p-4" />
-        <button 
-          type="button" 
-          onClick={handleClick} 
-          className="mt-4 bg-[#d7e3fc] text-[#1a659e] border-none text-2xl py-4 px-8 sm:px-4 sm:text-base cursor-pointer">
-          Go Home
+    <div className="rq-app min-h-screen w-full flex items-center justify-center p-6">
+      <div className="max-w-md w-full rounded-2xl border border-rq-line bg-rq-sidebar p-8 text-center shadow-xl rq-fade-in">
+        <p className="text-5xl font-bold text-rq-accent">404</p>
+        <h1 className="mt-3 text-xl font-semibold text-rq-text">Page not found</h1>
+        <p className="mt-2 text-sm text-rq-muted">
+          The page you are looking for does not exist or you do not have access.
+        </p>
+        <button
+          type="button"
+          onClick={handleClick}
+          className="mt-6 inline-flex items-center justify-center rounded-lg bg-rq-accent text-white px-5 py-2.5 text-sm font-medium hover:opacity-90 transition"
+        >
+          Back to Chat
         </button>
       </div>
     </div>

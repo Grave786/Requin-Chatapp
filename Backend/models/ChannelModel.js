@@ -62,4 +62,10 @@ const channelSchema = new mongoose.Schema(
   }
 );
 
-module.exports = mongoose.model("Channel", channelSchema);
+const { getChatDB } = require("../config/db");
+channelSchema.index({ privacy: 1, status: 1 });
+channelSchema.index({ "participants.user": 1 });
+channelSchema.index({ createdBy: 1 });
+const chatDB = getChatDB();
+
+module.exports = chatDB.models.Channel || chatDB.model("Channel", channelSchema);

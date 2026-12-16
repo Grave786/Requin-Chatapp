@@ -1,0 +1,544 @@
+import React, { useState, useEffect, useRef, useCallback } from "react";
+import axios from "axios";
+import {
+  X,
+  Send,
+  Paperclip,
+  MessageSquareText,
+  FileText,
+  Pencil,
+  Trash2,
+  Check,
+} from "lucide-react";
+import { threadsRoute } from "../../utilis/APIRoutes";
+import { Avatar, IconButton, Spinner, AudioPlayer, EmptyState } from "../ui";
+
+function formatTime(ts) {
+  if (!ts) return "";
+  const d = new Date(ts);
+  if (isNaN(d.getTime())) return "";
+  return d.toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  });
+}
+
+function renderReplyContent(msg) {
+  const text = msg?.message || "";
+  const isUrl = typeof text === "string" && text.startsWith("http");
+  let pathname = "";
+  if (isUrl) {
+    try {
+      pathname = new URL(text).pathname.toLowerCase();
+    } catch {
+      pathname = text.split("?")[0].split("#")[0].toLowerCase();
+    }
+  }
+  const isImage =
+    isUrl && /\.(jpe?g|png|webp|gif)$/i.test(pathname);
+  const isPdf = isUrl && pathname.endsWith(".pdf");
+  const isAudio =
+    isUrl && /\.(webm|weba|ogg|opus|mp3|wav|m4a|aac)$/i.test(pathname);
+
+  if (msg?.isDeleted) {
+    return <p className="text-xs italic text-rq-faint">This message was deleted</p>;
+  }
+  if (isImage) {
+    return (
+      <img
+        src={text}
+        alt="Attachment"
+        onClick={() => window.open(text, "_blank")}
+        className="mt-1 max-w-[240px] max-h-48 rounded-lg object-cover border border-rq-line cursor-pointer"
+      />
+    );
+  }
+  if (isPdf) {
+    const fileName = msg?.messageDetails?.fileName || "PDF Document";
+    return (
+      <button
+        type="button"
+        onClick={() => window.open(text, "_blank")}
+        className="mt-1 inline-flex items-center gap-2.5 rounded-lg border border-rq-line bg-rq-elevated px-3 py-2 text-left hover:bg-rq-hover transition max-w-full"
+      >
+        <FileText size={16} className="text-rq-accent shrink-0" />
+        <span className="text-xs font-medium text-rq-text truncate">{fileName}</span>
+      </button>
+    );
+  }
+  if (isAudio) {
+    return (
+      <div className="mt-1">
+        <AudioPlayer src={text} compact />
+      </div>
+    );
+  }
+  if (isUrl && msg?.messageDetails?.fileName) {
+    return (
+      <button
+        type="button"
+        onClick={() => window.open(text, "_blank")}
+        className="mt-1 inline-flex items-center gap-2 rounded-lg border border-rq-line bg-rq-elevated px-3 py-2 text-xs font-medium text-rq-accent hover:bg-rq-hover transition"
+      >
+        <Paperclip size={14} />
+        <span className="truncate max-w-[200px]">{msg.messageDetails.fileName}</span>
+      </button>
+    );
+  }
+  return (
+    <p className="text-sm text-rq-text whitespace-pre-wrap break-words leading-relaxed">
+      {text}
+    </p>
+  );
+}
+
+export default function ThreadPanel({
+  parentMessage,
+  currentChat,
+  userDetails,
+  socket,
+  socketStatus,
+  socketReconnectKey,
+  onClose,
+  onParentUpdated,
+}) {
+  const parentId = String(
+    parentMessage?.id || parentMessage?.Id || parentMessage?._id || ""
+  );
+  const [parent, setParent] = useState(parentMessage);
+  const [replies, setReplies] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState(null);
+  const [error, setError] = useState("");
+  const [replyText, setReplyText] = useState("");
+  const [selectedFile, setSelectedFile] = useState(null);
+  const [sending, setSending] = useState(false);
+  const [editingId, setEditingId] = useState(null);
+  const [editValue, setEditValue] = useState("");
+
+  const fileInputRef = useRef(null);
+  const bottomRef = useRef(null);
+
+  const mergeReplies = useCallback((existing, incoming, prepend = false) => {
+    const map = new Map();
+    const list = prepend ? [...incoming, ...existing] : [...existing, ...incoming];
+    for (const r of list) {
+      const key = String(r.id || r.Id || r._id || "");
+      if (key) map.set(key, r);
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()
+    );
+  }, []);
+
+  const loadThread = useCallback(
+    async ({ before = null, appendOlder = false } = {}) => {
+      if (!parentId) return;
+      if (appendOlder) setLoadingMore(true);
+      else setLoading(true);
+      setError("");
+
+      try {
+        const res = await axios.get(`${threadsRoute}/${parentId}`, {
+          params: { limit: 50, ...(before ? { before } : {}) },
+        });
+        if (res.data?.status) {
+          if (res.data.parent) setParent(res.data.parent);
+          const incoming = Array.isArray(res.data.replies) ? res.data.replies : [];
+          setReplies((prev) =>
+            before ? mergeReplies(prev, incoming, true) : mergeReplies([], incoming, false)
+          );
+          setHasMore(Boolean(res.data.hasMore));
+          setNextCursor(res.data.nextCursor || null);
+          if (!before) {
+            setTimeout(() => {
+              bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+            }, 60);
+          }
+        }
+      } catch (err) {
+        setError(err?.response?.data?.msg || "Could not load thread replies");
+      } finally {
+        setLoading(false);
+        setLoadingMore(false);
+      }
+    },
+    [parentId, mergeReplies]
+  );
+
+  useEffect(() => {
+    loadThread();
+  }, [loadThread, socketReconnectKey]);
+
+  useEffect(() => {
+    const sock = socket?.current;
+    if (!sock || !parentId) return;
+
+    const handleReplyReceived = (payload) => {
+      if (String(payload?.parentMessageId || "") !== parentId) return;
+      if (payload?.reply) {
+        setReplies((prev) => mergeReplies(prev, [payload.reply], false));
+        setTimeout(() => {
+          bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+        }, 50);
+      }
+      if (payload?.parentUpdate) {
+        onParentUpdated?.(payload.parentUpdate);
+      }
+    };
+
+    const handleReplyUpdated = (payload) => {
+      if (String(payload?.parentMessageId || "") !== parentId) return;
+      setReplies((prev) =>
+        prev.map((r) =>
+          String(r.id || r.Id) === String(payload.replyId)
+            ? { ...r, message: payload.message, editedAt: payload.editedAt }
+            : r
+        )
+      );
+    };
+
+    const handleReplyDeleted = (payload) => {
+      if (String(payload?.parentMessageId || "") !== parentId) return;
+      setReplies((prev) =>
+        prev.map((r) =>
+          String(r.id || r.Id) === String(payload.replyId)
+            ? { ...r, isDeleted: true, message: "This message was deleted", messageDetails: null }
+            : r
+        )
+      );
+      if (payload?.parentUpdate) {
+        onParentUpdated?.(payload.parentUpdate);
+      }
+    };
+
+    sock.on("thread-reply-received", handleReplyReceived);
+    sock.on("thread-reply-updated", handleReplyUpdated);
+    sock.on("thread-reply-deleted", handleReplyDeleted);
+
+    return () => {
+      sock.off("thread-reply-received", handleReplyReceived);
+      sock.off("thread-reply-updated", handleReplyUpdated);
+      sock.off("thread-reply-deleted", handleReplyDeleted);
+    };
+  }, [socket, socketStatus, socketReconnectKey, parentId, mergeReplies, onParentUpdated]);
+
+  const handleSendReply = async (e) => {
+    e?.preventDefault();
+    if (sending || !parentId) return;
+    const trimmed = replyText.trim();
+    if (!trimmed && !selectedFile) return;
+
+    setSending(true);
+    try {
+      let res;
+      if (selectedFile) {
+        const formData = new FormData();
+        formData.append("files", selectedFile);
+        if (trimmed) formData.append("text", trimmed);
+        res = await axios.post(`${threadsRoute}/${parentId}/reply`, formData, {
+          headers: { "Content-Type": "multipart/form-data" },
+        });
+      } else {
+        res = await axios.post(`${threadsRoute}/${parentId}/reply`, {
+          text: trimmed,
+        });
+      }
+
+      if (res.data?.status && res.data?.reply) {
+        setReplies((prev) => mergeReplies(prev, [res.data.reply], false));
+        if (res.data.parentUpdate) {
+          onParentUpdated?.(res.data.parentUpdate);
+        }
+        setReplyText("");
+        setSelectedFile(null);
+        setTimeout(() => {
+          bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+        }, 50);
+      }
+    } catch (err) {
+      setError(err?.response?.data?.msg || "Failed to send thread reply");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleSaveEdit = async (replyId) => {
+    const trimmed = editValue.trim();
+    if (!trimmed) return;
+    try {
+      const res = await axios.put(`${threadsRoute}/reply/${replyId}`, {
+        text: trimmed,
+      });
+      if (res.data?.status) {
+        setReplies((prev) =>
+          prev.map((r) =>
+            String(r.id || r.Id) === String(replyId)
+              ? { ...r, message: res.data.message, editedAt: res.data.editedAt }
+              : r
+          )
+        );
+        setEditingId(null);
+        setEditValue("");
+      }
+    } catch (err) {
+      setError(err?.response?.data?.msg || "Failed to update reply");
+    }
+  };
+
+  const handleDeleteReply = async (replyId) => {
+    try {
+      const res = await axios.delete(`${threadsRoute}/reply/${replyId}`);
+      if (res.data?.status) {
+        setReplies((prev) =>
+          prev.map((r) =>
+            String(r.id || r.Id) === String(replyId)
+              ? { ...r, isDeleted: true, message: "This message was deleted", messageDetails: null }
+              : r
+          )
+        );
+        if (res.data.parentUpdate) {
+          onParentUpdated?.(res.data.parentUpdate);
+        }
+      }
+    } catch (err) {
+      setError(err?.response?.data?.msg || "Failed to delete reply");
+    }
+  };
+
+  const parentSenderName =
+    parent?.sender?.username ||
+    (parent?.fromSelf ? userDetails?.username : currentChat?.username) ||
+    "User";
+  const parentSenderAvatar =
+    parent?.sender?.profilePicture ||
+    (parent?.fromSelf ? userDetails?.profilePicture : currentChat?.profilePicture) ||
+    "";
+
+  return (
+    <aside className="fixed inset-0 z-30 md:static md:w-[380px] lg:w-[420px] shrink-0 flex flex-col bg-rq-sidebar border-l border-rq-line h-full">
+      <div className="h-16 px-4 flex items-center justify-between border-b border-rq-line bg-rq-panel shrink-0">
+        <div className="min-w-0">
+          <h3 className="text-sm font-semibold text-rq-text flex items-center gap-2">
+            <MessageSquareText size={16} className="text-rq-accent shrink-0" />
+            <span>Thread</span>
+          </h3>
+          <p className="text-xs text-rq-muted truncate">
+            {currentChat?.isGroupChat
+              ? currentChat.chatName
+              : currentChat?.isChannel
+              ? `#${currentChat.name}`
+              : currentChat?.username || "Conversation"}
+          </p>
+        </div>
+        <IconButton icon={X} label="Close thread" onClick={onClose} />
+      </div>
+
+      <div className="flex-1 min-h-0 overflow-y-auto rq-scroll px-4 py-3 space-y-3">
+        {/* Parent Message */}
+        <div className="rounded-xl border border-rq-line bg-rq-panel p-3">
+          <div className="flex items-start gap-2.5">
+            <Avatar src={parentSenderAvatar} name={parentSenderName} size={32} />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-baseline gap-2 mb-0.5">
+                <span className="text-xs font-semibold text-rq-text">
+                  {parentSenderName}
+                </span>
+                <span className="text-[11px] text-rq-faint">
+                  {formatTime(parent?.date)}
+                </span>
+              </div>
+              {renderReplyContent(parent)}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 text-xs text-rq-muted">
+          <span className="font-medium">
+            {replies.filter((r) => !r.isDeleted).length}{" "}
+            {replies.filter((r) => !r.isDeleted).length === 1 ? "reply" : "replies"}
+          </span>
+          <div className="h-px flex-1 bg-rq-line" />
+        </div>
+
+        {hasMore && (
+          <div className="flex justify-center">
+            <button
+              type="button"
+              disabled={loadingMore}
+              onClick={() => loadThread({ before: nextCursor, appendOlder: true })}
+              className="text-xs text-rq-accent hover:underline px-3 py-1 rounded-full bg-rq-elevated border border-rq-line"
+            >
+              {loadingMore ? "Loading..." : "Load earlier replies"}
+            </button>
+          </div>
+        )}
+
+        {loading ? (
+          <div className="flex items-center justify-center py-8">
+            <Spinner size={20} />
+          </div>
+        ) : error ? (
+          <div className="rounded-lg border border-red-500/30 bg-rq-elevated p-3 text-xs text-red-400">
+            {error}
+          </div>
+        ) : replies.length === 0 ? (
+          <EmptyState
+            icon={MessageSquareText}
+            title="No replies yet"
+            hint="Start the thread by replying below"
+          />
+        ) : (
+          <div className="space-y-2.5">
+            {replies.map((r) => {
+              const rid = String(r.id || r.Id || "");
+              const rName = r.sender?.username || (r.fromSelf ? userDetails?.username : "User");
+              const rAvatar =
+                r.sender?.profilePicture || (r.fromSelf ? userDetails?.profilePicture : "");
+              const isEditing = editingId === rid;
+
+              return (
+                <div
+                  key={rid}
+                  className="group rounded-lg p-2 hover:bg-rq-hover transition flex items-start gap-2.5"
+                >
+                  <Avatar src={rAvatar} name={rName} size={28} className="mt-0.5" />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-baseline gap-2 min-w-0">
+                        <span
+                          className={`text-xs font-semibold truncate ${
+                            r.fromSelf ? "text-rq-accent" : "text-rq-text"
+                          }`}
+                        >
+                          {rName}
+                        </span>
+                        <span className="text-[10px] text-rq-faint shrink-0">
+                          {formatTime(r.date)}
+                        </span>
+                        {r.editedAt && !r.isDeleted && (
+                          <span className="text-[10px] text-rq-faint">(edited)</span>
+                        )}
+                      </div>
+
+                      {r.fromSelf && !r.isDeleted && !isEditing && (
+                        <div className="opacity-0 group-hover:opacity-100 flex items-center gap-1 transition">
+                          {!String(r.message || "").startsWith("http") && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingId(rid);
+                                setEditValue(r.message || "");
+                              }}
+                              className="p-1 rounded text-rq-muted hover:text-rq-text hover:bg-rq-elevated"
+                              title="Edit reply"
+                            >
+                              <Pencil size={12} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteReply(rid)}
+                            className="p-1 rounded text-rq-muted hover:text-red-500 hover:bg-rq-elevated"
+                            title="Delete reply"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {isEditing ? (
+                      <div className="mt-1 flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={editValue}
+                          onChange={(e) => setEditValue(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") handleSaveEdit(rid);
+                            if (e.key === "Escape") setEditingId(null);
+                          }}
+                          className="h-8 flex-1 rounded-md bg-rq-elevated border border-rq-line px-2.5 text-xs text-rq-text focus:border-rq-accent focus:outline-none"
+                          autoFocus
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleSaveEdit(rid)}
+                          className="p-1.5 rounded-md bg-rq-accent text-white"
+                          title="Save"
+                        >
+                          <Check size={12} />
+                        </button>
+                      </div>
+                    ) : (
+                      renderReplyContent(r)
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        <div ref={bottomRef} />
+      </div>
+
+      {/* Reply Composer */}
+      <form
+        onSubmit={handleSendReply}
+        className="p-3 border-t border-rq-line bg-rq-panel shrink-0 space-y-2"
+      >
+        {selectedFile && (
+          <div className="flex items-center justify-between gap-2 rounded-lg bg-rq-elevated border border-rq-line px-2.5 py-1.5 text-xs">
+            <span className="truncate text-rq-text">{selectedFile.name}</span>
+            <button
+              type="button"
+              onClick={() => setSelectedFile(null)}
+              className="text-rq-muted hover:text-rq-text"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
+        <div className="flex items-center gap-2">
+          <input
+            ref={fileInputRef}
+            type="file"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) setSelectedFile(f);
+              e.target.value = "";
+            }}
+          />
+          <IconButton
+            icon={Paperclip}
+            label="Attach file to reply"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={sending}
+          />
+          <input
+            type="text"
+            value={replyText}
+            onChange={(e) => setReplyText(e.target.value)}
+            placeholder="Reply in thread..."
+            disabled={sending}
+            className="h-10 flex-1 rounded-lg bg-rq-elevated border border-rq-line px-3 text-sm text-rq-text placeholder:text-rq-faint focus:border-rq-accent focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={sending || (!replyText.trim() && !selectedFile)}
+            className="h-10 w-10 rounded-lg bg-rq-accent text-white flex items-center justify-center disabled:opacity-50 transition"
+            aria-label="Send reply"
+          >
+            {sending ? <Spinner size={16} /> : <Send size={16} />}
+          </button>
+        </div>
+      </form>
+    </aside>
+  );
+}

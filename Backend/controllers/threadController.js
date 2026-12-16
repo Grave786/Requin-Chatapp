@@ -1,0 +1,572 @@
+const mongoose = require("mongoose");
+const AWS = require("aws-sdk");
+const path = require("path");
+const Messages = require("../models/messageModel");
+const Chat = require("../models/chatModel");
+const Channel = require("../models/ChannelModel");
+const { authorizeMessageConversation } = require("../utils/conversationAuth");
+const {
+  findHrmsUserById,
+  findHrmsUsersByIds,
+  hydrateDocsWithHrmsUsers,
+} = require("../utils/hrmsIdentityResolver");
+const {
+  buildNotificationPreview,
+  createAndDispatchNotifications,
+} = require("../utils/notificationService");
+
+const s3 = new AWS.S3({
+  endpoint: "https://nyc3.digitaloceanspaces.com",
+  region: "us-east-1",
+  accessKeyId: process.env.AWS_ACCESSKEYID,
+  secretAccessKey: process.env.AWS_SECRETACCESSKEY,
+  correctClockSkew: true,
+});
+
+function uploadBufferToSpaces(buffer, originalName, folder = "") {
+  const safeName = path.basename(originalName || "file").replace(/[^\w.\-() ]+/g, "_");
+  const key = folder
+    ? `${folder}/${Date.now()}-${safeName}`
+    : `${Date.now()}-${safeName}`;
+  return s3
+    .upload({
+      Bucket: process.env.AWS_BUCKETNAME,
+      Key: key,
+      Body: buffer,
+      ACL: "public-read",
+    })
+    .promise();
+}
+
+function projectThreadMessage(doc, identity, hrmsSenderMap = new Map()) {
+  const subjectId = String(identity?.subjectId || "");
+  const usernameLower = String(identity?.username || "").trim().toLowerCase();
+
+  let senderObj = null;
+  if (doc.sender && typeof doc.sender === "object" && doc.sender._id) {
+    senderObj = doc.sender;
+  } else {
+    const senderKey = String(doc.sender || "");
+    senderObj = hrmsSenderMap.get(senderKey) || null;
+  }
+
+  const fromSelf =
+    (senderObj?._id && String(senderObj._id) === subjectId) ||
+    String(doc.sender || "") === subjectId ||
+    String(doc.sender || "").trim().toLowerCase() === usernameLower;
+
+  return {
+    id: doc._id,
+    Id: doc._id,
+    parentMessageId: doc.parentMessageId || null,
+    message: doc.isDeleted ? "This message was deleted" : doc.message?.text || "",
+    messageDetails: doc.isDeleted ? null : doc.messageDetails || null,
+    messageType: doc.messageType || "text",
+    call: doc.call || null,
+    date: doc.createdAt,
+    editedAt: doc.editedAt || null,
+    isDeleted: Boolean(doc.isDeleted),
+    replyCount: Number(doc.replyCount || 0),
+    lastReplyAt: doc.lastReplyAt || null,
+    lastReplySenderName: doc.lastReplySenderName || "",
+    fromSelf,
+    sender: senderObj
+      ? {
+          id: senderObj._id,
+          username: senderObj.username,
+          profilePicture: senderObj.profilePicture || "",
+          email: senderObj.email || "",
+        }
+      : {
+          id: null,
+          username: doc.senderName || (typeof doc.sender === "string" && !mongoose.isValidObjectId(doc.sender) ? doc.sender : "Unknown"),
+          profilePicture: "",
+        },
+  };
+}
+
+const getThreadReplies = async (req, res) => {
+  try {
+    const { parentMessageId } = req.params;
+    if (!mongoose.isValidObjectId(parentMessageId)) {
+      return res.status(400).json({ status: false, msg: "Invalid parent message ID" });
+    }
+
+    const parentDoc = await Messages.findById(parentMessageId).lean();
+    if (!parentDoc) {
+      return res.status(404).json({ status: false, msg: "Parent message not found" });
+    }
+
+    const authz = await authorizeMessageConversation(parentDoc, req.identity);
+    if (!authz.allowed) {
+      return res.status(authz.status || 403).json({ status: false, msg: authz.msg });
+    }
+
+    const rawLimit = Math.max(1, Math.min(100, Number(req.query.limit) || 50));
+    const rawBefore = req.query.before;
+
+    const query = { parentMessageId: parentDoc._id };
+    if (rawBefore) {
+      const beforeDate = new Date(rawBefore);
+      if (!isNaN(beforeDate.getTime())) {
+        query.createdAt = { $lt: beforeDate };
+      }
+    }
+
+    const docs = await Messages.find(query)
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(rawLimit + 1)
+      .lean();
+
+    const hasMore = docs.length > rawLimit;
+    const ordered = docs.slice(0, rawLimit).reverse();
+
+    const subjectId = String(req.identity.subjectId);
+    const actor = await findHrmsUserById(subjectId);
+    const identityWithName = {
+      ...req.identity,
+      username: actor?.username || req.identity.username || "",
+    };
+
+    const [hydratedParent] = await hydrateDocsWithHrmsUsers([parentDoc], ["sender"]);
+    const hydratedReplies = await hydrateDocsWithHrmsUsers(ordered, ["sender"]);
+
+    return res.status(200).json({
+      status: true,
+      conversation: {
+        type: authz.conversationType,
+        id: authz.conversationId,
+        name: authz.conversationName,
+      },
+      parent: projectThreadMessage(hydratedParent || parentDoc, identityWithName),
+      replies: hydratedReplies.map((r) => projectThreadMessage(r, identityWithName)),
+      replyCount: Number(parentDoc.replyCount || 0),
+      hasMore,
+      nextCursor: ordered.length > 0 ? ordered[0].createdAt : null,
+    });
+  } catch (err) {
+    console.error("getThreadReplies error:", err.message);
+    return res.status(500).json({ status: false, msg: "Failed to load thread replies" });
+  }
+};
+
+const createThreadReply = async (req, res) => {
+  try {
+    const { parentMessageId } = req.params;
+    if (!mongoose.isValidObjectId(parentMessageId)) {
+      return res.status(400).json({ status: false, msg: "Invalid parent message ID" });
+    }
+
+    const parentDoc = await Messages.findById(parentMessageId).lean();
+    if (!parentDoc) {
+      return res.status(404).json({ status: false, msg: "Parent message not found" });
+    }
+    if (parentDoc.parentMessageId) {
+      return res.status(400).json({ status: false, msg: "Nested threads are not supported" });
+    }
+
+    const authz = await authorizeMessageConversation(parentDoc, req.identity, {
+      requireWrite: true,
+    });
+    if (!authz.allowed) {
+      return res.status(authz.status || 403).json({ status: false, msg: authz.msg });
+    }
+
+    const senderId = String(req.identity.subjectId);
+    const senderUser = await findHrmsUserById(senderId);
+    const senderUsername = senderUser?.username || req.identity.username || "Unknown";
+
+    let messageText = String(req.body?.text || req.body?.message || "").trim();
+    let messageDetails = "";
+    let messageType = "text";
+
+    const uploadFile = req.files?.files || req.files?.file;
+    const rawAudio = req.body?.audio;
+
+    if (uploadFile) {
+      if (!process.env.AWS_BUCKETNAME) {
+        return res.status(500).json({ status: false, msg: "File storage is not configured" });
+      }
+      const uploaded = await uploadBufferToSpaces(
+        uploadFile.data,
+        uploadFile.name,
+        ""
+      );
+      messageText = uploaded.Location;
+      messageDetails = { fileName: uploadFile.name || path.basename(uploaded.Location) };
+      messageType = "file";
+    } else if (rawAudio && typeof rawAudio === "string" && rawAudio.startsWith("data:audio/")) {
+      if (!process.env.AWS_BUCKETNAME) {
+        return res.status(500).json({ status: false, msg: "Audio storage is not configured" });
+      }
+      const isMp3 = /^data:audio\/(mp3|mpeg)/i.test(rawAudio);
+      const ext = isMp3 ? "mp3" : "webm";
+      const base64Data = rawAudio.replace(/^data:audio\/[^;]+(?:;[^;]+)*;base64,/i, "");
+      const buffer = Buffer.from(base64Data, "base64");
+      const uploaded = await s3
+        .upload({
+          Bucket: process.env.AWS_BUCKETNAME,
+          Key: `audio/${Date.now()}.${ext}`,
+          Body: buffer,
+          ContentType: isMp3 ? "audio/mpeg" : "audio/webm",
+          ACL: "public-read",
+        })
+        .promise();
+      messageText = uploaded.Location;
+      messageDetails = { fileName: `voice-reply.${ext}` };
+      messageType = "audio";
+    }
+
+    if (!messageText) {
+      return res.status(400).json({ status: false, msg: "Reply content is required" });
+    }
+
+    const newReplyPayload = {
+      parentMessageId: parentDoc._id,
+      message: { text: messageText },
+      messageDetails,
+      messageType,
+      sender: authz.conversationType === "dm" ? senderUsername : senderId,
+      senderName: senderUsername,
+    };
+
+    if (authz.conversationType === "group") {
+      newReplyPayload.chat = parentDoc.chat;
+      newReplyPayload.chatName = parentDoc.chatName || authz.conversationName;
+    } else if (authz.conversationType === "channel") {
+      newReplyPayload.channels = parentDoc.channels;
+    } else {
+      newReplyPayload.users = authz.dmUsers;
+    }
+
+    const savedReply = await Messages.create(newReplyPayload);
+
+    const updatedParent = await Messages.findByIdAndUpdate(
+      parentDoc._id,
+      {
+        $inc: { replyCount: 1 },
+        $set: {
+          lastReplyAt: savedReply.createdAt,
+          lastReplySenderName: senderUsername,
+        },
+      },
+      { new: true }
+    ).lean();
+
+    const replyObj = projectThreadMessage(
+      {
+        ...savedReply.toObject(),
+        sender: senderUser || { _id: senderId, username: senderUsername },
+      },
+      req.identity
+    );
+
+    const parentUpdate = {
+      parentMessageId: String(parentDoc._id),
+      conversationType: authz.conversationType,
+      conversationId: authz.conversationId,
+      replyCount: Number(updatedParent?.replyCount || 1),
+      lastReplyAt: updatedParent?.lastReplyAt || savedReply.createdAt,
+      lastReplySenderName: senderUsername,
+    };
+
+    const io = req.app.get("io");
+    if (io && Array.isArray(authz.participantIds)) {
+      for (const pid of authz.participantIds) {
+        const isRecipientSelf = String(pid) === senderId;
+        const personalizedReply = {
+          ...replyObj,
+          fromSelf: isRecipientSelf,
+        };
+        io.to(`user:${pid}`).emit("thread-reply-received", {
+          parentMessageId: String(parentDoc._id),
+          conversationType: authz.conversationType,
+          conversationId: authz.conversationId,
+          reply: personalizedReply,
+          parentUpdate,
+        });
+        io.to(`user:${pid}`).emit("thread-reply-count-updated", parentUpdate);
+      }
+    }
+
+    // Dispatch notification to other authorized participants
+    createAndDispatchNotifications({
+      senderId,
+      senderName: senderUsername,
+      senderAvatar: senderUser?.profilePicture || "",
+      orgId: req.identity.orgId || "",
+      isGlobalSuper: req.identity.globalRole === "super_admin",
+      recipientIds: authz.participantIds,
+      type: authz.conversationType,
+      conversationId: authz.conversationId,
+      conversationName:
+        authz.conversationType === "dm" ? "" : authz.conversationName,
+      messageId: String(savedReply._id),
+      preview: `Replied in thread: ${buildNotificationPreview({
+        text: messageText,
+        messageDetails,
+        type: authz.conversationType,
+      })}`,
+    }).catch(() => {});
+
+    return res.status(201).json({
+      status: true,
+      reply: replyObj,
+      parentUpdate,
+    });
+  } catch (err) {
+    console.error("createThreadReply error:", err.message);
+    return res.status(500).json({ status: false, msg: "Failed to send thread reply" });
+  }
+};
+
+const updateThreadReply = async (req, res) => {
+  try {
+    const { replyId } = req.params;
+    const text = String(req.body?.text || req.body?.message || "").trim();
+    if (!mongoose.isValidObjectId(replyId) || !text) {
+      return res.status(400).json({ status: false, msg: "Valid reply ID and text are required" });
+    }
+
+    const reply = await Messages.findById(replyId).lean();
+    if (!reply || !reply.parentMessageId) {
+      return res.status(404).json({ status: false, msg: "Thread reply not found" });
+    }
+    if (reply.isDeleted) {
+      return res.status(400).json({ status: false, msg: "Cannot edit a deleted reply" });
+    }
+
+    const authz = await authorizeMessageConversation(reply, req.identity, {
+      requireWrite: true,
+    });
+    if (!authz.allowed) {
+      return res.status(authz.status || 403).json({ status: false, msg: authz.msg });
+    }
+
+    const subjectId = String(req.identity.subjectId);
+    const actor = await findHrmsUserById(subjectId);
+    const usernameLower = String(actor?.username || req.identity.username || "").trim().toLowerCase();
+    const isOwner =
+      String(reply.sender || "") === subjectId ||
+      String(reply.sender || "").trim().toLowerCase() === usernameLower;
+
+    if (!isOwner) {
+      return res.status(403).json({ status: false, msg: "You can only edit your own replies" });
+    }
+
+    const updated = await Messages.findByIdAndUpdate(
+      replyId,
+      { $set: { "message.text": text, editedAt: new Date() } },
+      { new: true }
+    ).lean();
+
+    const io = req.app.get("io");
+    if (io) {
+      for (const pid of authz.participantIds) {
+        io.to(`user:${pid}`).emit("thread-reply-updated", {
+          parentMessageId: String(reply.parentMessageId),
+          replyId: String(replyId),
+          message: updated.message?.text || text,
+          editedAt: updated.editedAt,
+        });
+      }
+    }
+
+    return res.status(200).json({
+      status: true,
+      replyId: String(replyId),
+      message: updated.message?.text || text,
+      editedAt: updated.editedAt,
+    });
+  } catch (err) {
+    console.error("updateThreadReply error:", err.message);
+    return res.status(500).json({ status: false, msg: "Failed to update reply" });
+  }
+};
+
+const deleteThreadReply = async (req, res) => {
+  try {
+    const { replyId } = req.params;
+    if (!mongoose.isValidObjectId(replyId)) {
+      return res.status(400).json({ status: false, msg: "Invalid reply ID" });
+    }
+
+    const reply = await Messages.findById(replyId).lean();
+    if (!reply || !reply.parentMessageId) {
+      return res.status(404).json({ status: false, msg: "Thread reply not found" });
+    }
+
+    const authz = await authorizeMessageConversation(reply, req.identity);
+    if (!authz.allowed) {
+      return res.status(authz.status || 403).json({ status: false, msg: authz.msg });
+    }
+
+    const subjectId = String(req.identity.subjectId);
+    const actor = await findHrmsUserById(subjectId);
+    const usernameLower = String(actor?.username || req.identity.username || "").trim().toLowerCase();
+    const isOwner =
+      String(reply.sender || "") === subjectId ||
+      String(reply.sender || "").trim().toLowerCase() === usernameLower;
+    const isAdmin =
+      req.identity.role === "admin" || req.identity.globalRole === "super_admin";
+
+    if (!isOwner && !isAdmin) {
+      return res.status(403).json({ status: false, msg: "You cannot delete this reply" });
+    }
+
+    if (!reply.isDeleted) {
+      await Messages.updateOne(
+        { _id: replyId },
+        { $set: { isDeleted: true, "message.text": "This message was deleted", messageDetails: null } }
+      );
+      await Messages.updateOne(
+        { _id: reply.parentMessageId, replyCount: { $gt: 0 } },
+        { $inc: { replyCount: -1 } }
+      );
+    }
+
+    const parentAfter = await Messages.findById(reply.parentMessageId)
+      .select("replyCount lastReplyAt lastReplySenderName")
+      .lean();
+
+    const parentUpdate = {
+      parentMessageId: String(reply.parentMessageId),
+      conversationType: authz.conversationType,
+      conversationId: authz.conversationId,
+      replyCount: Number(parentAfter?.replyCount || 0),
+      lastReplyAt: parentAfter?.lastReplyAt || null,
+      lastReplySenderName: parentAfter?.lastReplySenderName || "",
+    };
+
+    const io = req.app.get("io");
+    if (io) {
+      for (const pid of authz.participantIds) {
+        io.to(`user:${pid}`).emit("thread-reply-deleted", {
+          parentMessageId: String(reply.parentMessageId),
+          replyId: String(replyId),
+          parentUpdate,
+        });
+        io.to(`user:${pid}`).emit("thread-reply-count-updated", parentUpdate);
+      }
+    }
+
+    return res.status(200).json({
+      status: true,
+      replyId: String(replyId),
+      parentUpdate,
+    });
+  } catch (err) {
+    console.error("deleteThreadReply error:", err.message);
+    return res.status(500).json({ status: false, msg: "Failed to delete reply" });
+  }
+};
+
+const listUserThreads = async (req, res) => {
+  try {
+    const subjectId = String(req.identity.subjectId);
+    const actor = await findHrmsUserById(subjectId);
+    const username = String(actor?.username || req.identity.username || "").trim();
+    const orgId = req.identity.orgId || "";
+    const isGlobalSuper = req.identity.globalRole === "super_admin";
+    const limit = Math.max(1, Math.min(50, Number(req.query.limit) || 20));
+    const page = Math.max(1, Number(req.query.page) || 1);
+
+    const [userChats, userChannels] = await Promise.all([
+      Chat.find({
+        users: { $elemMatch: { userId: subjectId, status: { $ne: "left" } } },
+      })
+        .select("_id chatName users")
+        .lean(),
+      Channel.find({
+        isChannel: true,
+        $or: [
+          { "participants.user": subjectId },
+          { privacy: "public", status: "approved" },
+        ],
+      })
+        .select("_id name participants createdBy")
+        .lean(),
+    ]);
+
+    const chatMap = new Map(userChats.map((c) => [String(c._id), c]));
+    const channelMap = new Map(userChannels.map((ch) => [String(ch._id), ch]));
+
+    const query = {
+      parentMessageId: null,
+      replyCount: { $gt: 0 },
+      $or: [
+        { users: username, chat: null, channels: null },
+        ...(userChats.length > 0 ? [{ chat: { $in: userChats.map((c) => c._id) } }] : []),
+        ...(userChannels.length > 0 ? [{ channels: { $in: userChannels.map((ch) => ch._id) } }] : []),
+      ],
+    };
+
+    const parents = await Messages.find(query)
+      .sort({ lastReplyAt: -1, updatedAt: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit + 1)
+      .lean();
+
+    const hasMore = parents.length > limit;
+    const sliced = parents.slice(0, limit);
+
+    const hydrated = await hydrateDocsWithHrmsUsers(sliced, ["sender"]);
+    const results = [];
+
+    for (const parent of hydrated) {
+      let conversation = null;
+      if (parent.chat) {
+        const ch = chatMap.get(String(parent.chat));
+        conversation = {
+          type: "group",
+          id: String(parent.chat),
+          name: ch?.chatName || parent.chatName || "Group",
+        };
+      } else if (parent.channels) {
+        const ch = channelMap.get(String(parent.channels));
+        if (!isGlobalSuper && orgId && ch?.createdBy) {
+          const creator = await findHrmsUserById(ch.createdBy);
+          if (creator?.orgId && creator.orgId !== String(orgId)) continue;
+        }
+        conversation = {
+          type: "channel",
+          id: String(parent.channels),
+          name: ch?.name || "Channel",
+        };
+      } else {
+        const otherUsername = (parent.users || []).find(
+          (u) => String(u || "").trim().toLowerCase() !== username.toLowerCase()
+        );
+        conversation = {
+          type: "dm",
+          id: "",
+          name: otherUsername || username,
+          username: otherUsername || username,
+        };
+      }
+
+      results.push({
+        parent: projectThreadMessage(parent, { ...req.identity, username }),
+        conversation,
+      });
+    }
+
+    return res.status(200).json({
+      status: true,
+      data: results,
+      hasMore,
+      page,
+    });
+  } catch (err) {
+    console.error("listUserThreads error:", err.message);
+    return res.status(500).json({ status: false, msg: "Failed to load threads" });
+  }
+};
+
+module.exports = {
+  getThreadReplies,
+  createThreadReply,
+  updateThreadReply,
+  deleteThreadReply,
+  listUserThreads,
+};

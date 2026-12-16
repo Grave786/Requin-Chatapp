@@ -1,22 +1,38 @@
-const {addMessage, getallMessage, getMsgHistory, getUploadFile, getUploadFileUrl,startCall,startVideoCall, getaudioUrl, sendMessageToGroup, getGroupMessages, getUploadFileForGroup, getAudioUrlForGroup, startGroupCall, startGroupVideoCall, sendMessageToChannel, getChannelMessages, getUploadFileForChannel, getAudioForChannel } = require("../controllers/messagesController");
-const router = require("express").Router();
+const {addMessage, getallMessage, getRecentChats, markMessagesDelivered, markMessagesRead, finalizeCallMessage, getMsgHistory, getUploadFile, getUploadFileUrl,startCall,startVideoCall, getaudioUrl, sendMessageToGroup, getGroupMessages, getUploadFileForGroup, getAudioUrlForGroup, startGroupCall, startGroupVideoCall, sendMessageToChannel, getChannelMessages, getUploadFileForChannel, getAudioForChannel } = require("../controllers/messagesController");
+const { getThreadReplies, createThreadReply, updateThreadReply, deleteThreadReply, listUserThreads } = require("../controllers/threadController");
+const { verifyToken, requirePermission } = require("../middleware/authMiddleware");
+const express = require('express');
+const router = express.Router();
+
+
+router.use(verifyToken);
+
+router.get("/recent", requirePermission("chat:read"), getRecentChats);
+router.post("/mark-delivered", requirePermission("chat:read"), markMessagesDelivered);
+router.post("/mark-read", requirePermission("chat:read"), markMessagesRead);
+router.put("/call/:id/finalize", requirePermission("chat:read"), finalizeCallMessage);
+router.get("/threads/list", requirePermission("chat:read"), listUserThreads);
+router.get("/threads/:parentMessageId", requirePermission("chat:read"), getThreadReplies);
+router.post("/threads/:parentMessageId/reply", requirePermission("chat:send"), createThreadReply);
+router.put("/threads/reply/:replyId", requirePermission("chat:send"), updateThreadReply);
+router.delete("/threads/reply/:replyId", requirePermission("chat:send"), deleteThreadReply);
   
-router.post("/addmsg",addMessage);
-router.post("/getmsg",getallMessage);
-router.get("/getallmsgHistory", getMsgHistory);
-router.post("/get-files", getUploadFile);
-router.post("/open-files", getUploadFileUrl);
-router.post("/get-audio", getaudioUrl);
-router.post("/addMsg-to-grp",sendMessageToGroup)
-router.get("/group/:chatId/:userId",getGroupMessages)
-router.post("/getFiles",getUploadFileForGroup)
-router.post("/getVoiceFiles",getAudioUrlForGroup)
-router.post("/start-voice-call", startCall);
-router.post("/start-video-call", startVideoCall);
-router.post("/start-group-call", startGroupCall);
-router.post("/start-group-video-call",startGroupVideoCall)
-router.post("/addMsg-to-channel",sendMessageToChannel)
-router.get("/channel/:channelId/:userId",getChannelMessages)
-router.post("/get-channel-files",getUploadFileForChannel)
-router.post("/get-channel-audio",getAudioForChannel)
+router.post("/addmsg", requirePermission("chat:send"), addMessage);
+router.post("/getmsg", requirePermission("chat:read"), getallMessage);
+router.get("/getallmsgHistory", requirePermission("chat:file", "chat:read"), getMsgHistory);
+router.post("/get-files", requirePermission("chat:file", "chat:send"), getUploadFile);
+router.post("/open-files", requirePermission("chat:file", "chat:read"), getUploadFileUrl);
+router.post("/get-audio", requirePermission("chat:send"), getaudioUrl);
+router.post("/addMsg-to-grp", requirePermission("chat:send"), sendMessageToGroup)
+router.get("/group/:chatId/:userId", requirePermission("chat:read"), getGroupMessages)
+router.post("/getFiles", requirePermission("chat:file", "chat:send"), getUploadFileForGroup)
+router.post("/getVoiceFiles", requirePermission("chat:send"), getAudioUrlForGroup)
+router.post("/start-voice-call", requirePermission("chat:send"), startCall);
+router.post("/start-video-call", requirePermission("chat:send"), startVideoCall);
+router.post("/start-group-call", requirePermission("chat:send"), startGroupCall);
+router.post("/start-group-video-call", requirePermission("chat:send"), startGroupVideoCall)
+router.post("/addMsg-to-channel", requirePermission("chat:send"), sendMessageToChannel)
+router.get("/channel/:channelId/:userId", requirePermission("chat:read"), getChannelMessages)
+router.post("/get-channel-files", requirePermission("chat:file", "chat:send"), getUploadFileForChannel)
+router.post("/get-channel-audio", requirePermission("chat:send"), getAudioForChannel)
 module.exports = router

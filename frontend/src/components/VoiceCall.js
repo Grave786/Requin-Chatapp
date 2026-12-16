@@ -1,357 +1,187 @@
-import React, { useState, useEffect, useRef } from 'react';
-import Peer from 'peerjs';
-import axios from 'axios';
-import { RxCross2 } from 'react-icons/rx';
-import { IoCall } from "react-icons/io5";
-import { MdCallEnd } from "react-icons/md";
-import { CgProfile } from "react-icons/cg";
-import { MdLocalPhone } from "react-icons/md";
-import { voiceCallRoute } from '../utilis/APIRoutes';
+import React from "react";
+import { Phone, PhoneOff, Mic, MicOff, X, RotateCcw, AlertCircle, Minimize2 } from "lucide-react";
+import { Avatar, IconButton } from "./ui";
 
-const VoiceCall = ({ currentChat,
-  userDetails,
-  socket,
-  setMessages,
-  setArrivalMessage }) => {
-  const [peerId, setPeerId] = useState('');
-  const [remotePeerIdUser, setRemotePeerIdUser] = useState(null);
-  const [incomingVoiceCalls, setIncomingVoiceCalls] = useState([]);
-  const [callInProgress, setCallInProgress] = useState(false);
-  const [openVoiceCallWindow, setOpenVoiceCallWindow] = useState(false);
-  const [voiceCallerName, setVoiceCallerName] = useState(false);
-  const [callerProfilePicture, setCallerProfilePicture] = useState();
-  const [callDuration, setCallDuration] = useState(0);
-  const [isRingtonePlaying, setIsRingtonePlaying] = useState(false)
-  const localAudioStream = useRef(null);
-  const audioRef = useRef(new Audio());
-  const peerInstance = useRef(null);
-  const currentCalls = useRef(new Map());
-  const callTimerRef = useRef(null);
-  const connectionRef = useRef(null);
-  const ringtoneRef = useRef(new Audio('ringtone.mp3'))
+function formatDuration(seconds = 0) {
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
 
+export function VoiceCallModal({
+  open,
+  callState,
+  peer,
+  callDuration,
+  isMuted,
+  mediaError,
+  onAccept,
+  onReject,
+  onEnd,
+  onToggleMute,
+  onRetry,
+  onCloseError,
+  onMinimize,
+}) {
+  if (!open) return null;
 
-  useEffect(() => {
-    if (userDetails.username) {
-      const voicePeer = new Peer(userDetails.username);
+  const isRinging = callState === "outgoing" || callState === "incoming";
+  const isConnected = callState === "connected";
+  const isError = callState === "error";
 
-      voicePeer.on('open', (id) => {
-        setPeerId(id);
-      });
-
-      voicePeer.on('call', (call) => {
-        if (!currentCalls.current.has(call.peer)) {
-          setIncomingVoiceCalls((prevCalls) => [...(Array.isArray(prevCalls) ? prevCalls : []), call]);
-          setOpenVoiceCallWindow(true);
-          setVoiceCallerName(call.peer);
-          setRemotePeerIdUser(call.peer);
-          playRingtone();
-        }
-      });
-
-      voicePeer.on('connection', (conn) => {
-        connectionRef.current = conn;
-        conn.on('data', (data) => {
-          if (data.type === 'call-ended-by-caller' || data.type === 'call-ended-by-callee') {
-            endCall();
-            // showNotification("Call Ended", data.type === 'call-ended-by-caller' ? 'The caller has ended the call.' : 'The callee has ended the call.');
-          } else if (data.type === 'call-rejected') {
-            endCall();
-            // showNotification('Call Rejected', 'The recipient has rejected your voice call.');
-          }
-
-        });
-      });
-
-      peerInstance.current = voicePeer;
-
-      return () => {
-        voicePeer.destroy();
-      };
-    }
-  }, [userDetails.username, peerId]);
-
-  const playRingtone = () => {
-    ringtoneRef.current.loop = true; // Set ringtone to loop
-    ringtoneRef.current.play();
-    setIsRingtonePlaying(true);
-  };
-
-  const stopRingtone = () => {
-    ringtoneRef.current.pause();
-    ringtoneRef.current.currentTime = 0;
-
-    setIsRingtonePlaying(false);
-  };
-
-  const initiateAudioCall = (remotePeerId) => {
-    if (!remotePeerId) {
-      //console.warn("You can't call yourself!");
-      return;
-    }
-
-    navigator.mediaDevices.getUserMedia({ audio: true })
-      .then((mediaStream) => {
-        localAudioStream.current = mediaStream;
-
-        const call = peerInstance.current.call(remotePeerId, mediaStream);
-        currentCalls.current.set(remotePeerId, call);
-        handleCallEvents(call);
-
-        // Establish the data connection
-        const conn = peerInstance.current.connect(remotePeerId);
-        connectionRef.current = conn;  // Store the data connection reference
-        socket.current.emit("outgoing-voice-call", {
-          from: userDetails?.username,
-          to: currentChat.username,
-          profilePicture: userDetails?.profilePicture,
-        });
-
-        setCallInProgress(true);
-        startCallTimer();
-      })
-      .catch((err) => {
-        //console.error('Failed to get local stream', err);
-      });
-  };
-
-  const handleCallEvents = (call) => {
-    call.on('stream', (remoteStream) => {
-      audioRef.current.srcObject = remoteStream;
-      audioRef.current.onloadedmetadata = () => {
-        audioRef.current.play().catch((error) => {
-          //console.error('Audio playback failed:', error);
-        });
-      };
-    });
-
-    call.on('close', () => {
-      endCall();
-      currentCalls.current.delete(call.peer);
-    });
-  };
-
-  const acceptIncomingCalls = () => {
-    stopRingtone();
-    navigator.mediaDevices.getUserMedia({ audio: true })
-      .then((mediaStream) => {
-        localAudioStream.current = mediaStream;
-        incomingVoiceCalls.forEach((call) => {
-          call.answer(mediaStream);
-          handleCallEvents(call);
-        });
-        setIncomingVoiceCalls([]);
-        setCallInProgress(true);
-        setRemotePeerIdUser(null);
-        startCallTimer();
-
-        const conn = peerInstance.current.connect(remotePeerIdUser);
-        connectionRef.current = conn;
-
-      })
-      .catch((err) =>
-        console.error('Failed to get local stream', err)
-      );
-  };
-
-  const endCall = () => {
-    // Notify the other party that the call is ending
-    if (connectionRef.current) {
-      const notificationType = callInProgress ? 'call-ended-by-caller' : 'call-ended-by-callee';
-      connectionRef.current.send({ type: notificationType });
-    }
-
-    // Close all current calls
-    currentCalls.current.forEach((call) => call.close());
-    stopLocalAudioStream();
-    audioRef.current.pause();
-    audioRef.current.srcObject = null;
-    setCallInProgress(false);
-    setOpenVoiceCallWindow(false);
-    stopCallTimer();
-    setCallDuration(0);
-    setIncomingVoiceCalls([]);
-    currentCalls.current.clear();
-    stopRingtone();
-  };
-
-  const startCallTimer = () => {
-    callTimerRef.current = setInterval(() => {
-      setCallDuration((prevDuration) => prevDuration + 1);
-    }, 1000);
-  };
-
-  const stopCallTimer = () => {
-    clearInterval(callTimerRef.current);
-    callTimerRef.current = null;
-  };
-
-  const formatDuration = () => {
-    const minutes = Math.floor(callDuration / 60);
-    const seconds = callDuration % 60;
-    return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
-  };
-
-  const stopLocalAudioStream = () => {
-    if (localAudioStream.current) {
-      localAudioStream.current.getTracks().forEach((track) => track.stop());
-      localAudioStream.current = null;
-    }
-  };
-
-
-  const rejectCall = () => {
-    stopRingtone()
-
-    if (Array.isArray(incomingVoiceCalls)) {
-      incomingVoiceCalls.forEach((call) => call.close());
-    }
-
-
-    if (connectionRef.current) {
-      connectionRef.current.send({ type: 'call-rejected' });
-    }
-
-    socket.current.emit("reject-voice-call", {
-      to: currentChat.username,
-      from: userDetails?.username,
-    });
-
-    setIncomingVoiceCalls([]);
-    setOpenVoiceCallWindow(false);
-    stopLocalAudioStream();
-    audioRef.current.pause();
-    audioRef.current.srcObject = null;
-  };
-
-
-  const handleVoiceCall = async () => {
-    try {
-      const response = await axios.post(voiceCallRoute, {
-        from: userDetails?.username,
-        to: currentChat.username,
-        message: "Voice Call",
-      });
-
-      if (response.status === 201) {
-        setMessages((prevMessages) => [
-          ...prevMessages,
-          { fromSelf: true, message: "Voice Call", date: new Date() },
-        ]);
-      }
-    } catch (error) {
-      // console.error("Error starting the voice call", error.message);
-    }
-  };
-
-  const closeVoiceCallWindow = () => {
-    setOpenVoiceCallWindow(false);
-  };
-
-  useEffect(() => {
-    const requestNotificationPermission = async () => {
-      if ("Notification" in window) {
-        const permission = await Notification.requestPermission();
-        if (permission !== "granted") {
-          //console.error("Notification permission denied");
-        }
-      }
-    };
-
-    const handleIncomingVoiceCall = ({ from, profilePicture }) => {
-      setIncomingVoiceCalls(true);
-      setOpenVoiceCallWindow(true);
-      setCallerProfilePicture(profilePicture)
-      if (currentChat && currentChat.username === from) {
-
-        setArrivalMessage({
-          fromSelf: false,
-          message: "voice call",
-          date: new Date(),
-        });
-
-        new Notification(`Incoming voice call from ${from}`, {
-          body: "You are receiving a voice call!",
-        });
-      } else {
-        // console.log("Call is not for the current chat session");
-      }
-    };
-
-    const handleVoiceCallRejected = () => {
-      setOpenVoiceCallWindow(false);
-
-    };
-
-
-
-    requestNotificationPermission();
-
-    if (socket.current) {
-      socket.current.on("incoming-voice-call", handleIncomingVoiceCall);
-      socket.current.on("voice-call-rejected", handleVoiceCallRejected);
-
-    }
-
-    return () => {
-      if (socket.current) {
-        socket.current.off("incoming-voice-call", handleIncomingVoiceCall);
-        socket.current.off("Voice-call-rejected", handleVoiceCallRejected);
-
-      }
-    };
-  }, [socket, currentChat.username]);
+  const statusText =
+    callState === "outgoing"
+      ? "Calling..."
+      : callState === "incoming"
+      ? "Incoming voice call"
+      : callState === "connecting"
+      ? "Connecting..."
+      : callState === "connected"
+      ? formatDuration(callDuration)
+      : "Call unavailable";
 
   return (
-    <>
-      <div onClick={() => setOpenVoiceCallWindow(true)} className="cursor-pointer">
+    <div
+      className="fixed inset-0 z-[1200] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm rq-fade-in"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Voice call"
+    >
+      <div className="relative w-full max-w-sm rounded-2xl border border-rq-line bg-rq-panel text-rq-text shadow-2xl p-6 flex flex-col items-center text-center">
+        <button
+          type="button"
+          onClick={isError ? onCloseError : onMinimize}
+          aria-label={isError ? "Close voice call" : "Minimize voice call"}
+          title={isError ? "Close" : "Minimize"}
+          className="absolute top-3 right-3 p-1.5 rounded-lg text-rq-muted hover:text-rq-text hover:bg-rq-hover transition"
+        >
+          {isError ? <X size={18} /> : <Minimize2 size={18} />}
+        </button>
 
-        {!currentChat.isGroupChat && (
-          <MdLocalPhone
-            className="w-8 h-8 text-accentText hover:text-accent"
-            onClick={() => {
-              initiateAudioCall(currentChat.username);
-              handleVoiceCall();
-            }}
+        <div className="relative mt-4 mb-5 flex items-center justify-center">
+          {isRinging && (
+            <span
+              aria-hidden="true"
+              className="absolute inset-0 -m-2 rounded-full bg-rq-accent-soft animate-ping"
+            />
+          )}
+          <Avatar
+            src={peer?.profilePicture}
+            name={peer?.username || "User"}
+            size={88}
+            className="relative ring-4 ring-rq-elevated"
           />
-        )}
-      </div>
+        </div>
 
+        <h2 className="text-lg font-semibold text-rq-text truncate max-w-full">
+          {peer?.username || "Unknown User"}
+        </h2>
+        <p
+          className={`mt-1 text-sm font-medium ${
+            isConnected ? "text-rq-accent tabular-nums" : "text-rq-muted"
+          }`}
+        >
+          {statusText}
+        </p>
 
-      {openVoiceCallWindow && (
-        <>
-          <div className={`fixed inset-0 bg-black opacity-50 z-40`}></div>
-
-          <div className={`fixed flex flex-col justify-center items-center top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 h-[30rem] bg-darkBackground z-[1000] md:w-[40%] xs:w-full rounded-lg shadow-lg p-4`}>
-            <div className="flex justify-between items-center w-full px-5">
-              <span className="text-2xl text-greenAccent">Voice Call</span>
-              <RxCross2 className="text-white text-xl cursor-pointer" onClick={closeVoiceCallWindow} />
+        {isError && mediaError && (
+          <div className="mt-4 w-full rounded-xl border border-red-500/30 bg-rq-elevated p-3 text-left space-y-2">
+            <div className="flex items-start gap-2 text-xs text-red-500">
+              <AlertCircle size={15} className="shrink-0 mt-0.5" />
+              <span>{mediaError}</span>
             </div>
-
-            <div className="flex flex-col items-center justify-center my-12">
-              {
-                callerProfilePicture ? <img className="rounded-full w-32 h-32" src={callerProfilePicture} /> :
-                  <CgProfile className="w-32 h-32 mb-4 text-greenAccent" />
-              }
-              <h2 className="text-white font-bold mb-2">{voiceCallerName}</h2>
-              <h3 className="text-greenAccent mb-4">
-                {callInProgress ? formatDuration() : '00:00'}
-              </h3>
-              <div className="flex justify-center space-x-4 mt-4">
-                {!callInProgress ? (
-                  <>
-                    <IoCall onClick={acceptIncomingCalls} className="text-greenAccent cursor-pointer" size={50} />
-                    <MdCallEnd onClick={rejectCall} className="text-red-600 cursor-pointer" size={50} />
-                  </>
-                ) : (
-                  <MdCallEnd onClick={endCall} className="text-red-600 cursor-pointer" size={50} />
-                )}
-              </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={onCloseError}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-rq-panel border border-rq-line text-rq-text hover:bg-rq-hover transition"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={onRetry}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-rq-accent text-white hover:opacity-90 transition inline-flex items-center gap-1.5"
+              >
+                <RotateCcw size={12} />
+                <span>Retry</span>
+              </button>
             </div>
           </div>
-        </>
-      )}
-    </>
+        )}
+
+        {!isError && (
+          <div className="mt-8 flex items-center justify-center gap-5">
+            {callState === "incoming" ? (
+              <>
+                <button
+                  type="button"
+                  onClick={onReject}
+                  aria-label="Decline call"
+                  title="Decline"
+                  style={{ color: "#ffffff" }}
+                  className="h-14 w-14 rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center shadow-lg transition active:scale-95"
+                >
+                  <PhoneOff size={22} />
+                </button>
+                <button
+                  type="button"
+                  onClick={onAccept}
+                  aria-label="Accept call"
+                  title="Accept"
+                  style={{ color: "#ffffff" }}
+                  className="h-14 w-14 rounded-full bg-rq-accent hover:brightness-110 text-white flex items-center justify-center shadow-lg transition active:scale-95"
+                >
+                  <Phone size={22} />
+                </button>
+              </>
+            ) : (
+              <>
+                {isConnected && (
+                  <button
+                    type="button"
+                    onClick={onToggleMute}
+                    aria-label={isMuted ? "Unmute microphone" : "Mute microphone"}
+                    title={isMuted ? "Unmute" : "Mute"}
+                    className={`h-12 w-12 rounded-full border border-rq-line flex items-center justify-center transition ${
+                      isMuted
+                        ? "bg-red-600 text-white border-red-600"
+                        : "bg-rq-elevated text-rq-text hover:bg-rq-hover"
+                    }`}
+                  >
+                    {isMuted ? <MicOff size={20} /> : <Mic size={20} />}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onEnd}
+                  aria-label={callState === "outgoing" ? "Cancel call" : "End call"}
+                  title={callState === "outgoing" ? "Cancel" : "End call"}
+                  style={{ color: "#ffffff" }}
+                  className="h-14 w-14 rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center shadow-lg transition active:scale-95"
+                >
+                  <PhoneOff size={22} />
+                </button>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+const VoiceCall = ({ currentChat, onStartVoiceCall }) => {
+  if (!currentChat || currentChat.isGroupChat || currentChat.isChannel) {
+    return null;
+  }
+
+  return (
+    <IconButton
+      icon={Phone}
+      label="Voice call"
+      onClick={() => onStartVoiceCall?.(currentChat)}
+    />
   );
 };
 

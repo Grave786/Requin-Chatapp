@@ -1,17 +1,50 @@
 import React, { useEffect, useState, useRef, useCallback, Suspense } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { Menu, MessageSquareText, Bookmark, RefreshCw } from 'lucide-react';
 import axios from 'axios';
-import { allUsersRoute, fetchingCurrentUserDetails, host } from '../utilis/APIRoutes';
+import { toast } from 'react-toastify';
+import { getStoredUser, getStoredToken } from '../utilis/authStorage';
+import { touchRecent } from '../utilis/recentChats';
+import {
+  syncExistingPushSubscription,
+  showForegroundSystemNotification,
+} from '../utilis/pushNotifications';
+import {
+  initNotificationAudioUnlock,
+  playNotificationSound,
+} from '../utilis/notificationSound';
 import { io } from 'socket.io-client';
+import Peer from 'peerjs';
 import Contacts from '../components/Contacts';
 import Header from '../components/Header';
 import Sidebar from "../components/Sidebar";
 import logo_copy2 from "../utilis/Images/logo_copy2.png";
+import { useTheme } from "../utilis/theme";
 import Channels from '../components/Channels';
 import Notes from '../components/Notes';
+import RecentSection from '../components/RecentSection';
+import ThreadsView from '../components/ThreadsView';
+import SavedItemsView from '../components/SavedItemsView';
+import { VoiceCallModal } from '../components/VoiceCall';
+import { VideoCallModal } from '../components/VideoCall';
+import MinimizedCallBar from '../components/MinimizedCallBar';
+import { IconButton, EmptyState, MessageListSkeleton } from '../components/ui';
+import {
+  allUsersRoute,
+  fetchingCurrentUserDetails,
+  host,
+  notificationsRoute,
+  voiceCallRoute,
+  videoCallRoute,
+  markDeliveredRoute,
+  finalizeCallRoute,
+  savedItemsRoute,
+  savedItemIdsRoute,
+} from '../utilis/APIRoutes';
 
 const ChatContainer = React.lazy(() => import('../components/ChatContainer'))
 function Chat() {
+  const theme = useTheme();
   const socket = useRef();
   const navigate = useNavigate();
   const [contacts, setContacts] = useState([]);
@@ -29,16 +62,103 @@ function Chat() {
   const [showChannel, setShowChannel] = useState(false)
   const [closeChannelContainer, setCloseChannelContainer] = useState()
   const [channels, setChannels] = useState([])
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [extraView, setExtraView] = useState(null);
+  const [contactsLoading, setContactsLoading] = useState(false);
+  const [contactsLoadingMore, setContactsLoadingMore] = useState(false);
+  const [contactsPage, setContactsPage] = useState(1);
+  const [contactsHasMore, setContactsHasMore] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [pullDistance, setPullDistance] = useState(0);
+  const [socketStatus, setSocketStatus] = useState("connecting");
+  const [socketReconnectKey, setSocketReconnectKey] = useState(0);
+  const [savedMessageIds, setSavedMessageIds] = useState(() => new Set());
+  const [initialThreadParentId, setInitialThreadParentId] = useState(null);
+  const [jumpToMessageId, setJumpToMessageId] = useState(null);
+  const hasConnectedOnceRef = useRef(false);
+
+  // Call management state (always mounted so incoming calls work on any view)
+  const [callState, setCallState] = useState("idle"); // idle | outgoing | incoming | connecting | connected | error
+  const [callType, setCallType] = useState("voice"); // voice | video
+  const [callPeer, setCallPeer] = useState(null);
+  const [callDuration, setCallDuration] = useState(0);
+  const [isMuted, setIsMuted] = useState(false);
+  const [isCameraOff, setIsCameraOff] = useState(false);
+  const [localStream, setLocalStream] = useState(null);
+  const [remoteStream, setRemoteStream] = useState(null);
+  const [mediaError, setMediaError] = useState("");
+  const [isCallMinimized, setIsCallMinimized] = useState(false);
+
+  const peerRef = useRef(null);
+  const activeMediaCallRef = useRef(null);
+  const incomingMediaCallRef = useRef(null);
+  const localStreamRef = useRef(null);
+  const remoteAudioRef = useRef(null);
+  const ringtoneRef = useRef(null);
+  const noAnswerTimerRef = useRef(null);
+  const durationTimerRef = useRef(null);
+  const callStateRef = useRef("idle");
+  const callTypeRef = useRef("voice");
+  const callPeerRef = useRef(null);
+  const onlineUsersRef = useRef([]);
+  const activeCallMessageIdRef = useRef(null);
+  const callConnectedAtRef = useRef(null);
+  const seenNotificationKeysRef = useRef(new Set());
+  const pendingNotificationNavRef = useRef(null);
+
+  useEffect(() => {
+    return initNotificationAudioUnlock();
+  }, []);
+
+  useEffect(() => {
+    callStateRef.current = callState;
+  }, [callState]);
+
+  useEffect(() => {
+    callTypeRef.current = callType;
+  }, [callType]);
+
+  useEffect(() => {
+    callPeerRef.current = callPeer;
+  }, [callPeer]);
+
+  useEffect(() => {
+    onlineUsersRef.current = Array.isArray(onlineUsers) ? onlineUsers : [];
+  }, [onlineUsers]);
+  const sidebarScrollRef = useRef(null);
+  const touchStartYRef = useRef(null);
+  const contactsFetchInFlight = useRef(false);
+  const refreshInFlight = useRef(false);
+  const contactsRef = useRef([]);
+  const groupChatsRef = useRef([]);
+  const channelsRef = useRef([]);
+  const currentChatRef = useRef(null);
+
+  useEffect(() => {
+    contactsRef.current = Array.isArray(contacts?.users) ? contacts.users : [];
+  }, [contacts?.users]);
+
+  useEffect(() => {
+    groupChatsRef.current = Array.isArray(groupChats) ? groupChats : [];
+  }, [groupChats]);
+
+  useEffect(() => {
+    channelsRef.current = Array.isArray(channels) ? channels : [];
+  }, [channels]);
+
+  useEffect(() => {
+    currentChatRef.current = currentChat;
+  }, [currentChat]);
 
   useEffect(() => {
     const fetchCurrentUser = async () => {
-      if (!localStorage.getItem('chat-app-user')) {
+      const storedUser = getStoredUser();
+      if (!storedUser) {
         navigate('/login');
       } else {
-        const user = await JSON.parse(localStorage.getItem('chat-app-user'));
+        const user = JSON.parse(storedUser);
         setCurrentUser(user);
-        // console.log("user", user);
-
       }
     };
     fetchCurrentUser();
@@ -58,61 +178,1134 @@ function Chat() {
     fetchData()
   }, [currentUser]);
   useEffect(() => {
-    if (currentUser && userDetails?.username) {
-      if (!socket.current) {
-        socket.current = io(host);
-      }
-      socket.current.emit('add-user', userDetails?.username);
-      socket.current.on('getOnlineUsers', (res) => {
-        // console.log("res", res);
-        setOnlineUsers(res)
+    const handleProfileUpdated = (e) => {
+      const updatedUser = e?.detail;
+      if (!updatedUser) return;
+      setUserDetails((prev) =>
+        prev && String(prev._id) === String(updatedUser._id)
+          ? { ...prev, ...updatedUser }
+          : prev
+      );
+      setContacts((prev) => {
+        if (!Array.isArray(prev?.users)) return prev;
+        return {
+          ...prev,
+          users: prev.users.map((u) =>
+            String(u._id) === String(updatedUser._id)
+              ? { ...u, ...updatedUser }
+              : u
+          ),
+        };
       });
-    }
-    return () => {
-      if (socket.current) {
-        socket.current.disconnect();
-      }
-    }
-  }, [currentUser, userDetails]);
+    };
+    window.addEventListener("rq-profile-updated", handleProfileUpdated);
+    return () =>
+      window.removeEventListener("rq-profile-updated", handleProfileUpdated);
+  }, []);
 
   useEffect(() => {
-    const fetchContacts = async () => {
-      if (currentUser) {
-        try {
-          const response = await axios.get(`${allUsersRoute}/${currentUser}`);
-          setContacts(response.data);
-        } catch (error) {
-          //console.error('Error fetching contacts:', error);
-        }
+    const username = userDetails?.username;
+    if (!currentUser || !username) return;
+
+    const token = getStoredToken();
+    const sock = io(host, {
+      auth: { token },
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 1000,
+      reconnectionDelayMax: 10000,
+    });
+    socket.current = sock;
+    setSocketStatus("connecting");
+
+    const handleConnect = () => {
+      setSocketStatus("connected");
+      sock.emit("add-user", username);
+      axios.post(markDeliveredRoute, {}).catch(() => {});
+      if (hasConnectedOnceRef.current) {
+        setSocketReconnectKey((k) => k + 1);
+        fetchPersistedNotifications();
+      } else {
+        hasConnectedOnceRef.current = true;
       }
     };
-    fetchContacts();
-  }, [currentUser]);
 
+    const handleDisconnect = () => {
+      setSocketStatus("disconnected");
+    };
 
-  const handleChatChange = (chat) => {
-    setCurrentChat(chat);
-  };
+    const handleReconnectAttempt = () => {
+      setSocketStatus("reconnecting");
+    };
 
-  const handleChangeChannel = (channel) => {
-    setCurrentChat(channel)
-  }
-  useEffect(() => {
-    if (socket.current) {
-      socket.current.on("getNotification", (res) => {
-        // Check if the notification is related to the current chat
-        const isChatOpen = currentChat?.username === res.senderName;
+    const handleConnectError = () => {
+      setSocketStatus("reconnecting");
+    };
 
+    const handleOnlineUsers = (res) => {
+      setOnlineUsers(res);
+    };
 
-        if (isChatOpen) {
-          setNotifications(prev => [{ ...res, isRead: true }, ...prev]);
-        } else {
-          setNotifications(prev => [res, ...prev]);
+    const touchSenderRecent = (payload) => {
+      if (payload?.id && payload?.sender) {
+        sock.emit("dm:ack-delivered", {
+          messageId: payload.id,
+          fromUsername: payload.sender,
+        });
+      }
+      const senderKey = String(payload?.sender || "").trim().toLowerCase();
+      if (!senderKey || !userDetails?._id) return;
+      const matched = contactsRef.current.find(
+        (c) => String(c?.username || "").trim().toLowerCase() === senderKey
+      );
+      if (matched?._id) {
+        touchRecent(userDetails._id, {
+          type: "dm",
+          id: matched._id,
+          name: matched.username,
+          avatar: matched.profilePicture || "",
+        });
+      }
+    };
+
+    const touchGroupRecent = (payload) => {
+      if (payload?.chatId && userDetails?._id) {
+        touchRecent(userDetails._id, {
+          type: "group",
+          id: payload.chatId,
+          name: payload.chatName || "",
+        });
+      }
+    };
+
+    const handleIncomingSocketCall = (type) => (payload) => {
+      const fromName = payload?.from;
+      if (!fromName) return;
+      if (callStateRef.current !== "idle") {
+        sock.emit(
+          type === "voice" ? "reject-voice-call" : "reject-video-call",
+          { to: fromName, from: username }
+        );
+        return;
+      }
+      const matched = contactsRef.current.find(
+        (c) =>
+          String(c?.username || "").trim().toLowerCase() ===
+          String(fromName).trim().toLowerCase()
+      );
+      setCallType(type);
+      setCallPeer(
+        matched || {
+          username: fromName,
+          profilePicture: payload?.profilePicture || "",
+        }
+      );
+      setMediaError("");
+      setCallState("incoming");
+      if (!ringtoneRef.current) {
+        ringtoneRef.current = new Audio("/ringtone.mp3");
+        ringtoneRef.current.loop = true;
+      }
+      ringtoneRef.current.play().catch(() => {});
+    };
+
+    const handleRemoteCallRejected = () => {
+      if (callStateRef.current === "outgoing" || callStateRef.current === "connecting") {
+        finalizeCallRecord("declined");
+        toast.info("Call declined", { toastId: "call-declined" });
+        cleanupCallState();
+      }
+    };
+
+    const handleRemoteCallEnded = () => {
+      if (callStateRef.current !== "idle") {
+        const finalStatus = callConnectedAtRef.current ? "completed" : "missed";
+        finalizeCallRecord(finalStatus);
+        toast.info("Call ended", { toastId: "call-ended" });
+        cleanupCallState();
+      }
+    };
+
+    sock.on("connect", handleConnect);
+    sock.on("disconnect", handleDisconnect);
+    sock.io.on("reconnect_attempt", handleReconnectAttempt);
+    sock.on("connect_error", handleConnectError);
+    sock.on("getOnlineUsers", handleOnlineUsers);
+    sock.on("msg-recieve", touchSenderRecent);
+    sock.on("file-upload", touchSenderRecent);
+    sock.on("group-msg-receive", touchGroupRecent);
+    sock.on("group-file-receive", touchGroupRecent);
+    sock.on("incoming-voice-call", handleIncomingSocketCall("voice"));
+    sock.on("incoming-video-call", handleIncomingSocketCall("video"));
+    sock.on("voice-call-rejected", handleRemoteCallRejected);
+    sock.on("video-call-rejected", handleRemoteCallRejected);
+    sock.on("voice-call-ended", handleRemoteCallEnded);
+    sock.on("Video-call-ended", handleRemoteCallEnded);
+
+    if (sock.connected) {
+      handleConnect();
+    }
+
+    return () => {
+      sock.off("connect", handleConnect);
+      sock.off("disconnect", handleDisconnect);
+      sock.io.off("reconnect_attempt", handleReconnectAttempt);
+      sock.off("connect_error", handleConnectError);
+      sock.off("getOnlineUsers", handleOnlineUsers);
+      sock.off("msg-recieve", touchSenderRecent);
+      sock.off("file-upload", touchSenderRecent);
+      sock.off("group-msg-receive", touchGroupRecent);
+      sock.off("group-file-receive", touchGroupRecent);
+      sock.off("incoming-voice-call", handleIncomingSocketCall("voice"));
+      sock.off("incoming-video-call", handleIncomingSocketCall("video"));
+      sock.off("voice-call-rejected", handleRemoteCallRejected);
+      sock.off("video-call-rejected", handleRemoteCallRejected);
+      sock.off("voice-call-ended", handleRemoteCallEnded);
+      sock.off("Video-call-ended", handleRemoteCallEnded);
+      sock.disconnect();
+      socket.current = null;
+      hasConnectedOnceRef.current = false;
+    };
+  }, [currentUser, userDetails?.username]);
+
+  const stopRingtone = useCallback(() => {
+    if (ringtoneRef.current) {
+      ringtoneRef.current.pause();
+      ringtoneRef.current.currentTime = 0;
+    }
+  }, []);
+
+  const stopAllMediaTracks = useCallback(() => {
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {
+          // ignore
         }
       });
-
+      localStreamRef.current = null;
     }
-  }, [socket, currentChat?.username]);
+    setLocalStream(null);
+    setRemoteStream(null);
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.pause();
+      remoteAudioRef.current.srcObject = null;
+    }
+  }, []);
+
+  const finalizeCallRecord = useCallback((status) => {
+    const callMsgId = activeCallMessageIdRef.current;
+    if (!callMsgId) return;
+    activeCallMessageIdRef.current = null;
+    const connectedAt = callConnectedAtRef.current;
+    callConnectedAtRef.current = null;
+    const endedAt = new Date().toISOString();
+    const durationSec =
+      status === "completed" && connectedAt
+        ? Math.max(0, Math.round((Date.now() - Date.parse(connectedAt)) / 1000))
+        : 0;
+
+    axios
+      .put(`${finalizeCallRoute}/${callMsgId}/finalize`, {
+        status,
+        startedAt: connectedAt,
+        endedAt,
+        durationSec,
+      })
+      .then((res) => {
+        if (res.data?.data) {
+          window.dispatchEvent(
+            new CustomEvent("rq-call-updated", { detail: res.data.data })
+          );
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const cleanupCallState = useCallback(() => {
+    stopRingtone();
+    activeCallMessageIdRef.current = null;
+    callConnectedAtRef.current = null;
+    if (noAnswerTimerRef.current) {
+      clearTimeout(noAnswerTimerRef.current);
+      noAnswerTimerRef.current = null;
+    }
+    if (durationTimerRef.current) {
+      clearInterval(durationTimerRef.current);
+      durationTimerRef.current = null;
+    }
+    if (activeMediaCallRef.current) {
+      try {
+        activeMediaCallRef.current.close();
+      } catch {
+        // ignore
+      }
+      activeMediaCallRef.current = null;
+    }
+    if (incomingMediaCallRef.current) {
+      try {
+        incomingMediaCallRef.current.close();
+      } catch {
+        // ignore
+      }
+      incomingMediaCallRef.current = null;
+    }
+    stopAllMediaTracks();
+    setCallDuration(0);
+    setIsMuted(false);
+    setIsCameraOff(false);
+    setMediaError("");
+    setCallPeer(null);
+    setIsCallMinimized(false);
+    setCallState("idle");
+  }, [stopRingtone, stopAllMediaTracks]);
+
+  const attachMediaCallEvents = useCallback(
+    (mediaCall, type) => {
+      activeMediaCallRef.current = mediaCall;
+      mediaCall.on("stream", (stream) => {
+        if (noAnswerTimerRef.current) {
+          clearTimeout(noAnswerTimerRef.current);
+          noAnswerTimerRef.current = null;
+        }
+        stopRingtone();
+        setRemoteStream(stream);
+        setCallState("connected");
+        if (!callConnectedAtRef.current) {
+          callConnectedAtRef.current = new Date().toISOString();
+        }
+        if (type === "voice" && remoteAudioRef.current) {
+          remoteAudioRef.current.srcObject = stream;
+          remoteAudioRef.current.play().catch(() => {});
+        }
+        if (!durationTimerRef.current) {
+          setCallDuration(0);
+          durationTimerRef.current = setInterval(() => {
+            setCallDuration((d) => d + 1);
+          }, 1000);
+        }
+      });
+      mediaCall.on("close", () => {
+        cleanupCallState();
+      });
+      mediaCall.on("error", () => {
+        if (activeCallMessageIdRef.current && callStateRef.current !== "connected") {
+          finalizeCallRecord("failed");
+        }
+        cleanupCallState();
+      });
+    },
+    [stopRingtone, cleanupCallState]
+  );
+
+  // Single PeerJS instance per authenticated session
+  useEffect(() => {
+    if (!userDetails?._id) return;
+    const peer = new Peer(`rq-${userDetails._id}`);
+    peerRef.current = peer;
+
+    peer.on("call", (incomingCall) => {
+      if (callStateRef.current !== "idle" && callStateRef.current !== "incoming") {
+        try {
+          incomingCall.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      const meta = incomingCall.metadata || {};
+      const type = meta.callType === "video" ? "video" : "voice";
+
+      if (callStateRef.current === "connecting" && localStreamRef.current) {
+        incomingCall.answer(localStreamRef.current);
+        attachMediaCallEvents(incomingCall, type);
+        return;
+      }
+
+      incomingMediaCallRef.current = incomingCall;
+      if (callStateRef.current === "idle") {
+        setCallType(type);
+        setCallPeer({
+          _id: meta.callerId || "",
+          username: meta.callerName || "Incoming caller",
+          profilePicture: meta.callerAvatar || "",
+        });
+        setMediaError("");
+        setCallState("incoming");
+        if (!ringtoneRef.current) {
+          ringtoneRef.current = new Audio("/ringtone.mp3");
+          ringtoneRef.current.loop = true;
+        }
+        ringtoneRef.current.play().catch(() => {});
+      }
+    });
+
+    return () => {
+      cleanupCallState();
+      try {
+        peer.destroy();
+      } catch {
+        // ignore
+      }
+      peerRef.current = null;
+    };
+  }, [userDetails?._id, attachMediaCallEvents, cleanupCallState]);
+
+  const getMediaErrorMessage = (err) => {
+    const name = err?.name || "";
+    if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+      return "Microphone/camera access is blocked. Click the site settings/lock icon in your browser's address bar, allow access, and click Retry.";
+    }
+    if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+      return "No microphone or camera was found on this device. Connect a device and click Retry.";
+    }
+    if (name === "NotReadableError" || name === "TrackStartError") {
+      return "Your microphone or camera is currently in use by another app or browser tab. Close it and click Retry.";
+    }
+    return "Could not access your microphone or camera. Check your device settings and click Retry.";
+  };
+
+  const handleStartCall = useCallback(
+    async (target, type = "voice") => {
+      if (!target?._id || !userDetails?._id) return;
+      if (callStateRef.current !== "idle") {
+        toast.info("You are already in a call", { toastId: "call-busy" });
+        return;
+      }
+
+      const targetOnline = onlineUsersRef.current.some(
+        (u) =>
+          String(u?.userId || "").trim().toLowerCase() ===
+          String(target.username || "").trim().toLowerCase()
+      );
+      if (!targetOnline) {
+        toast.info(`${target.username} is offline`, { toastId: "call-offline" });
+        return;
+      }
+
+      setCallType(type);
+      setCallPeer(target);
+      setMediaError("");
+      setIsCallMinimized(false);
+      setCallState("outgoing");
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: type === "video",
+        });
+        localStreamRef.current = stream;
+        setLocalStream(stream);
+
+        if (peerRef.current) {
+          const mediaCall = peerRef.current.call(`rq-${target._id}`, stream, {
+            metadata: {
+              callType: type,
+              callerId: userDetails._id,
+              callerName: userDetails.username,
+              callerAvatar: userDetails.profilePicture || "",
+            },
+          });
+          if (mediaCall) {
+            attachMediaCallEvents(mediaCall, type);
+          }
+        }
+
+        socket.current?.emit(
+          type === "voice" ? "outgoing-voice-call" : "outgoing-video-call",
+          {
+            from: userDetails.username,
+            to: target.username,
+            profilePicture: userDetails.profilePicture || "",
+          }
+        );
+
+        axios
+          .post(type === "voice" ? voiceCallRoute : videoCallRoute, {
+            from: userDetails.username,
+            to: target.username,
+            message: type === "voice" ? "Voice Call" : "Video Call",
+          })
+          .then((res) => {
+            if (res.data?.data?._id) {
+              activeCallMessageIdRef.current = res.data.data._id;
+              window.dispatchEvent(
+                new CustomEvent("rq-call-created", {
+                  detail: { toUsername: target.username, messageDoc: res.data.data },
+                })
+              );
+            }
+          })
+          .catch(() => {});
+
+        noAnswerTimerRef.current = setTimeout(() => {
+          if (callStateRef.current === "outgoing") {
+            finalizeCallRecord("missed");
+            socket.current?.emit(
+              type === "voice" ? "end-voice-call" : "end-video-call",
+              { from: userDetails.username, to: target.username }
+            );
+            toast.info("No answer", { toastId: "call-no-answer" });
+            cleanupCallState();
+          }
+        }, 30000);
+      } catch (err) {
+        if (activeCallMessageIdRef.current) {
+          finalizeCallRecord("failed");
+        }
+        stopAllMediaTracks();
+        setMediaError(getMediaErrorMessage(err));
+        setCallState("error");
+      }
+    },
+    [userDetails, attachMediaCallEvents, cleanupCallState, stopAllMediaTracks]
+  );
+
+  const handleAcceptCall = useCallback(async () => {
+    stopRingtone();
+    const type = callTypeRef.current;
+    const peer = callPeerRef.current;
+    setMediaError("");
+    setCallState("connecting");
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: type === "video",
+      });
+      localStreamRef.current = stream;
+      setLocalStream(stream);
+
+      if (incomingMediaCallRef.current) {
+        incomingMediaCallRef.current.answer(stream);
+        attachMediaCallEvents(incomingMediaCallRef.current, type);
+        incomingMediaCallRef.current = null;
+      }
+    } catch (err) {
+      stopAllMediaTracks();
+      if (peer?.username) {
+        socket.current?.emit(
+          type === "voice" ? "reject-voice-call" : "reject-video-call",
+          { from: userDetails?.username, to: peer.username }
+        );
+      }
+      setMediaError(getMediaErrorMessage(err));
+      setCallState("error");
+    }
+  }, [stopRingtone, attachMediaCallEvents, stopAllMediaTracks, userDetails?.username]);
+
+  const handleRejectCall = useCallback(() => {
+    const type = callTypeRef.current;
+    const peer = callPeerRef.current;
+    if (peer?.username) {
+      socket.current?.emit(
+        type === "voice" ? "reject-voice-call" : "reject-video-call",
+        { from: userDetails?.username, to: peer.username }
+      );
+    }
+    cleanupCallState();
+  }, [userDetails?.username, cleanupCallState]);
+
+  const handleEndCall = useCallback(() => {
+    const type = callTypeRef.current;
+    const peer = callPeerRef.current;
+    const finalStatus =
+      callStateRef.current === "connected" || callConnectedAtRef.current
+        ? "completed"
+        : "cancelled";
+    finalizeCallRecord(finalStatus);
+    if (peer?.username) {
+      socket.current?.emit(
+        type === "voice" ? "end-voice-call" : "end-video-call",
+        { from: userDetails?.username, to: peer.username }
+      );
+    }
+    cleanupCallState();
+  }, [userDetails?.username, cleanupCallState, finalizeCallRecord]);
+
+  const handleToggleMute = useCallback(() => {
+    if (!localStreamRef.current) return;
+    const nextMuted = !isMuted;
+    localStreamRef.current.getAudioTracks().forEach((t) => {
+      t.enabled = !nextMuted;
+    });
+    setIsMuted(nextMuted);
+  }, [isMuted]);
+
+  const handleToggleCamera = useCallback(() => {
+    if (!localStreamRef.current) return;
+    const nextOff = !isCameraOff;
+    localStreamRef.current.getVideoTracks().forEach((t) => {
+      t.enabled = !nextOff;
+    });
+    setIsCameraOff(nextOff);
+  }, [isCameraOff]);
+
+  const handleRetryMedia = useCallback(() => {
+    const peer = callPeerRef.current;
+    const type = callTypeRef.current;
+    cleanupCallState();
+    if (peer) {
+      handleStartCall(peer, type);
+    }
+  }, [cleanupCallState, handleStartCall]);
+
+  const fetchContactsPage = useCallback(
+    async (pageNum = 1, { append = false, background = false } = {}) => {
+      if (!currentUser || contactsFetchInFlight.current) return;
+      contactsFetchInFlight.current = true;
+      if (!background) {
+        if (append) setContactsLoadingMore(true);
+        else setContactsLoading(true);
+      }
+      try {
+        const response = await axios.get(`${allUsersRoute}/${currentUser}`, {
+          params: { page: pageNum, limit: 20 },
+        });
+        const incoming = Array.isArray(response.data?.users) ? response.data.users : [];
+        const hasMore = Boolean(response.data?.hasMore);
+
+        setContacts((prev) => {
+          const existing = Array.isArray(prev?.users) ? prev.users : [];
+          if (!append) {
+            return { ...response.data, users: incoming };
+          }
+          const seen = new Set(existing.map((u) => String(u._id)));
+          const deduped = [...existing];
+          for (const item of incoming) {
+            if (!seen.has(String(item._id))) {
+              seen.add(String(item._id));
+              deduped.push(item);
+            }
+          }
+          return { ...response.data, users: deduped };
+        });
+        setContactsPage(pageNum);
+        setContactsHasMore(hasMore);
+      } catch (error) {
+        if (background) {
+          toast.error("Failed to refresh chats", { toastId: "refresh-chats-error" });
+        }
+      } finally {
+        contactsFetchInFlight.current = false;
+        setContactsLoading(false);
+        setContactsLoadingMore(false);
+      }
+    },
+    [currentUser]
+  );
+
+  useEffect(() => {
+    if (currentUser) {
+      fetchContactsPage(1, { append: false, background: false });
+    }
+  }, [currentUser, fetchContactsPage]);
+
+  const loadMoreContacts = useCallback(() => {
+    if (!contactsHasMore || contactsLoadingMore || contactsLoading) return;
+    fetchContactsPage(contactsPage + 1, { append: true });
+  }, [contactsHasMore, contactsLoadingMore, contactsLoading, contactsPage, fetchContactsPage]);
+
+  const refreshWorkspace = useCallback(async () => {
+    if (!currentUser || refreshInFlight.current) return;
+    refreshInFlight.current = true;
+    setIsRefreshing(true);
+    try {
+      await fetchContactsPage(1, { append: false, background: true });
+      setRefreshKey((k) => k + 1);
+    } finally {
+      refreshInFlight.current = false;
+      setIsRefreshing(false);
+    }
+  }, [currentUser, fetchContactsPage]);
+
+  const handleSidebarTouchStart = (e) => {
+    if (sidebarScrollRef.current && sidebarScrollRef.current.scrollTop === 0) {
+      touchStartYRef.current = e.touches[0].clientY;
+    } else {
+      touchStartYRef.current = null;
+    }
+  };
+
+  const handleSidebarTouchMove = (e) => {
+    if (touchStartYRef.current === null) return;
+    const delta = e.touches[0].clientY - touchStartYRef.current;
+    if (delta > 0) {
+      setPullDistance(Math.min(72, delta * 0.5));
+    }
+  };
+
+  const handleSidebarTouchEnd = () => {
+    if (pullDistance >= 48) {
+      refreshWorkspace();
+    }
+    touchStartYRef.current = null;
+    setPullDistance(0);
+  };
+
+
+  const fetchPersistedNotifications = useCallback(async () => {
+    if (!currentUser) return;
+    try {
+      const res = await axios.get(notificationsRoute);
+      if (res.data?.status && Array.isArray(res.data?.data)) {
+        setNotifications(res.data.data);
+      }
+    } catch {
+      // ignore transient fetch errors
+    }
+  }, [currentUser]);
+
+  useEffect(() => {
+    if (currentUser) {
+      fetchPersistedNotifications();
+      syncExistingPushSubscription();
+      axios
+        .get(savedItemIdsRoute)
+        .then((res) => {
+          if (res.data?.status && Array.isArray(res.data.ids)) {
+            setSavedMessageIds(new Set(res.data.ids.map(String)));
+          }
+        })
+        .catch(() => {});
+    }
+  }, [currentUser, fetchPersistedNotifications]);
+
+  const handleToggleSave = useCallback(async (message, shouldSave) => {
+    const msgId = String(message?.id || message?.Id || message?._id || "");
+    if (!msgId) return;
+
+    setSavedMessageIds((prev) => {
+      const next = new Set(prev);
+      if (shouldSave) next.add(msgId);
+      else next.delete(msgId);
+      return next;
+    });
+
+    try {
+      if (shouldSave) {
+        await axios.post(savedItemsRoute, { messageId: msgId });
+        toast.success("Saved message", { toastId: "saved-add-ok" });
+      } else {
+        await axios.delete(`${savedItemsRoute}/${msgId}`);
+        toast.success("Removed from Saved", { toastId: "saved-remove-ok" });
+      }
+    } catch {
+      setSavedMessageIds((prev) => {
+        const next = new Set(prev);
+        if (shouldSave) next.delete(msgId);
+        else next.add(msgId);
+        return next;
+      });
+      toast.error("Could not update saved state", { toastId: "saved-err" });
+    }
+  }, []);
+
+  const markNotificationAsRead = useCallback(async (notifId) => {
+    if (!notifId) return;
+    setNotifications((prev) =>
+      prev.map((n) => (n._id === notifId ? { ...n, isRead: true } : n))
+    );
+    try {
+      await axios.put(`${notificationsRoute}/${notifId}/read`);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const markAllNotificationsAsRead = useCallback(async () => {
+    setNotifications((prev) => prev.map((n) => ({ ...n, isRead: true })));
+    try {
+      await axios.put(`${notificationsRoute}/read-all`);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const markConversationRead = useCallback(async (convId) => {
+    if (!convId) return;
+    setNotifications((prev) =>
+      prev.map((n) =>
+        String(n.conversationId) === String(convId) ? { ...n, isRead: true } : n
+      )
+    );
+    try {
+      await axios.put(`${notificationsRoute}/read-conversation/${convId}`);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleChatChange = useCallback(
+    (chat) => {
+      setCurrentChat(chat);
+      setShowNote(false);
+      setExtraView(null);
+      setMobileSidebarOpen(false);
+      if (chat?._id) {
+        markConversationRead(chat._id);
+      }
+    },
+    [markConversationRead]
+  );
+
+  const handleChangeChannel = useCallback(
+    (channel) => {
+      setCurrentChat(channel);
+      setShowNote(false);
+      setExtraView(null);
+      setMobileSidebarOpen(false);
+      if (channel?._id) {
+        markConversationRead(channel._id);
+      }
+    },
+    [markConversationRead]
+  );
+
+  const openConversationFromReference = useCallback(
+    (ref, { jumpToMessageId: jumpId = null, threadParentId = null } = {}) => {
+      if (!ref) return;
+      const type = String(ref.conversationType || ref.type || "dm");
+      const convId = String(ref.conversationId || ref.id || "");
+      const name = String(ref.conversationName || ref.username || ref.name || "");
+
+      let target = null;
+      if (type === "group") {
+        target =
+          groupChatsRef.current.find((g) => String(g._id) === convId) ||
+          (convId ? { _id: convId, chatName: name || "Group", isGroupChat: true } : null);
+        if (target) handleChatChange(target);
+      } else if (type === "channel") {
+        target =
+          channelsRef.current.find((ch) => String(ch._id) === convId) ||
+          (convId ? { _id: convId, name: name || "Channel", isChannel: true } : null);
+        if (target) handleChangeChannel(target);
+      } else {
+        target =
+          contactsRef.current.find((c) => String(c._id) === convId) ||
+          contactsRef.current.find(
+            (c) => String(c.username || "").trim().toLowerCase() === name.trim().toLowerCase()
+          ) ||
+          (convId || name
+            ? { _id: convId || name, username: name || "User", profilePicture: "" }
+            : null);
+        if (target) handleChatChange(target);
+      }
+
+      if (jumpId) setJumpToMessageId(String(jumpId));
+      if (threadParentId) setInitialThreadParentId(String(threadParentId));
+    },
+    [handleChatChange, handleChangeChannel]
+  );
+
+  useEffect(() => {
+    const onGoToMessage = (e) => {
+      const detail = e?.detail;
+      if (!detail) return;
+      openConversationFromReference(detail, {
+        jumpToMessageId: detail.messageId || detail._id,
+      });
+    };
+    window.addEventListener("rq-go-to-message", onGoToMessage);
+    return () => window.removeEventListener("rq-go-to-message", onGoToMessage);
+  }, [openConversationFromReference]);
+
+  const openNotificationTarget = useCallback(
+    (payload) => {
+      if (!payload) return;
+      const type = payload.type;
+      const convId = String(payload.conversationId || payload.senderId || "");
+
+      let target = null;
+      if (type === "group" || type === "group_voice_call" || type === "group_video_call") {
+        target =
+          groupChatsRef.current.find((g) => String(g._id) === convId) ||
+          (convId
+            ? {
+                _id: convId,
+                chatName: payload.conversationName || "Group",
+                isGroupChat: true,
+              }
+            : null);
+        if (target) handleChatChange(target);
+      } else if (type === "channel") {
+        target =
+          channelsRef.current.find((ch) => String(ch._id) === convId) ||
+          (convId
+            ? {
+                _id: convId,
+                name: payload.conversationName || "Channel",
+                isChannel: true,
+              }
+            : null);
+        if (target) handleChangeChannel(target);
+      } else {
+        target =
+          contactsRef.current.find((c) => String(c._id) === convId) ||
+          contactsRef.current.find(
+            (c) =>
+              String(c.username || "").trim().toLowerCase() ===
+              String(payload.senderName || "").trim().toLowerCase()
+          ) ||
+          (convId && payload.senderName
+            ? {
+                _id: convId,
+                username: payload.senderName,
+                profilePicture: payload.senderAvatar || "",
+              }
+            : null);
+        if (target) handleChatChange(target);
+      }
+
+      const notifIdToRead = payload._id || payload.notificationId;
+      if (notifIdToRead) {
+        markNotificationAsRead(notifIdToRead);
+      } else if (convId) {
+        markConversationRead(convId);
+      }
+    },
+    [handleChatChange, handleChangeChannel, markNotificationAsRead, markConversationRead]
+  );
+
+  // Capture deep-link notification target from URL query params or post-login sessionStorage
+  useEffect(() => {
+    let rawSearch = window.location.search || "";
+    if (!rawSearch.includes("notifType=")) {
+      try {
+        const saved = sessionStorage.getItem("rq-pending-notif");
+        if (saved && saved.includes("notifType=")) {
+          rawSearch = saved;
+          sessionStorage.removeItem("rq-pending-notif");
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+    if (!rawSearch.includes("notifType=")) return;
+
+    try {
+      const params = new URLSearchParams(rawSearch);
+      const notifType = params.get("notifType");
+      const notifConv = params.get("notifConv");
+      const notifId = params.get("notifId");
+      if (notifType && notifConv) {
+        pendingNotificationNavRef.current = {
+          type: notifType,
+          conversationId: notifConv,
+          notificationId: notifId || undefined,
+        };
+      }
+    } catch {
+      // ignore malformed URL params
+    }
+  }, []);
+
+  // Resolve pending notification deep-link once lists/notifications are loaded
+  useEffect(() => {
+    const pending = pendingNotificationNavRef.current;
+    if (!pending || !currentUser) return;
+
+    const convId = String(pending.conversationId || "");
+    const type = String(pending.type || "");
+    const matchedNotif = pending.notificationId
+      ? notifications.find((n) => String(n._id) === String(pending.notificationId))
+      : null;
+
+    let readyToOpen = false;
+    if (type === "group" || type === "group_voice_call" || type === "group_video_call") {
+      readyToOpen =
+        groupChats.some((g) => String(g._id) === convId) || Boolean(matchedNotif);
+    } else if (type === "channel") {
+      readyToOpen =
+        channels.some((ch) => String(ch._id) === convId) || Boolean(matchedNotif);
+    } else {
+      const hasContact =
+        Array.isArray(contacts?.users) &&
+        contacts.users.some((c) => String(c._id) === convId);
+      readyToOpen = hasContact || Boolean(matchedNotif) || (!contactsLoading && Array.isArray(contacts?.users));
+    }
+
+    if (!readyToOpen) return;
+
+    pendingNotificationNavRef.current = null;
+    openNotificationTarget(matchedNotif || pending);
+
+    try {
+      const cleanUrl = window.location.pathname || "/";
+      window.history.replaceState({}, "", cleanUrl);
+    } catch {
+      // ignore history errors
+    }
+  }, [currentUser, contacts, contactsLoading, groupChats, channels, notifications, openNotificationTarget]);
+
+  useEffect(() => {
+    if (!("serviceWorker" in navigator)) return;
+    const handleSwMessage = (event) => {
+      if (event.data?.type === "OPEN_CONVERSATION") {
+        openNotificationTarget(event.data);
+      }
+    };
+    navigator.serviceWorker.addEventListener("message", handleSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener("message", handleSwMessage);
+    };
+  }, [openNotificationTarget]);
+
+  useEffect(() => {
+    const clearActiveChatUnread = () => {
+      const active = currentChatRef.current;
+      const callCovering = callStateRef.current !== "idle" && !isCallMinimized;
+      if (
+        !active?._id ||
+        callCovering ||
+        document.visibilityState !== "visible" ||
+        !document.hasFocus()
+      ) {
+        return;
+      }
+      markConversationRead(active._id);
+    };
+
+    clearActiveChatUnread();
+    window.addEventListener("focus", clearActiveChatUnread);
+    document.addEventListener("visibilitychange", clearActiveChatUnread);
+    return () => {
+      window.removeEventListener("focus", clearActiveChatUnread);
+      document.removeEventListener("visibilitychange", clearActiveChatUnread);
+    };
+  }, [currentChat?._id, isCallMinimized, markConversationRead]);
+
+  useEffect(() => {
+    const sock = socket.current;
+    if (!sock) return;
+
+    const handlePersistedNotification = (notif) => {
+      if (!notif?._id) return;
+
+      // Never notify or play sound for the sender's own actions
+      if (userDetails?._id && String(notif.senderId) === String(userDetails._id)) {
+        return;
+      }
+
+      const notifIdKey = `id:${String(notif._id)}`;
+      const msgDedupeKey = notif.messageId
+        ? `msg:${notif.type}:${notif.conversationId}:${notif.messageId}`
+        : null;
+
+      if (
+        seenNotificationKeysRef.current.has(notifIdKey) ||
+        (msgDedupeKey && seenNotificationKeysRef.current.has(msgDedupeKey))
+      ) {
+        return;
+      }
+      seenNotificationKeysRef.current.add(notifIdKey);
+      if (msgDedupeKey) {
+        seenNotificationKeysRef.current.add(msgDedupeKey);
+      }
+      if (seenNotificationKeysRef.current.size > 300) {
+        const firstKey = seenNotificationKeysRef.current.values().next().value;
+        seenNotificationKeysRef.current.delete(firstKey);
+      }
+
+      // Immediately update Recent Chats regardless of active view (Notes, Files, etc.)
+      if (userDetails?._id && notif.conversationId) {
+        const recentType =
+          notif.type === "group" ||
+          notif.type === "group_voice_call" ||
+          notif.type === "group_video_call"
+            ? "group"
+            : notif.type === "dm" || notif.type === "voice_call" || notif.type === "video_call"
+            ? "dm"
+            : null;
+        if (recentType) {
+          touchRecent(userDetails._id, {
+            type: recentType,
+            id: notif.conversationId,
+            name:
+              recentType === "group"
+                ? notif.conversationName || ""
+                : notif.senderName || "",
+            avatar: recentType === "dm" ? notif.senderAvatar || "" : "",
+          });
+        }
+      }
+
+      const active = currentChatRef.current;
+      const isViewingSameConversation =
+        active &&
+        !showNote &&
+        !extraView &&
+        document.visibilityState === "visible" &&
+        document.hasFocus() &&
+        String(active._id) === String(notif.conversationId);
+
+      setNotifications((prev) => {
+        if (prev.some((p) => String(p._id) === String(notif._id))) {
+          return prev;
+        }
+        return [
+          isViewingSameConversation ? { ...notif, isRead: true } : notif,
+          ...prev,
+        ];
+      });
+
+      if (isViewingSameConversation) {
+        axios.put(`${notificationsRoute}/${notif._id}/read`).catch(() => {});
+      } else {
+        const isCallNotif =
+          notif.type === "voice_call" ||
+          notif.type === "video_call" ||
+          notif.type === "group_voice_call" ||
+          notif.type === "group_video_call";
+
+        if (!isCallNotif && document.visibilityState === "visible") {
+          playNotificationSound().catch(() => {});
+        }
+
+        const title =
+          notif.type === "group" ||
+          notif.type === "group_voice_call" ||
+          notif.type === "group_video_call"
+            ? `${notif.senderName} in ${notif.conversationName || "Group"}`
+            : notif.type === "channel"
+            ? `${notif.senderName} in #${notif.conversationName || "channel"}`
+            : notif.senderName;
+
+        showForegroundSystemNotification({
+          title,
+          body: notif.preview || "New message",
+          icon: notif.senderAvatar || "/favicon.ico",
+          tag: `${notif.type}:${notif.conversationId}`,
+          data: {
+            notificationId: String(notif._id),
+            messageId: notif.messageId ? String(notif.messageId) : "",
+            type: notif.type,
+            conversationId: String(notif.conversationId),
+            conversationName: notif.conversationName || "",
+            senderId: String(notif.senderId || ""),
+            senderName: notif.senderName || "",
+          },
+          onClick: () => openNotificationTarget(notif),
+        });
+      }
+    };
+
+    sock.on("notification:new", handlePersistedNotification);
+    return () => {
+      sock.off("notification:new", handlePersistedNotification);
+    };
+  }, [
+    socket,
+    socketStatus,
+    socketReconnectKey,
+    userDetails?._id,
+    userDetails?.username,
+    openNotificationTarget,
+    showNote,
+    extraView,
+  ]);
 
   // handleShowChat function to toggle visibility of the channel
   const handleShowChat = () => {
@@ -122,7 +1315,11 @@ function Chat() {
 
 
   const handleShowNote = () => {
-    setShowNote(!showNote)
+    setShowNote((prev) => {
+      const next = !prev;
+      if (next) setExtraView(null);
+      return next;
+    });
   }
   // handleShowChannel function to toggle visibility of the channel
   const handleShowChannel = () => {
@@ -158,20 +1355,33 @@ function Chat() {
 
 
   return (
-    <>
-      <Header
-        currentChat={currentChat}
-        changeChat={handleChatChange}
-        currentUser={currentUser}
-        socket={socket}
-        contacts={contacts}
-        setCurrentChat={setCurrentChat}
-        notifications={notifications}
-        setNotifications={notifications}
-        userDetails={userDetails
-        } />
+    <div className="rq-app flex h-screen w-full overflow-hidden">
+      {mobileSidebarOpen && (
+        <div
+          className="fixed inset-0 z-30 bg-black/50 md:hidden"
+          onClick={() => setMobileSidebarOpen(false)}
+        />
+      )}
+      <aside
+        className={`fixed inset-y-0 left-0 z-40 w-[300px] shrink-0 flex flex-col bg-rq-sidebar border-r border-rq-line transition-transform duration-200 md:static md:translate-x-0 ${
+          mobileSidebarOpen ? "translate-x-0" : "-translate-x-full"
+        }`}
+      >
+        <Header
+          currentChat={currentChat}
+          changeChat={handleChatChange}
+          currentUser={currentUser}
+          socket={socket}
+          contacts={contacts}
+          setCurrentChat={setCurrentChat}
+          notifications={notifications}
+          onMarkAllAsRead={markAllNotificationsAsRead}
+          onSelectNotification={openNotificationTarget}
+          userDetails={userDetails}
+          onRefresh={refreshWorkspace}
+          isRefreshing={isRefreshing}
+        />
 
-      <div className="flex h-screen w-full relative">
         <Sidebar
           handleShowChannel={handleShowChannel}
           setShowChat={setShowChat}
@@ -187,128 +1397,150 @@ function Chat() {
           channels={channels}
           closeChatContainer={closeChatContainer}
           handleCloseChatContainer={handleCloseChatContainer}
-          groupChats={groupChats} setGroupChats={setGroupChats}
+          groupChats={groupChats}
+          setGroupChats={setGroupChats}
           closeChannelContainer={closeChannelContainer}
           handleCloseChannelContainer={handleCloseChannelContainer}
-          handleCloseNoteContainer={handleCloseNoteContainer} />
+          handleCloseNoteContainer={handleCloseNoteContainer}
+          extraView={extraView}
+          setExtraView={setExtraView}
+          setShowNote={setShowNote}
+        />
 
-        {/* <div className={`${showChat ? 'block' : 'hidden'} lg:block`}>
+        <div
+          ref={sidebarScrollRef}
+          onTouchStart={handleSidebarTouchStart}
+          onTouchMove={handleSidebarTouchMove}
+          onTouchEnd={handleSidebarTouchEnd}
+          className="flex-1 min-h-0 overflow-y-auto rq-scroll"
+        >
+          {(pullDistance > 12 || isRefreshing) && (
+            <div className="flex items-center justify-center gap-2 py-2 text-xs text-rq-muted border-b border-rq-line/60 bg-rq-elevated/60 transition-all">
+              <RefreshCw
+                size={13}
+                className={isRefreshing ? "animate-spin text-rq-accent" : "text-rq-muted"}
+              />
+              <span>
+                {isRefreshing
+                  ? "Refreshing chats..."
+                  : pullDistance >= 48
+                  ? "Release to refresh"
+                  : "Pull to refresh"}
+              </span>
+            </div>
+          )}
+          <RecentSection
+            userId={userDetails?._id}
+            contacts={contacts}
+            groupChats={groupChats}
+            notifications={notifications}
+            onlineUsers={onlineUsers}
+            currentChat={currentChat}
+            changeChat={handleChatChange}
+            refreshKey={refreshKey}
+          />
+          <Channels
+            channels={channels}
+            userDetails={userDetails}
+            showChat={showChat}
+            setShowChat={setShowChat}
+            setShowChannel={setShowChannel}
+            changeChannel={handleChangeChannel}
+            socket={socket}
+            setChannels={setChannels}
+            onChannelsLoaded={setChannels}
+            currentChat={currentChat}
+            showChannel={showChannel}
+            handleShowChannel={handleShowChannel}
+            refreshKey={refreshKey}
+          />
           <Contacts
             contacts={contacts}
             currentUser={currentUser}
+            currentChat={currentChat}
             userDetails={userDetails}
             changeChat={handleChatChange}
             socket={socket}
             setContacts={setContacts}
             notifications={notifications}
+            setNotifications={setNotifications}
             showChat={showChat}
             handleShowChat={handleShowChat}
             groupChats={groupChats}
             markThisNotificationAsRead={markThisNotificationAsRead}
             onlineUsers={onlineUsers}
+            contactsLoading={contactsLoading}
+            contactsLoadingMore={contactsLoadingMore}
+            contactsHasMore={contactsHasMore}
+            onLoadMoreContacts={loadMoreContacts}
+            refreshKey={refreshKey}
+            onGroupsLoaded={setGroupChats}
           />
-        </div> */}
-        <div>
-
         </div>
-        {/* <div className={`${showChat && !showChannel ? 'block' : 'hidden'}`}>
-  <Contacts
-    contacts={contacts}
-    currentUser={currentUser}
-    userDetails={userDetails}
-    changeChat={handleChatChange}
-    socket={socket}
-    setContacts={setContacts}
-    notifications={notifications}
-    showChat={showChat}
-    showChannel={showChannel}
-    handleShowChat={handleShowChat}
-    groupChats={groupChats}
-    markThisNotificationAsRead={markThisNotificationAsRead}
-    onlineUsers={onlineUsers}
-  />
-</div>
-<div className={`${showChannel && !showChat ? 'block' : 'hidden'}`}>
-  <Channels
-    channels={channels}
-    userDetails={userDetails}
-    showChat={showChat}
-    setShowChat={setShowChat}
-    setShowChannel={setShowChannel}
-    changeChannel={handleChangeChannel}
-    socket={socket}
-    setChannels={setChannels}
-    currentChat={currentChat}
-    showChannel={showChannel}
-    handleShowChannel={handleShowChannel}
-  />
-</div> */}
+      </aside>
 
-        {showChat && (
-          <div className="block">
-            <Contacts
-              contacts={contacts}
-              currentUser={currentUser}
-              currentChat={currentChat}
-              userDetails={userDetails}
-              changeChat={handleChatChange}
-              socket={socket}
-              setContacts={setContacts}
-              notifications={notifications}
-              setNotifications={setNotifications}
-              showChat={showChat}
-              handleShowChat={handleShowChat}
-              groupChats={groupChats}
-              markThisNotificationAsRead={markThisNotificationAsRead}
-              onlineUsers={onlineUsers}
-            />
+      <main className="relative flex-1 min-w-0 flex flex-col bg-rq-panel">
+        {(socketStatus === "reconnecting" || socketStatus === "disconnected") && (
+          <div className="shrink-0 px-4 py-1.5 bg-rq-elevated border-b border-rq-line text-xs text-rq-muted flex items-center justify-center gap-2">
+            <span className="h-2 w-2 rounded-full bg-amber-500 animate-pulse" />
+            <span>
+              {socketStatus === "reconnecting"
+                ? "Reconnecting to live chat..."
+                : "Connection lost — messages will sync when reconnected"}
+            </span>
           </div>
         )}
-        {showChannel && (
-          <div className="block">
-            <Channels
-              channels={channels}
-              userDetails={userDetails}
-              showChat={showChat}
-              setShowChat={setShowChat}
-              setShowChannel={setShowChannel}
-              changeChannel={handleChangeChannel}
-              socket={socket}
-              setChannels={setChannels}
-              currentChat={currentChat}
-              showChannel={showChannel}
-              handleShowChannel={handleShowChannel}
-            />
-          </div>
-        )}
-        {showNote && (
+        {showNote ? (
           <Notes showNote={showNote} userDetails={userDetails} currentUser={currentUser} />
-        )}
-
-
-        {!showNote && !showChat && !showChannel && currentChat === undefined ? (
-          <div className="flex flex-col justify-center items-center xs:mt-16 sm:mt-0 xs:h-full sm:h-screen w-full text-darkSecondary shadow-lg">
-            <div className="bg-opacity-70 backdrop-blur-lg rounded-lg p-8 xs:w-2/3 sm:w-2/3 xs:ml-10 md:ml-0">
-              <div className="absolute z-[-1] justify-center items-center flex opacity-15 left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
-                <img className="h-60 w-30" src={logo_copy2} alt="" />
-              </div>
-              <div className="flex flex-col items-center justify-center text-center space-y-6 sm:space-y-8">
-                <h1 className="md:text-4xl lg:text-3xl xs:text-3xl font-bold text-gray-500">
-                  Welcome to Requin Chat Application
-                </h1>
-                <h3 className="flex justify-center items-center sm:mt-6 xs:ml-10 xs:text-xl sm:text-2xl text-lg text-gray-700 md:block xs:hidden">
-                  Please select a chat to start messaging
-                </h3>
-                <h3 className="flex justify-center items-center sm:mt-6 xs:text-base sm:text-2xl text-lg text-grayAccent md:hidden xs:block">
-                  Start messaging
-                </h3>
-              </div>
-            </div>
-            <div className="absolute inset-0 bg-gradient-to-br from-greenPrimary to-darkSecondary opacity-40 rounded-lg"></div>
+        ) : extraView === "threads" ? (
+          <ThreadsView
+            onOpenSidebar={() => setMobileSidebarOpen(true)}
+            onOpenThread={({ parent, conversation }) =>
+              openConversationFromReference(conversation, {
+                threadParentId: parent?.id || parent?.Id,
+                jumpToMessageId: parent?.id || parent?.Id,
+              })
+            }
+          />
+        ) : extraView === "saved" ? (
+          <SavedItemsView
+            onOpenSidebar={() => setMobileSidebarOpen(true)}
+            onOpenConversation={(item, opts) =>
+              openConversationFromReference(item, opts)
+            }
+            onSavedIdsChange={(msgId, isSaved) => {
+              setSavedMessageIds((prev) => {
+                const next = new Set(prev);
+                if (isSaved) next.add(String(msgId));
+                else next.delete(String(msgId));
+                return next;
+              });
+            }}
+          />
+        ) : currentChat === undefined ? (
+          <div className="relative flex flex-1 flex-col items-center justify-center p-8 text-center rq-fade-in">
+            <IconButton
+              icon={Menu}
+              label="Open sidebar"
+              onClick={() => setMobileSidebarOpen(true)}
+              className="md:hidden absolute top-4 left-4"
+            />
+            <img
+              className="h-20 w-auto mb-5 object-contain"
+              src={theme === "dark" ? `${process.env.PUBLIC_URL}/white-logo.png` : logo_copy2}
+              alt="Requin Chat"
+            />
+            <h1 className="text-2xl font-bold text-rq-text">
+              Welcome to Requin Chat
+            </h1>
+            <p className="mt-2 text-sm text-rq-muted">
+              Select a conversation from the sidebar to start messaging
+            </p>
           </div>
-        ) : ( // Default case: Chat container
-          <Suspense fallback={<div>Loading</div>}>
+        ) : (
+          <Suspense fallback={<div className="flex-1 overflow-y-auto px-5 py-4 bg-rq-panel"><MessageListSkeleton /></div>}>
             <ChatContainer
+              key={currentChat?._id || "none"}
               currentChat={currentChat}
               currentUser={currentUser}
               userDetails={userDetails}
@@ -317,13 +1549,74 @@ function Chat() {
               closeChatContainer={closeChatContainer}
               closeChannelContainer={closeChannelContainer}
               onlineUsers={onlineUsers}
+              onOpenSidebar={() => setMobileSidebarOpen(true)}
+              socketStatus={socketStatus}
+              socketReconnectKey={socketReconnectKey}
+              onStartVoiceCall={(target) => handleStartCall(target, "voice")}
+              onStartVideoCall={(target) => handleStartCall(target, "video")}
+              isCallCoveringChat={callState !== "idle" && !isCallMinimized}
+              savedMessageIds={savedMessageIds}
+              onToggleSave={handleToggleSave}
+              initialThreadParentId={initialThreadParentId}
+              onClearInitialThread={() => setInitialThreadParentId(null)}
+              jumpToMessageId={jumpToMessageId}
+              onClearJumpToMessage={() => setJumpToMessageId(null)}
             />
           </Suspense>
         )}
+      </main>
 
-      </div>
-    </>
+      <audio ref={remoteAudioRef} autoPlay className="hidden" />
 
+      <VoiceCallModal
+        open={callState !== "idle" && !isCallMinimized && callType === "voice"}
+        callState={callState}
+        peer={callPeer}
+        callDuration={callDuration}
+        isMuted={isMuted}
+        mediaError={mediaError}
+        onAccept={handleAcceptCall}
+        onReject={handleRejectCall}
+        onEnd={handleEndCall}
+        onToggleMute={handleToggleMute}
+        onRetry={handleRetryMedia}
+        onCloseError={cleanupCallState}
+        onMinimize={() => setIsCallMinimized(true)}
+      />
+
+      <VideoCallModal
+        open={callState !== "idle" && !isCallMinimized && callType === "video"}
+        callState={callState}
+        peer={callPeer}
+        callDuration={callDuration}
+        isMuted={isMuted}
+        isCameraOff={isCameraOff}
+        localStream={localStream}
+        remoteStream={remoteStream}
+        mediaError={mediaError}
+        onAccept={handleAcceptCall}
+        onReject={handleRejectCall}
+        onEnd={handleEndCall}
+        onToggleMute={handleToggleMute}
+        onToggleCamera={handleToggleCamera}
+        onRetry={handleRetryMedia}
+        onCloseError={cleanupCallState}
+        onMinimize={() => setIsCallMinimized(true)}
+      />
+
+      <MinimizedCallBar
+        open={callState !== "idle" && isCallMinimized && callState !== "error"}
+        callType={callType}
+        callState={callState}
+        peer={callPeer}
+        callDuration={callDuration}
+        isMuted={isMuted}
+        remoteStream={remoteStream}
+        onExpand={() => setIsCallMinimized(false)}
+        onToggleMute={handleToggleMute}
+        onEnd={callState === "incoming" ? handleRejectCall : handleEndCall}
+      />
+    </div>
   );
 }
 

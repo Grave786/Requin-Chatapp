@@ -1,10 +1,8 @@
 import React, { useState } from "react";
-import {Box,Button,TextField,Typography,FormControl,FormLabel, RadioGroup,FormControlLabel,Radio,IconButton,Chip,List, CircularProgress,ListItem,ListItemAvatar,Avatar,ListItemText} from "@mui/material";
-import PublicIcon from "@mui/icons-material/Public";
-import LockIcon from "@mui/icons-material/Lock";
-import PhotoCamera from "@mui/icons-material/PhotoCamera";
-import CloseIcon from "@mui/icons-material/Close";
+import { Globe, Lock, Camera, X, Check, Users } from "lucide-react";
 import axios from "axios";
+import { host } from "../utilis/APIRoutes";
+import { ModalShell, Avatar, Spinner, EmptyState } from "./ui";
 const CreateChannel = ({
   OpenChannelDetails,
   closeChannelDetails,
@@ -26,7 +24,7 @@ const CreateChannel = ({
     setIsLoading(true);
     try {
       const response = await axios.post(
-        `http://localhost:5000/api/channel/add-channel/${userDetails._id}`,
+        `${host}/api/channel/add-channel/${userDetails._id}`,
         {
           name: channelName,
           description,
@@ -82,7 +80,7 @@ const CreateChannel = ({
     try {
       setIsLoading(true);
       const { data } = await axios.get(
-        "http://localhost:5000/api/auth/getUsers"
+        `${host}/api/auth/getUsers`
       );
       const filteredResults = data.filter(
         (user) =>
@@ -106,201 +104,180 @@ const CreateChannel = ({
   };
 
   return (
-    <Box
-      sx={{
-        position: "absolute",
-        top: 60,
-        right: 0,
-        width: {
-          xs: "100%",
-          sm: "300px",
-          md: "400px",
-        },
-        height: "100vh",
-        boxShadow: "0px 4px 10px rgba(0,0,0,0.1)",
-        borderRadius: {
-          xs: "0",
-          sm: "8px 0 0 8px",
-        },
-        backgroundColor: "#fff",
-        zIndex: 1000,
-        padding: "1rem",
-        overflowY: "auto",
-      }}
-    >
-      <IconButton
-        onClick={closeChannelDetails}
-        sx={{
-          position: "absolute",
-          top: 10,
-          right: 10,
-          color: "#000",
-        }}
-      >
-        <CloseIcon />
-      </IconButton>
-      <Typography variant="h5" align="center" sx={{ marginBottom: "1rem" }}>
-        Create a Channel
-      </Typography>
-      <form onSubmit={handleCreateChannel}>
-        <TextField
-          fullWidth
-          label="Channel Name"
-          variant="outlined"
-          value={channelName}
-          onChange={(e)=>setChannelName(e.target.value)}
-          required
-          sx={{ marginBottom: "1rem" }}
-        />
-        <TextField
-          fullWidth
-          label="Description"
-          variant="outlined"
-          multiline
-          rows={3}
-          value={description}
-          onChange={(e)=>setDescription(e.target.value)}
-          sx={{ marginBottom: "1rem" }}
-        />
-
-        {/* Image Upload */}
-        <Box
-          sx={{
-            display: "flex",
-            alignItems: "center",
-            gap: "1rem",
-            marginBottom: "1rem",
-          }}
-        >
-          <Button
-            variant="outlined"
-            component="label"
-            sx={{
-              display: "flex",
-              alignItems: "center",
-              gap: "0.5rem",
-            }}
+    <ModalShell
+      open={Boolean(OpenChannelDetails)}
+      onClose={closeChannelDetails}
+      title="Create a Channel"
+      footer={
+        <div className="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={closeChannelDetails}
+            className="bg-rq-elevated text-rq-text border border-rq-line rounded-lg px-4 py-2 text-sm font-medium hover:bg-rq-hover transition"
           >
-            <PhotoCamera />
-            Upload Image
+            Cancel
+          </button>
+          <button
+            type="submit"
+            form="create-channel-form"
+            disabled={isLoading}
+            className="inline-flex items-center gap-2 bg-rq-accent text-white rounded-lg px-4 py-2 text-sm font-medium disabled:opacity-50 transition"
+          >
+            {isLoading ? <Spinner size={16} /> : "Create Channel"}
+          </button>
+        </div>
+      }
+    >
+      <form id="create-channel-form" onSubmit={handleCreateChannel} className="space-y-4">
+        <div>
+          <label className="block text-sm text-rq-muted mb-1">Channel Name</label>
+          <input
+            type="text"
+            value={channelName}
+            onChange={(e) => setChannelName(e.target.value)}
+            required
+            placeholder="e.g. engineering"
+            className="h-10 w-full rounded-lg bg-rq-elevated border border-rq-line px-3 text-sm text-rq-text placeholder:text-rq-faint focus:border-rq-accent focus:outline-none"
+          />
+        </div>
+
+        <div>
+          <label className="block text-sm text-rq-muted mb-1">Description</label>
+          <textarea
+            rows={3}
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="What is this channel about?"
+            className="w-full rounded-lg bg-rq-elevated border border-rq-line p-3 text-sm text-rq-text placeholder:text-rq-faint focus:border-rq-accent focus:outline-none"
+          />
+        </div>
+
+        <div className="flex items-center gap-3">
+          <label className="inline-flex items-center gap-2 bg-rq-elevated text-rq-text border border-rq-line rounded-lg px-3 py-2 text-xs font-medium cursor-pointer hover:bg-rq-hover transition">
+            <Camera size={15} />
+            <span>Upload Image</span>
             <input
               type="file"
-              hidden
+              className="hidden"
               accept="image/*"
               onChange={handleImageUpload}
             />
-          </Button>
-          {image && <Typography>{image.name}</Typography>}
-        </Box>
+          </label>
+          {image && <span className="text-xs text-rq-muted truncate">{image.name}</span>}
+        </div>
 
-        {/* Privacy Options */}
-        <FormControl component="fieldset" sx={{ marginBottom: "1rem" }}>
-          <FormLabel component="legend">Privacy</FormLabel>
-          <RadioGroup row value={privacy} onChange={(e)=>setPrivacy(e.target.value)}>
-            <FormControlLabel
-              value="public"
-              control={<Radio />}
-              label={
-                <Box
-                  sx={{ display: "flex", alignItems: "center", gap: "0.5rem" }}
-                >
-                  <PublicIcon /> Public
-                </Box>
-              }
-            />
-            <FormControlLabel
-              value="private"
-              control={<Radio />}
-              label={
-                <Box
-                  sx={{ display: "flex", alignItems: "center", gap: "0.5rem" }}
-                >
-                  <LockIcon /> Private
-                </Box>
-              }
-            />
-          </RadioGroup>
-        </FormControl>
+        <div>
+          <label className="block text-sm text-rq-muted mb-1.5">Privacy</label>
+          <div className="flex items-center gap-3">
+            <label
+              className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium cursor-pointer transition ${
+                privacy === "public"
+                  ? "bg-rq-accent-soft border-rq-accent text-rq-accent"
+                  : "bg-rq-elevated border-rq-line text-rq-muted hover:text-rq-text"
+              }`}
+            >
+              <input
+                type="radio"
+                name="privacy"
+                value="public"
+                checked={privacy === "public"}
+                onChange={(e) => setPrivacy(e.target.value)}
+                className="hidden"
+              />
+              <Globe size={14} />
+              <span>Public</span>
+            </label>
+            <label
+              className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium cursor-pointer transition ${
+                privacy === "private"
+                  ? "bg-rq-accent-soft border-rq-accent text-rq-accent"
+                  : "bg-rq-elevated border-rq-line text-rq-muted hover:text-rq-text"
+              }`}
+            >
+              <input
+                type="radio"
+                name="privacy"
+                value="private"
+                checked={privacy === "private"}
+                onChange={(e) => setPrivacy(e.target.value)}
+                className="hidden"
+              />
+              <Lock size={14} />
+              <span>Private</span>
+            </label>
+          </div>
+        </div>
 
-        {/* Add Participants - Only visible when Privacy is Private */}
-{privacy === "private" && (
-  <Box sx={{ marginBottom: "1rem" }}>
-    <Box
-      sx={{
-        display: "flex",
-        flexWrap: "wrap",
-        gap: "0.5rem",
-        alignItems: "center",
-      }}
-    >
-      {participants.map((participant) => (
-        <Chip
-          key={participant._id}
-          label={participant.username}
-          onDelete={() => handleRemoveParticipant(participant._id)}
-          color="primary"
-        />
-      ))}
-      <TextField
-        fullWidth
-        label="Add Participant"
-        variant="outlined"
-        value={newParticipant}
-        onChange={(e) => setNewParticipant(e.target.value)}
-        onKeyDown={(e) => e.key === "Enter" && handleSearch()}
-        onFocus={handleSearch}
-        sx={{ flex: 1, minWidth: "200px" }}
-      />
-    </Box>
-    {isSearchOpen && (
-      <List
-        sx={{
-          position: "absolute",
-          backgroundColor: "white",
-          maxHeight: "400px",
-          overflowY: "auto",
-          width: "100%",
-          zIndex: 10,
-          mt: 1,
-        }}
-      >
-        {isLoading ? (
-          <Box sx={{ display: "flex", justifyContent: "center", padding: "1rem" }}>
-            <CircularProgress size={24} />
-          </Box>
-        ) : searchResults.length > 0 ? (
-          searchResults.map((user) => (
-            <ListItem key={user._id} button onClick={() => handleAddParticipant(user)}>
-              <ListItemAvatar>
-                <Avatar src={user.profilePicture || "/default-avatar.png"} />
-              </ListItemAvatar>
-              <ListItemText primary={user.username} secondary={user.email} />
-            </ListItem>
-          ))
-        ) : (
-          <Box sx={{ padding: "1rem", textAlign: "center" }}>No Users Found</Box>
+        {privacy === "private" && (
+          <div className="space-y-2 relative">
+            <label className="block text-sm text-rq-muted mb-1">Add Participants</label>
+            {participants.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 mb-2">
+                {participants.map((participant) => (
+                  <span
+                    key={participant._id}
+                    className="inline-flex items-center gap-1.5 bg-rq-accent-soft text-rq-accent rounded-full px-2.5 py-1 text-xs font-medium"
+                  >
+                    <span>{participant.username}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveParticipant(participant._id)}
+                      aria-label={`Remove ${participant.username}`}
+                    >
+                      <X size={12} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+            <input
+              type="text"
+              placeholder="Search participants..."
+              value={newParticipant}
+              onChange={(e) => setNewParticipant(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && (e.preventDefault(), handleSearch())}
+              onFocus={handleSearch}
+              className="h-10 w-full rounded-lg bg-rq-elevated border border-rq-line px-3 text-sm text-rq-text placeholder:text-rq-faint focus:border-rq-accent focus:outline-none"
+            />
+            {isSearchOpen && (
+              <div className="mt-1 max-h-48 overflow-y-auto rq-scroll rounded-xl border border-rq-line bg-rq-elevated p-1.5 shadow-lg">
+                {isLoading ? (
+                  <div className="flex justify-center py-4">
+                    <Spinner />
+                  </div>
+                ) : searchResults.length > 0 ? (
+                  searchResults.map((user) => {
+                    const isSelected = participants.some((p) => p._id === user._id);
+                    return (
+                      <div
+                        key={user._id}
+                        onClick={() => handleAddParticipant(user)}
+                        className={`flex items-center justify-between px-3 py-2 rounded-lg cursor-pointer transition ${
+                          isSelected
+                            ? "bg-rq-accent-soft text-rq-text"
+                            : "hover:bg-rq-hover text-rq-text"
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <Avatar src={user.profilePicture} name={user.username} size={28} />
+                          <div className="min-w-0">
+                            <p className="text-sm truncate">{user.username}</p>
+                            <p className="text-xs text-rq-muted truncate">{user.email}</p>
+                          </div>
+                        </div>
+                        {isSelected && <Check size={15} className="text-rq-accent shrink-0" />}
+                      </div>
+                    );
+                  })
+                ) : (
+                  <EmptyState icon={Users} title="No Users Found" />
+                )}
+              </div>
+            )}
+          </div>
         )}
-      </List>
-    )}
-  </Box>
-)}
-
-        {/* Submit Button */}
-        <Button
-          type="submit"
-          variant="contained"
-          fullWidth
-          disabled={isLoading}
-          sx={{
-            backgroundColor: "rgb(117 171 173)",
-            color: "#fff",
-            padding: "0.8rem",
-          }}
-        >
-          {isLoading ? <CircularProgress size={20}/>:"Create Channel"}
-        </Button>
       </form>
-    </Box>
+    </ModalShell>
   );
 };
 

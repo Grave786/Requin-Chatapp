@@ -1,19 +1,24 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ToastContainer, toast } from 'react-toastify';
-import 'react-toastify/dist/ReactToastify.css';
+import { Eye, EyeOff, Camera } from 'lucide-react';
+import { toast } from 'react-toastify';
 import axios from "axios";
 import ErrorRoute from './ErrorRoute';
 import { registerRoute, fetchingCurrentUserDetails } from '../utilis/APIRoutes';
-import { ReactComponent as Logo } from "../utilis/Images/newLogo.svg";
-import { CgProfile } from "react-icons/cg";
+import { getStoredUser } from '../utilis/authStorage';
+import logo_copy2 from "../utilis/Images/logo_copy2.png";
+import { useTheme } from '../utilis/theme';
+import { Spinner, ThemeToggle, IconButton, Avatar } from '../components/ui';
 
 
 function Register() {
+  const theme = useTheme();
   const navigate = useNavigate();
   const [role, setRole] = useState(undefined);
   const [currentUser, setCurrentUser] = useState(undefined);
   const [loading, setLoading] = useState(true)
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [values, setValues] = useState({
     username: "",
     profilePicture:"",
@@ -34,10 +39,11 @@ function Register() {
   // fetch currentUser
   useEffect(() => {
     const fetchCurrentUser = async () => {
-      if (!localStorage.getItem("chat-app-user")) {
+      const storedUser = getStoredUser();
+      if (!storedUser) {
         navigate("/login");
       } else {
-        const user = await JSON.parse(localStorage.getItem("chat-app-user"));
+        const user = JSON.parse(storedUser);
         setCurrentUser(user);
       }
     };
@@ -127,82 +133,110 @@ function Register() {
 
   if (loading) {
     return (
-      <div className="relative flex min-h-screen items-center justify-center">
-        <svg className="motion-reduce:hidden animate-spin h-10 w-10 text-greenAccent" viewBox="0 0 24 24">
-          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8h8a8 8 0 01-8 8v-8H4z"></path>
-        </svg> 
-        <span className="ml-4 text-xl text-greenAccent">Loading...</span>
+      <div className="rq-app flex min-h-screen items-center justify-center gap-3">
+        <Spinner size={24} />
+        <span className="text-sm text-rq-muted">Loading...</span>
       </div>
     );
   }
-  
 
   return (
     <>
       {role === "admin" ? (
-        <div className="relative flex min-h-screen items-center justify-center bg-[#314559] p-2 z-30 bg-greenPrimary text-white xs:w-full lg:w-5/6 ml-auto overflow-x-hidden">
-          <div className="w-full max-w-lg md:max-w-xl lg:max-w-2xl h-[650px] p-6 space-y-5 rounded-lg bg-[#222629] bg-opacity-70 backdrop-blur-md shadow-lg border border-grayAccent relative overflow-y-auto max-h-screen scrollbar-hidden">
-            
-            {/* Company Logo */}
-            <div className="absolute top-0 left-1/2  sm:left-[8rem] md:left-[12rem]">
-              <Logo className="w-40 h-24 md:w-52 md:h-28" />
+        <div className="rq-app relative min-h-screen flex items-center justify-center overflow-y-auto p-4">
+          <div className="absolute top-4 right-4">
+            <ThemeToggle />
+          </div>
+          <div className="max-w-md w-full rounded-2xl border border-rq-line bg-rq-sidebar p-8 shadow-xl rq-fade-in space-y-5">
+            <div className="flex flex-col items-center text-center">
+              <img
+                src={theme === "dark" ? `${process.env.PUBLIC_URL}/white-logo.png` : logo_copy2}
+                alt="Requin Chat"
+                className="h-10 w-auto mb-3 object-contain"
+              />
+              <h2 className="text-xl font-bold text-rq-text">Create Account</h2>
+              <p className="text-xs text-rq-muted mt-1">Register a new Requin Chat user</p>
             </div>
-            
-            {/* Title */}
-            <h2 className="text-center relative text-3xl sm:text-4xl font-bold pt-16 text-greenAccent">Create Account</h2>
-            <h3 className="text-center text-lg sm:text-xl font-semibold text-grayAccent p-0">Requin Group</h3>
-  
-            <form id="clear_form" onSubmit={handleSubmit} className="space-y-6">
-              <div className="relative flex justify-center items-center">
-                <input
-                  type="file"
-                  name="profilePicture"
-                  id="profileIcon"
-                  accept=".jpg, .jpeg, .png"
-                  placeholder="profilePicture"
-                  onChange={handleChange}
-                  className="w-[6rem] h-[6rem] text-lg rounded-full hidden bg-[#474B4F] text-white border border-grayAccent focus:border-greenAccent outline-none transition duration-300 shadow-inner"
-                />
-                <label htmlFor="profileIcon" className={`w-[4rem] h-[4rem] rounded-full cursor-pointer ${values.profilePicture ? "hidden" : "block"}`}>
-                  <CgProfile className="text-grayAccent" size="4rem" />
-                </label>
-                <div className={`w-[6rem] h-[6rem] rounded-full ${values.profilePicture ? "block" : "hidden"}`}>
-                  {values.profilePicture && (
-                    <img
-                      src={URL.createObjectURL(values.profilePicture)}
-                      alt="Profile Preview"
-                      className="w-full h-full object-cover rounded-full"
-                    />
-                  )}
+
+            <form id="clear_form" onSubmit={handleSubmit} className="space-y-4">
+              <div className="flex justify-center">
+                <div className="relative">
+                  <Avatar
+                    src={values.profilePicture ? URL.createObjectURL(values.profilePicture) : ""}
+                    name={values.username || "U"}
+                    size={64}
+                  />
+                  <input
+                    type="file"
+                    name="profilePicture"
+                    id="profileIcon"
+                    accept=".jpg, .jpeg, .png"
+                    onChange={handleChange}
+                    className="hidden"
+                  />
+                  <label
+                    htmlFor="profileIcon"
+                    className="absolute bottom-0 right-0 flex h-6 w-6 items-center justify-center rounded-full bg-rq-accent text-white cursor-pointer"
+                    title="Upload profile picture"
+                  >
+                    <Camera size={12} />
+                  </label>
                 </div>
               </div>
-  
-              {[{
-                  name: "username", placeholder: "Username", type: "text"
-                }, {
-                  name: "email", placeholder: "Email", type: "email"
-                }, {
-                  name: "role", placeholder: "Enter Role", type: "text"
-                }, {
-                  name: "password", placeholder: "Password", type: "password"
-                }, {
-                  name: "confirmPassword", placeholder: "Confirm Password", type: "password"
-                }].map((field) => (
-                  <div className="relative" key={field.name}>
-                    <input
-                      type={field.type}
-                      name={field.name}
-                      placeholder={field.placeholder}
-                      onChange={handleChange}
-                      className="w-full p-3 sm:p-4 text-base sm:text-lg rounded-lg bg-[#474B4F] text-white border border-grayAccent focus:border-greenAccent outline-none transition duration-300 shadow-inner"
-                    />
-                  </div>
-                ))}
-  
+
+              {[
+                { name: "username", placeholder: "Username", type: "text" },
+                { name: "email", placeholder: "Email", type: "email" },
+                { name: "role", placeholder: "Enter Role (user / admin)", type: "text" },
+              ].map((field) => (
+                <div key={field.name}>
+                  <input
+                    type={field.type}
+                    name={field.name}
+                    placeholder={field.placeholder}
+                    onChange={handleChange}
+                    className="h-10 w-full rounded-lg bg-rq-elevated border border-rq-line px-3 text-sm text-rq-text placeholder:text-rq-faint focus:border-rq-accent focus:outline-none"
+                  />
+                </div>
+              ))}
+
+              <div className="relative flex items-center">
+                <input
+                  type={showPassword ? "text" : "password"}
+                  name="password"
+                  placeholder="Password"
+                  onChange={handleChange}
+                  className="h-10 w-full rounded-lg bg-rq-elevated border border-rq-line pl-3 pr-10 text-sm text-rq-text placeholder:text-rq-faint focus:border-rq-accent focus:outline-none"
+                />
+                <IconButton
+                  icon={showPassword ? EyeOff : Eye}
+                  label={showPassword ? "Hide password" : "Show password"}
+                  onClick={() => setShowPassword((p) => !p)}
+                  size={16}
+                  className="absolute right-1 p-1.5"
+                />
+              </div>
+
+              <div className="relative flex items-center">
+                <input
+                  type={showConfirmPassword ? "text" : "password"}
+                  name="confirmPassword"
+                  placeholder="Confirm Password"
+                  onChange={handleChange}
+                  className="h-10 w-full rounded-lg bg-rq-elevated border border-rq-line pl-3 pr-10 text-sm text-rq-text placeholder:text-rq-faint focus:border-rq-accent focus:outline-none"
+                />
+                <IconButton
+                  icon={showConfirmPassword ? EyeOff : Eye}
+                  label={showConfirmPassword ? "Hide password" : "Show password"}
+                  onClick={() => setShowConfirmPassword((p) => !p)}
+                  size={16}
+                  className="absolute right-1 p-1.5"
+                />
+              </div>
+
               <button
                 type="submit"
-                className="w-full py-2 sm:py-3 text-lg sm:text-xl font-semibold rounded-lg bg-blue-500 text-white hover:bg-blue-600 transition duration-300"
+                className="w-full h-10 rounded-lg bg-rq-accent text-white text-sm font-medium hover:opacity-90 transition"
               >
                 Create Account
               </button>
@@ -212,7 +246,6 @@ function Register() {
       ) : (
         <ErrorRoute />
       )}
-      <ToastContainer />
     </>
   );
   

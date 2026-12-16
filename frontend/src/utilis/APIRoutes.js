@@ -1,4 +1,17 @@
-export const host = "http://localhost:5000";
+const rawHost = (
+  process.env.REACT_APP_API_URL ||
+  (process.env.NODE_ENV === "development"
+    ? "http://localhost:5000"
+    : "https://backendchatapp-xmbh.onrender.com")
+).trim();
+
+const normalizedHost = /^:?\d+$/.test(rawHost)
+  ? `http://localhost:${rawHost.replace(/^:/, "")}`
+  : /^https?:\/\//i.test(rawHost)
+    ? rawHost
+    : `http://${rawHost}`;
+
+export const host = normalizedHost.replace(/\/+$/, "");
 export const registerRoute = `${host}/api/auth/register`
 export const loginRoute = `${host}/api/auth/login`
 export const allUsersRoute = `${host}/api/auth/allusers`
@@ -30,3 +43,14 @@ export const sendMessageToChannel= `${host}/api/messages/addMsg-to-channel`
 export const getChannelMessagesRoute = `${host}/api/messages/channel`
 export const sendChannelFileRoute = `${host}/api/messages`
 export const sendChannelAudioRoute = `${host}/api/messages/get-channel-audio`
+export const recentChatsRoute = `${host}/api/messages/recent`
+export const notificationsRoute = `${host}/api/notifications`
+export const vapidPublicKeyRoute = `${host}/api/notifications/vapid-public-key`
+export const pushSubscribeRoute = `${host}/api/notifications/push/subscribe`
+export const pushUnsubscribeRoute = `${host}/api/notifications/push/unsubscribe`
+export const markDeliveredRoute = `${host}/api/messages/mark-delivered`
+export const markReadRoute = `${host}/api/messages/mark-read`
+export const finalizeCallRoute = `${host}/api/messages/call`
+export const threadsRoute = `${host}/api/messages/threads`
+export const savedItemsRoute = `${host}/api/saved`
+export const savedItemIdsRoute = `${host}/api/saved/ids`

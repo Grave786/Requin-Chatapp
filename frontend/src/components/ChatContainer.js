@@ -1,30 +1,91 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import format from "date-fns/format";
 import axios from "axios";
 import ChatInput from "./ChatInput";
-import { getAllMessageRoute, sendFileRoute, sendMessageRoute, sendMessageToGroupRoute, getGroupMessagesRoute, sendGroupFileRoute, sendAudioRoute, sendGroupAudioRoute, sendMessageToChannel, getChannelMessagesRoute, sendChannelFileRoute, sendChannelAudioRoute } from "../utilis/APIRoutes";
-import { ToastContainer, toast } from "react-toastify";
-import { v4 as uuidv4 } from "uuid";
-import { BsFillFilePdfFill } from "react-icons/bs";
+import {
+  getAllMessageRoute,
+  sendFileRoute,
+  sendMessageRoute,
+  sendMessageToGroupRoute,
+  getGroupMessagesRoute,
+  sendGroupFileRoute,
+  sendAudioRoute,
+  sendGroupAudioRoute,
+  sendMessageToChannel,
+  getChannelMessagesRoute,
+  sendChannelFileRoute,
+  sendChannelAudioRoute,
+  markReadRoute,
+  threadsRoute,
+} from "../utilis/APIRoutes";
+import ThreadPanel from "./chat/ThreadPanel";
+import { toast } from "react-toastify";
 import "@react-pdf-viewer/core/lib/styles/index.css";
 import "@react-pdf-viewer/thumbnail/lib/styles/index.css";
-import { CgProfile } from "react-icons/cg";
 import ContactChatDetails from "./ContactChatDetails";
 import UpdateGroupDetails from "./UpdateGroupDetails";
 import VoiceCall from "./VoiceCall";
 import VideoCall from "./VideoCall";
-import { HiOutlineHashtag } from "react-icons/hi"
 import { IoMdNotifications } from "react-icons/io";
-import { message } from "antd";
-function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUsers }) {
+import { BsFillFilePdfFill } from "react-icons/bs";
+import { Users, Hash, Info, MessageSquare, Menu, RefreshCw } from "lucide-react";
+import { Avatar, IconButton, EmptyState, MessageListSkeleton, Spinner } from "./ui";
+import { MessageRow } from "./chat/MessageRow";
+import { DateDivider } from "./chat/DateDivider";
+import { touchRecent } from "../utilis/recentChats";
+
+const MESSAGE_PAGE_SIZE = 30;
+
+function getMessageKey(msg) {
+  const explicitId = msg?.id || msg?.Id || msg?._id;
+  if (explicitId) return `id:${String(explicitId)}`;
+  const senderKey =
+    msg?.fromSelf
+      ? "self"
+      : msg?.sender?.username || (typeof msg?.sender === "string" ? msg.sender : "other");
+  const ts = msg?.date ? Math.floor(new Date(msg.date).getTime() / 2000) : 0;
+  return `fb:${senderKey}:${msg?.message || ""}:${ts}`;
+}
+
+function mergeUniqueMessages(existing, incoming, { prepend = false } = {}) {
+  const combined = prepend ? [...incoming, ...existing] : [...existing, ...incoming];
+  const seen = new Set();
+  const result = [];
+  for (const item of combined) {
+    const key = getMessageKey(item);
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(item);
+    }
+  }
+  return result;
+}
+
+export default function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUsers, onOpenSidebar, socketStatus = "connected", socketReconnectKey = 0, onStartVoiceCall, onStartVideoCall, isCallCoveringChat = false, savedMessageIds, onToggleSave, initialThreadParentId = null, onClearInitialThread, jumpToMessageId = null, onClearJumpToMessage }) {
   const [messages, setMessages] = useState([]);
-  const [arrivalMessage, setArrivalMessage] = useState([]);
+  const [arrivalMessage, setArrivalMessage] = useState(null);
   const [OpenContactDetails, setOpenContactDetails] = useState(false);
   const [openGroupDetails, setOpenGroupDetails] = useState(false);
   const [userInChat, setUserInChat] = useState(null);
   const [users, setUsers] = useState([]);
+  const [isInitialLoading, setIsInitialLoading] = useState(true);
+  const [isLoadingOlder, setIsLoadingOlder] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isSending, setIsSending] = useState(false);
+  const [isUploadingFile, setIsUploadingFile] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState(null);
+  const [activeThreadParent, setActiveThreadParent] = useState(null);
+  const [highlightedMessageId, setHighlightedMessageId] = useState(null);
 
-  const scrollRef = useRef();
+  const messagesContainerRef = useRef(null);
+  const bottomRef = useRef(null);
+  const scrollModeRef = useRef("initial"); // "initial" | "append" | "prepend" | "none"
+  const scrollSnapshotRef = useRef(null);
+  const activeAbortRef = useRef(null);
+  const olderInFlightRef = useRef(false);
+  const refreshInFlightRef = useRef(false);
+  const pendingStatusUpdatesRef = useRef(new Map());
 
   const toastOptions = {
     position: "top-right",
@@ -33,88 +94,211 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
     theme: "light",
   };
 
-  // getting all the messages
-  useEffect(() => {
-    const fetchMessages = async () => {
-      try {
-        if (!currentChat) return;
-        let response;
-        if (currentChat.isGroupChat) {
-          response = await axios.get(
-            `${getGroupMessagesRoute}/${currentChat._id}/${userDetails._id}`
-          );
-          console.log("response for group messages", response.data.users);
+  const fetchMessagesPage = useCallback(
+    async ({ before = null, mode = "initial", signal } = {}) => {
+      if (!currentChat || !userDetails?._id) return null;
 
-          if (response.data.success) {
-            setMessages(response.data.data);
-            setUsers(response.data.users);
-            const userInChat = response.data.users.find(
-              (user) => user.userId._id === userDetails._id
-            );
-            setUserInChat(userInChat);
-
-            if (userInChat?.status === "left") {
-              // console.log(
-              //   "User has left the chat. Handle accordingly if needed."
-              // );
-            }
-
-            if (userInChat?.status !== "left") {
-              socket.current?.emit(
-                "join chat",
-                currentChat._id,
-                userDetails._id
-              );
-            }
-          } else {
-            alert(response.data.msg);
-            setMessages([]);
-          }
-        } else {
-          // Fetch one-to-one chat messages if it's not a group chat
-          response = await axios.post(getAllMessageRoute, {
-            from: userDetails?.username,
-            to: currentChat.username,
-          });
-          setMessages(response.data);
-        }
-      } catch (error) {
-        //console.error("Error fetching messages:", error);
-      }
-    };
-
-    fetchMessages();
-  }, [currentChat, userDetails?._id]);
-
-  // Effect for fetching messages for channels
-  useEffect(() => {
-    const fetchChannelMessages = async () => {
-      try {
-        if (!currentChat || !currentChat.isChannel) return;
+      if (currentChat.isChannel) {
         const response = await axios.get(
-          `${getChannelMessagesRoute}/${currentChat._id}/${userDetails._id}`
+          `${getChannelMessagesRoute}/${currentChat._id}/${userDetails._id}`,
+          {
+            params: { limit: MESSAGE_PAGE_SIZE, ...(before ? { before } : {}) },
+            signal,
+          }
         );
-
-        console.log("response for channel messages", response);
-
-        if (response.data.success) {
-          setMessages(response.data.data);
-          setUsers(response.data.participants);
-          socket.current?.emit("join-channel", currentChat._id, userDetails._id);
-        } else {
-          alert(response.data.message);
-          setMessages([]);
+        if (!response.data?.success) {
+          throw new Error(response.data?.message || "Failed to load channel messages");
         }
-      } catch (error) {
-        console.error("Error fetching channel messages:", error);
+        if (mode === "initial" || mode === "refresh") {
+          setUsers(response.data.participants || []);
+          if (mode === "initial") {
+            socket.current?.emit("join-channel", currentChat._id, userDetails._id);
+          }
+        }
+        return {
+          items: response.data.data || [],
+          hasMore: Boolean(response.data.hasMore),
+          nextCursor: response.data.nextCursor || null,
+        };
       }
-    };
 
-    fetchChannelMessages();
-  }, [currentChat, userDetails?._id]);
+      if (currentChat.isGroupChat) {
+        const response = await axios.get(
+          `${getGroupMessagesRoute}/${currentChat._id}/${userDetails._id}`,
+          {
+            params: { limit: MESSAGE_PAGE_SIZE, ...(before ? { before } : {}) },
+            signal,
+          }
+        );
+        if (!response.data?.success) {
+          throw new Error(response.data?.msg || "Failed to load group messages");
+        }
+        if (mode === "initial" || mode === "refresh") {
+          const groupUsers = response.data.users || [];
+          setUsers(groupUsers);
+          const meInChat = groupUsers.find(
+            (u) => String(u.userId?._id || u.userId) === String(userDetails._id)
+          );
+          setUserInChat(meInChat || null);
+          if (mode === "initial" && meInChat?.status !== "left") {
+            socket.current?.emit("join chat", currentChat._id, userDetails._id);
+          }
+        }
+        return {
+          items: response.data.data || [],
+          hasMore: Boolean(response.data.hasMore),
+          nextCursor: response.data.nextCursor || null,
+        };
+      }
+
+      const response = await axios.post(
+        getAllMessageRoute,
+        {
+          from: userDetails?.username,
+          to: currentChat.username,
+          limit: MESSAGE_PAGE_SIZE,
+          ...(before ? { before } : {}),
+        },
+        { signal }
+      );
+      const list = Array.isArray(response.data)
+        ? response.data
+        : response.data?.data || [];
+      return {
+        items: list,
+        hasMore: Boolean(response.data?.hasMore),
+        nextCursor: response.data?.nextCursor || null,
+      };
+    },
+    [currentChat, userDetails?._id, userDetails?.username, socket]
+  );
+
+  // Initial load of latest 30 messages
+  useEffect(() => {
+    if (!currentChat || !userDetails?._id) return;
+    if (activeAbortRef.current) {
+      activeAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+
+    setIsInitialLoading(true);
+    setHasMore(false);
+    setNextCursor(null);
+    scrollModeRef.current = "initial";
+
+    fetchMessagesPage({ mode: "initial", signal: controller.signal })
+      .then((res) => {
+        if (!res || controller.signal.aborted) return;
+        setMessages(res.items);
+        setHasMore(res.hasMore);
+        setNextCursor(res.nextCursor);
+      })
+      .catch((error) => {
+        if (error?.name === "CanceledError" || error?.code === "ERR_CANCELED") return;
+        console.error("fetchMessages failed", error?.response?.status, error?.response?.data || error.message);
+        toast.error("Could not load messages", { toastId: "load-messages-error" });
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setIsInitialLoading(false);
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [currentChat?._id, userDetails?._id, fetchMessagesPage]);
+
+  const loadOlderMessages = useCallback(async () => {
+    if (!hasMore || !nextCursor || olderInFlightRef.current || isInitialLoading) return;
+    const container = messagesContainerRef.current;
+    if (container) {
+      scrollSnapshotRef.current = {
+        scrollHeight: container.scrollHeight,
+        scrollTop: container.scrollTop,
+      };
+    }
+    olderInFlightRef.current = true;
+    setIsLoadingOlder(true);
+    scrollModeRef.current = "prepend";
+
+    try {
+      const res = await fetchMessagesPage({ before: nextCursor, mode: "older" });
+      if (res) {
+        setMessages((prev) => mergeUniqueMessages(prev, res.items, { prepend: true }));
+        setHasMore(res.hasMore);
+        setNextCursor(res.nextCursor);
+      }
+    } catch (error) {
+      console.error("loadOlderMessages failed", error?.message);
+      toast.error("Could not load older messages", { toastId: "older-messages-error" });
+    } finally {
+      olderInFlightRef.current = false;
+      setIsLoadingOlder(false);
+    }
+  }, [hasMore, nextCursor, isInitialLoading, fetchMessagesPage]);
+
+  const handleRefreshMessages = useCallback(async () => {
+    if (!currentChat || refreshInFlightRef.current || isInitialLoading) return;
+    refreshInFlightRef.current = true;
+    setIsRefreshing(true);
+    scrollModeRef.current = "none";
+
+    try {
+      const res = await fetchMessagesPage({ mode: "refresh" });
+      if (res) {
+        setMessages((prev) => mergeUniqueMessages(prev, res.items, { prepend: false }));
+      }
+    } catch (error) {
+      toast.error("Failed to refresh messages", { toastId: "refresh-messages-error" });
+    } finally {
+      refreshInFlightRef.current = false;
+      setIsRefreshing(false);
+    }
+  }, [currentChat, isInitialLoading, fetchMessagesPage]);
+
+  const handleMessagesScroll = useCallback(() => {
+    const container = messagesContainerRef.current;
+    if (!container) return;
+    if (container.scrollTop < 120 && hasMore && !olderInFlightRef.current && !isInitialLoading) {
+      loadOlderMessages();
+    }
+  }, [hasMore, isInitialLoading, loadOlderMessages]);
+
+  // Re-join room and sync missed messages after Socket.IO reconnect
+  useEffect(() => {
+    if (!socketReconnectKey || !currentChat || !userDetails?._id) return;
+    if (currentChat.isChannel) {
+      socket.current?.emit("join-channel", currentChat._id, userDetails._id);
+    } else if (currentChat.isGroupChat && userInChat?.status !== "left") {
+      socket.current?.emit("join chat", currentChat._id, userDetails._id);
+    }
+    handleRefreshMessages();
+  }, [socketReconnectKey]);
+
+  const emitWithAck = useCallback(
+    (eventName, payload) => {
+      const sock = socket.current;
+      if (!sock) return;
+      try {
+        sock.timeout(4000).emit(eventName, payload, (err, ack) => {
+          if (err) {
+            console.warn(`Socket ack timeout for ${eventName}`);
+          } else if (ack && ack.ok === false) {
+            console.warn(`Socket ack rejected for ${eventName}:`, ack.error);
+          }
+        });
+      } catch (e) {
+        sock.emit(eventName, payload);
+      }
+    },
+    [socket]
+  );
 
   // sending messages to one to one chat and group chat 
   const handleSendMsg = async (msg) => {
+    setIsSending(true);
     try {
       let response;
 
@@ -128,54 +312,133 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
         });
 
         if (response.status === 200) {
-          socket.current.emit("send-group-msg", {
+          try {
+            touchRecent(userDetails?._id, {
+              type: "group",
+              id: currentChat?._id,
+              name: currentChat?.chatName || "",
+            });
+          } catch (e) {}
+          const persistedId = response.data?._id;
+          const persistedDate = response.data?.createdAt || new Date();
+          emitWithAck("send-group-msg", {
+            id: persistedId,
             chatId: currentChat._id,
             from: userDetails?.username,
             chatName: currentChat.chatName,
             message: msg,
-            date: new Date(),
+            date: persistedDate,
           });
 
           const newMessage = {
+            id: persistedId,
             fromSelf: true,
             message: msg,
-            date: new Date(),
+            date: persistedDate,
             sender: userDetails,
           };
-          setMessages((prevMessages) => [...prevMessages, newMessage]);
+          scrollModeRef.current = "append";
+          setMessages((prevMessages) => mergeUniqueMessages(prevMessages, [newMessage]));
+        } else {
+          console.error("send group message unexpected status", response.status, response.data);
+          toast.error("Message could not be sent", { toastId: "send-message-error" });
         }
       } else {
-        response = await axios.post(sendMessageRoute, {
-          from: userDetails?.username,
-          to: currentChat.username,
-          message: msg,
-        });
-
-        if (response.status === 200) {
-          socket.current.emit("send-msg", {
-            to: currentChat.username,
-            from: userDetails?.username,
+        const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const nowDate = new Date();
+        scrollModeRef.current = "append";
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: tempId,
+            tempId,
+            fromSelf: true,
             message: msg,
-            date: new Date(),
+            date: nowDate,
+            status: "sending",
+          },
+        ]);
+
+        try {
+          response = await axios.post(sendMessageRoute, {
+            from: userDetails?.username,
+            to: currentChat.username,
+            message: msg,
           });
 
-          const messageData = [...messages];
-          messageData.push({ fromSelf: true, message: msg, date: new Date() });
-          setMessages(messageData);
+          if (response.status === 200) {
+            try {
+              touchRecent(userDetails?._id, {
+                type: "dm",
+                id: currentChat?._id,
+                name: currentChat?.username || "",
+                avatar: currentChat?.profilePicture || "",
+              });
+            } catch (e) {}
+            const persistedId = response.data?.data?._id;
+            const persistedDate = response.data?.data?.createdAt || nowDate;
+            const bufferedStatus = persistedId
+              ? pendingStatusUpdatesRef.current.get(String(persistedId))
+              : null;
+            if (bufferedStatus && persistedId) {
+              pendingStatusUpdatesRef.current.delete(String(persistedId));
+            }
+            emitWithAck("send-msg", {
+              id: persistedId,
+              to: currentChat.username,
+              from: userDetails?.username,
+              message: msg,
+              date: persistedDate,
+            });
+
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.tempId === tempId
+                  ? {
+                      id: persistedId,
+                      fromSelf: true,
+                      message: msg,
+                      messageType: "text",
+                      date: persistedDate,
+                      status: "sent",
+                      deliveredAt: bufferedStatus?.deliveredAt || null,
+                      readAt: bufferedStatus?.readAt || null,
+                    }
+                  : m
+              )
+            );
+          } else {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.tempId === tempId ? { ...m, status: "failed" } : m
+              )
+            );
+            toast.error("Message could not be sent", { toastId: "send-message-error" });
+          }
+        } catch (dmErr) {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.tempId === tempId ? { ...m, status: "failed" } : m
+            )
+          );
+          throw dmErr;
         }
       }
     } catch (error) {
+      console.error("send message failed", error?.response?.status, error?.response?.data || error.message);
       if (error.response && error.response.status === 403) {
-        toast.error("You are no longer a participant in this group.");
+        toast.error("You are no longer a participant in this group.", { toastId: "send-message-error" });
       } else {
-        // console.error("Error sending message:", error);
-        toast.error("Failed to send the message.");
+        toast.error("Message could not be sent", { toastId: "send-message-error" });
       }
+    } finally {
+      setIsSending(false);
     }
   };
 
   // Sending messages to channels
   const handleChannelMsg = async (msg) => {
+    setIsSending(true);
     try {
       const response = await axios.post(sendMessageToChannel, {
         senderId: userDetails?._id,
@@ -184,34 +447,41 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
         messageContent: msg,
       });
 
-      console.log("channelId f", currentChat._id);
-
-      console.log("response from channel message", response);
-
       if (response.status === 201) {
-        socket.current.emit("send-channel-msg", {
+        const persistedId = response.data?.data?._id;
+        const persistedDate = response.data?.data?.createdAt || new Date();
+        emitWithAck("send-channel-msg", {
+          id: persistedId,
           channelId: currentChat._id,
           from: userDetails?.username,
           message: msg,
-          date: new Date(),
+          date: persistedDate,
         });
 
         const newMessage = {
+          id: persistedId,
           fromSelf: true,
           message: msg,
-          date: new Date(),
+          date: persistedDate,
           sender: userDetails,
         };
-        setMessages((prevMessages) => [...prevMessages, newMessage]);
+        scrollModeRef.current = "append";
+        setMessages((prevMessages) => mergeUniqueMessages(prevMessages, [newMessage]));
+      } else {
+        console.error("send channel message unexpected status", response.status, response.data);
+        toast.error("Message could not be sent", { toastId: "send-message-error" });
       }
     } catch (error) {
-      console.error("Error sending message to channel:", error);
-      toast.error("Failed to send the message to the channel.");
+      console.error("send message failed", error?.response?.status, error?.response?.data || error.message);
+      toast.error("Message could not be sent", { toastId: "send-message-error" });
+    } finally {
+      setIsSending(false);
     }
   };
 
   // sending file function
   const handleSendFile = async (sendfile, date) => {
+    setIsUploadingFile(true);
     const formData = new FormData();
     formData.append("files", sendfile);
     formData.append("sender", userDetails?._id);
@@ -231,62 +501,74 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       if (currentChat.isGroupChat) {
         response = await axios.post(
           `${sendGroupFileRoute}/getFiles`,
-          formData,
-          {
-            headers: { "Content-Type": "multipart/form-data" },
-          }
+          formData
         );
       } else {
-        response = await axios.post(sendFileRoute, formData, {
-          headers: { "Content-Type": "multipart/form-data" },
-        });
+        response = await axios.post(sendFileRoute, formData);
       }
-      console.log("response from file", response);
 
-      const Url = response.data.data.message.text;
-      console.log("url", Url);
-
-      const messageDetails = response.data.data.messageDetails;
-
-      // console.log("messageDetails",messageDetails);
-
-      if (currentChat.isGroupChat) {
-        socket.current.emit("group-file-upload", {
-          chatId: currentChat._id,
-          chatName: currentChat.chatName,
-          from: userDetails?.username,
-          Url,
-          messageDetails,
-          date: new Date(),
-        });
-      } else {
-        socket.current.emit("send-file", {
-          to: currentChat.username,
-          from: userDetails?.username,
-          Url,
-          messageDetails,
-          date: new Date(),
-        });
+      const Url = response.data?.data?.message?.text;
+      if (!Url) {
+        throw new Error("File URL missing in server response");
       }
+
+      const messageDetails = response.data?.data?.messageDetails;
+
       if (response.status === 200) {
-        setMessages((prevMessages) => [
-          ...prevMessages,
-          {
-            fromSelf: true,
-            message: Url,
-            messageDetails: messageDetails,
+        try {
+          touchRecent(userDetails?._id, {
+            type: currentChat.isGroupChat ? "group" : "dm",
+            id: currentChat?._id,
+            name: currentChat.isGroupChat
+              ? currentChat.chatName
+              : currentChat.username,
+            avatar: currentChat?.profilePicture || "",
+          });
+        } catch (e) {}
+        if (currentChat.isGroupChat) {
+          socket.current?.emit("group-file-upload", {
+            chatId: currentChat._id,
+            chatName: currentChat.chatName,
+            from: userDetails?.username,
+            Url,
+            messageDetails,
             date: new Date(),
-          },
-        ]);
+          });
+        } else {
+          socket.current?.emit("send-file", {
+            to: currentChat.username,
+            from: userDetails?.username,
+            Url,
+            messageDetails,
+            date: new Date(),
+          });
+        }
+        scrollModeRef.current = "append";
+        setMessages((prevMessages) =>
+          mergeUniqueMessages(prevMessages, [
+            {
+              id: response.data?.data?._id,
+              fromSelf: true,
+              message: Url,
+              messageDetails: messageDetails,
+              sender: userDetails,
+              date: new Date(),
+            },
+          ])
+        );
       } else if (response.status === 400) {
         toast.error(response.message, toastOptions);
       }
     } catch (error) {
-      // console.log("error", error);
+      console.error("handleSendFile failed", error?.response?.status, error?.response?.data || error.message);
+      toast.error("File could not be sent", { toastId: "send-file-error" });
+    } finally {
+      setIsUploadingFile(false);
     }
   };
 
   const handleChannelFile = async (sendChannelFile, date) => {
+    setIsUploadingFile(true);
     const formData = new FormData();
     formData.append("files", sendChannelFile);
     formData.append("sender", userDetails?._id);
@@ -294,13 +576,13 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
 
     formData.append("channelId", currentChat._id);
     try {
-      const response = await axios.post(`${sendChannelFileRoute}/get-channel-files`, formData, {
-        headers: { "Content-Type": "multipart/form-data" },
-      })
-      console.log("response from channel file", response);
-      const Url = response.data.data.message.text;
-      const messageDetails = response.data.data.messageDetails;
-      socket.current.emit("channel-file-upload", {
+      const response = await axios.post(`${sendChannelFileRoute}/get-channel-files`, formData);
+      const Url = response.data?.data?.message?.text;
+      if (!Url) {
+        throw new Error("Channel file URL missing in server response");
+      }
+      const messageDetails = response.data?.data?.messageDetails;
+      socket.current?.emit("channel-file-upload", {
         channelId: currentChat._id,
         from: userDetails?.username,
         Url,
@@ -308,13 +590,18 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
         date: new Date(),
       });
       if (response.status === 200) {
-        setMessages((prevMessages) => [
-          ...prevMessages,
-          { fromSelf: true, message: Url, messageDetails, date: new Date() },
-        ]);
+        scrollModeRef.current = "append";
+        setMessages((prevMessages) =>
+          mergeUniqueMessages(prevMessages, [
+            { id: response.data?.data?._id, fromSelf: true, message: Url, messageDetails, sender: userDetails, date: new Date() },
+          ])
+        );
       }
     } catch (error) {
-      console.log("error", error);
+      console.error("handleChannelFile failed", error?.response?.status, error?.response?.data || error.message);
+      toast.error("File could not be sent", { toastId: "send-file-error" });
+    } finally {
+      setIsUploadingFile(false);
     }
   }
   //voice recording function
@@ -352,33 +639,49 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
     }
 
     try {
-      const response = await axios.post(sendAudioRouteUrl, formData, {
-        headers: { "Content-Type": "multipart/form-data" },
-      });
+      const response = await axios.post(sendAudioRouteUrl, formData);
 
-      console.log("response", response);
+      const Url = response.data?.data?.message?.text;
+      if (!Url) {
+        throw new Error("Audio URL missing in server response");
+      }
 
-      const Url = response.data.data.message.text;
-
-      socket.current.emit(socketEvent, {
-        ...(currentChat.isGroupChat
-          ? { chatId: currentChat._id }
-          : { to: currentChat.username }),
-        from: userDetails?.username,
-        message: Url,
-        date: new Date(),
-      });
       if (response.status === 200) {
+        try {
+          touchRecent(userDetails?._id, {
+            type: currentChat.isGroupChat ? "group" : "dm",
+            id: currentChat?._id,
+            name: currentChat.isGroupChat
+              ? currentChat.chatName
+              : currentChat.username,
+            avatar: currentChat?.profilePicture || "",
+          });
+        } catch (e) {}
+        socket.current?.emit(socketEvent, {
+          ...(currentChat.isGroupChat
+            ? { chatId: currentChat._id }
+            : { to: currentChat.username }),
+          from: userDetails?.username,
+          message: Url,
+          date: new Date(),
+        });
         setMessages((prevMessages) => [
           ...prevMessages,
-          { fromSelf: true, message: Url, date: new Date() },
+          { fromSelf: true, message: Url, sender: userDetails, date: new Date() },
         ]);
+        return true;
       } else if (response.status === 400) {
         toast.error(response.data.msg, toastOptions);
       }
+      return false;
     } catch (error) {
-      //console.log("Error sending audio message:", error);
-      toast.error("Failed to send the audio message.", toastOptions);
+      console.error(
+        "Voice message upload failed",
+        error?.response?.status,
+        error?.response?.data || error.message
+      );
+      toast.error("Voice message could not be sent", { ...toastOptions, toastId: "send-voice-error" });
+      return false;
     }
   };
 
@@ -398,13 +701,14 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
     };
 
     try {
-      const response = await axios.post(`${sendChannelAudioRoute}`, formData, {
-        headers: { "Content-Type": "multipart/form-data" },
-      });
-      console.log("response from channel audio", response);
+      const response = await axios.post(`${sendChannelAudioRoute}`, formData);
 
-      const Url = response.data.data.message.text;
-      socket.current.emit("send-channel-msg", {
+      const Url = response.data?.data?.message?.text;
+      if (!Url) {
+        throw new Error("Audio URL missing in server response");
+      }
+
+      socket.current?.emit("send-channel-msg", {
         channelId: currentChat._id,
         from: userDetails?.username,
         message: Url,
@@ -413,11 +717,22 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       if (response.status === 200) {
         setMessages((prevMessages) => [
           ...prevMessages,
-          { fromSelf: true, message: Url, date: new Date() },
+          { fromSelf: true, message: Url, sender: userDetails, date: new Date() },
         ]);
+        if (!currentChat.isGroupChat) {
+          touchRecent(userDetails?._id, { type: "dm", id: currentChat?._id });
+        }
+        return true;
       }
+      return false;
     } catch (error) {
-      console.log("error", error);
+      console.error(
+        "Channel voice message upload failed",
+        error?.response?.status,
+        error?.response?.data || error.message
+      );
+      toast.error("Voice message could not be sent", { ...toastOptions, toastId: "send-voice-error" });
+      return false;
     }
   }
   const handleChatUpdate = (updatedChat) => {
@@ -441,124 +756,112 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       }
     };
     //handle receiving message
-    const handleMessage = ({ message, sender, date }) => {
+    const handleMessage = ({ id, message, sender, date }) => {
       if (currentChat && currentChat.username === sender) {
-        setArrivalMessage({ fromSelf: false, message, date: new Date() });
+        setArrivalMessage({ id, fromSelf: false, message, date: date || new Date() });
 
-        new Notification(`New message from ${sender}`, {
-          body: message,
-          icon: <IoMdNotifications />,
-        });
+        if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+          new Notification(`New message from ${sender}`, {
+            body: message,
+            icon: <IoMdNotifications />,
+          });
+        }
       }
     };
 
     //handle receiving file
-    const handleFile = ({ message, sender, messageDetails }) => {
-
+    const handleFile = ({ id, message, sender, messageDetails, date }) => {
       if (currentChat && currentChat.username === sender) {
-        console.log("Current chat matches sender:", currentChat.username); // Log if current chat matches sender
-
         if (messageDetails) {
-          console.log("Message exists, processing it."); // Log when message is present
-
           setArrivalMessage({
+            id,
             fromSelf: false,
             message,
             messageDetails,
-            date: new Date(),
-          })
-
-          new Notification(`New file from ${sender}`, {
-            body: messageDetails.fileName || "You have received a new file.",
-            icon: <IoMdNotifications />,
+            date: date || new Date(),
           });
 
-        } else {
-          console.error("messageDetails is missing or undefined"); // Log error when message is missing
+          if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+            new Notification(`New file from ${sender}`, {
+              body: messageDetails.fileName || "You have received a new file.",
+              icon: <IoMdNotifications />,
+            });
+          }
         }
-      } else {
-        console.log("Current chat does not match sender or no current chat."); // Log if chat doesn't match
       }
     };
 
-
-    const handleGroupFileReceive = ({ sender, message, chatId, chatName, messageDetails }) => {
+    const handleGroupFileReceive = ({ id, sender, message, chatId, chatName, messageDetails, date }) => {
       if (currentChat && currentChat._id === chatId) {
-        // Find the user in the current chat
         const userInChat = users.find(
-          (user) => user.userId._id === userDetails._id
+          (user) => String(user.userId?._id || user.userId) === String(userDetails._id)
         );
 
-        // Check if the user has not left the group
-        if (userInChat?.status !== "left") {
-          if (messageDetails) {
-            setArrivalMessage({
-              fromSelf: false,
-              sender: { username: sender },
-              message,
-              messageDetails,
-              date: new Date(),
-            });
-          } else {
-            console.error("messageDetails is missing or undefined");
-          }
-        } else {
-          console.warn("User with status 'left' cannot receive file messages.");
+        if (userInChat?.status !== "left" && messageDetails) {
+          setArrivalMessage({
+            id,
+            fromSelf: false,
+            sender: { username: sender },
+            message,
+            messageDetails,
+            date: date || new Date(),
+          });
         }
-        new Notification(`New message from ${sender}`, {
-          body: `Message in group "${chatName}": ${messageDetails.fileName}`,
-          icon: <IoMdNotifications />,
-        });
+        if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+          new Notification(`New message from ${sender}`, {
+            body: `Message in group "${chatName}": ${messageDetails?.fileName || "File"}`,
+            icon: <IoMdNotifications />,
+          });
+        }
       }
     };
 
-    const handleMessageToGroup = ({ message, sender, chatId, chatName }) => {
-      if (currentChat._id === chatId) {
-        console.log("currentChat._id === chatId", currentChat._id === chatId);
+    const handleMessageToGroup = ({ id, message, sender, chatId, chatName, date }) => {
+      if (currentChat?._id === chatId) {
         const userInChat = users.find(
-          (user) => user.userId._id === userDetails._id
+          (user) => String(user.userId?._id || user.userId) === String(userDetails._id)
         );
         if (userInChat?.status !== "left") {
           setArrivalMessage({
+            id,
             fromSelf: false,
             message,
             sender: { username: sender },
-            date: new Date(),
+            date: date || new Date(),
           });
         }
-        new Notification(`New message from ${sender}`, {
-          body: `Message in group "${chatName}": ${message}`,
-          icon: <IoMdNotifications />,
+        if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+          new Notification(`New message from ${sender}`, {
+            body: `Message in group "${chatName}": ${message}`,
+            icon: <IoMdNotifications />,
+          });
+        }
+      }
+    };
+
+    const handleMessageToChannel = ({ id, message, sender, channelId, date }) => {
+      if (currentChat && currentChat._id === channelId) {
+        setArrivalMessage({
+          id,
+          fromSelf: false,
+          message,
+          sender: { username: sender },
+          date: date || new Date(),
         });
       }
     };
 
-    const handleMessageToChannel = ({ message, sender, channelId }) => {
-      console.log("channelId", channelId);
-      console.log("currentChat._id", currentChat._id);
-
+    const handleChannelFileReceive = ({ id, sender, message, channelId, date }) => {
       if (currentChat && currentChat._id === channelId) {
-        console.log("currentChat._id === channelId", currentChat._id === channelId);
-
         setArrivalMessage({
+          id,
           fromSelf: false,
           message,
           sender: { username: sender },
-          date: new Date(),
+          date: date || new Date(),
         });
       }
-    }
-
-    const handleChannelFileReceive = ({ sender, message, channelId }) => {
-      if (currentChat && currentChat._id === channelId) {
-        setArrivalMessage({
-          fromSelf: false,
-          message,
-          sender: { username: sender },
-          date: new Date(),
-        });
-      }
-    }
+    };
     requestNotificationPermission();
     if (socket.current) {
       socket.current.on("group-file-receive", handleGroupFileReceive);
@@ -569,6 +872,80 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       socket.current.on("channel-file-receive", handleChannelFileReceive);
     }
 
+    const handleMessagesStatus = ({ ids, deliveredAt, readAt, recipientUsername }) => {
+      if (!Array.isArray(ids) || ids.length === 0) return;
+      if (
+        recipientUsername &&
+        currentChat?.username &&
+        String(recipientUsername).trim().toLowerCase() !==
+          String(currentChat.username).trim().toLowerCase()
+      ) {
+        return;
+      }
+      const idSet = new Set(ids.map(String));
+      setMessages((prev) => {
+        const matched = new Set();
+        const next = prev.map((m) => {
+          const mid = String(m.id || m.Id || m._id || "");
+          if (!idSet.has(mid)) return m;
+          matched.add(mid);
+          return {
+            ...m,
+            deliveredAt: m.deliveredAt || deliveredAt || readAt || null,
+            readAt: m.readAt || readAt || null,
+          };
+        });
+        for (const id of idSet) {
+          if (!matched.has(id)) {
+            const existing = pendingStatusUpdatesRef.current.get(id);
+            pendingStatusUpdatesRef.current.set(id, {
+              deliveredAt: existing?.deliveredAt || deliveredAt || readAt || null,
+              readAt: existing?.readAt || readAt || null,
+            });
+          }
+        }
+        return next;
+      });
+    };
+
+    const handleCallUpdated = ({ messageId, id, call, message }) => {
+      const targetId = String(messageId || id || "");
+      if (!targetId || !call) return;
+      setMessages((prev) =>
+        prev.map((m) => {
+          const mid = String(m.id || m.Id || m._id || "");
+          if (mid !== targetId) return m;
+          return {
+            ...m,
+            messageType: "call",
+            call,
+            ...(message ? { message } : {}),
+          };
+        })
+      );
+    };
+
+    const handleThreadCountUpdated = (payload) => {
+      const targetId = String(payload?.parentMessageId || "");
+      if (!targetId) return;
+      setMessages((prev) =>
+        prev.map((m) => {
+          const mid = String(m.id || m.Id || m._id || "");
+          if (mid !== targetId) return m;
+          return {
+            ...m,
+            replyCount: Number(payload.replyCount || 0),
+            lastReplyAt: payload.lastReplyAt || m.lastReplyAt || null,
+            lastReplySenderName: payload.lastReplySenderName || m.lastReplySenderName || "",
+          };
+        })
+      );
+    };
+
+    socket.current?.on("messages:status", handleMessagesStatus);
+    socket.current?.on("messages:call-updated", handleCallUpdated);
+    socket.current?.on("thread-reply-count-updated", handleThreadCountUpdated);
+
     return () => {
       if (socket.current) {
         socket.current.off("group-file-receive", handleGroupFileReceive);
@@ -577,28 +954,199 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
         socket.current.off("group-msg-receive", handleMessageToGroup);
         socket.current.off("channel-msg-receive", handleMessageToChannel);
         socket.current.off("channel-file-receive", handleChannelFileReceive);
+        socket.current.off("messages:status", handleMessagesStatus);
+        socket.current.off("messages:call-updated", handleCallUpdated);
+        socket.current.off("thread-reply-count-updated", handleThreadCountUpdated);
       }
     };
-  }, [socket, currentChat, users, userDetails?._id]);
+  }, [socket, socketStatus, socketReconnectKey, currentChat, users, userDetails?._id]);
+
+  // Open requested thread automatically (e.g. from ThreadsView or SavedItemsView)
+  useEffect(() => {
+    if (!initialThreadParentId || !currentChat) return;
+    const targetId = String(initialThreadParentId);
+    const localMatch = messages.find(
+      (m) => String(m.id || m.Id || m._id || "") === targetId
+    );
+    if (localMatch) {
+      setActiveThreadParent(localMatch);
+      onClearInitialThread?.();
+      return;
+    }
+    if (!isInitialLoading) {
+      axios
+        .get(`${threadsRoute}/${targetId}`, { params: { limit: 1 } })
+        .then((res) => {
+          if (res.data?.status && res.data?.parent) {
+            setActiveThreadParent(res.data.parent);
+          }
+        })
+        .catch(() => {})
+        .finally(() => onClearInitialThread?.());
+    }
+  }, [initialThreadParentId, currentChat, messages, isInitialLoading, onClearInitialThread]);
+
+  // Jump to & highlight target message (e.g. from SavedItemsView)
+  useEffect(() => {
+    if (!jumpToMessageId || isInitialLoading) return;
+    const targetId = String(jumpToMessageId);
+    const el = document.getElementById(`msg-${targetId}`);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      setHighlightedMessageId(targetId);
+      const timer = setTimeout(() => setHighlightedMessageId(null), 2600);
+      onClearJumpToMessage?.();
+      return () => clearTimeout(timer);
+    }
+  }, [jumpToMessageId, isInitialLoading, messages, onClearJumpToMessage]);
+
+  // Keep call message cards in sync with local call initiation/finalization
+  useEffect(() => {
+    const onCallCreated = (event) => {
+      const detail = event?.detail;
+      const doc = detail?.messageDoc || detail;
+      const callId = doc?._id || doc?.id;
+      const toUsername = detail?.toUsername || detail?.to;
+      if (!callId || !currentChat || currentChat.isGroupChat || currentChat.isChannel) return;
+      if (
+        toUsername &&
+        currentChat.username &&
+        String(toUsername).trim().toLowerCase() !== String(currentChat.username).trim().toLowerCase()
+      ) {
+        return;
+      }
+      scrollModeRef.current = "append";
+      setMessages((prev) =>
+        mergeUniqueMessages(prev, [
+          {
+            id: callId,
+            fromSelf: true,
+            message:
+              doc?.message?.text ||
+              doc?.message ||
+              (doc?.call?.kind === "video" ? "Video Call" : "Voice Call"),
+            messageType: "call",
+            call: doc?.call || null,
+            date: doc?.createdAt || doc?.date || new Date().toISOString(),
+          },
+        ])
+      );
+    };
+
+    const onCallUpdated = (event) => {
+      const detail = event?.detail;
+      const targetId = String(detail?._id || detail?.id || detail?.messageId || "");
+      if (!targetId || !detail?.call) return;
+      setMessages((prev) =>
+        prev.map((m) => {
+          const mid = String(m.id || m.Id || m._id || "");
+          if (mid !== targetId) return m;
+          return {
+            ...m,
+            messageType: "call",
+            call: detail.call,
+          };
+        })
+      );
+    };
+
+    window.addEventListener("rq-call-created", onCallCreated);
+    window.addEventListener("rq-call-updated", onCallUpdated);
+    return () => {
+      window.removeEventListener("rq-call-created", onCallCreated);
+      window.removeEventListener("rq-call-updated", onCallUpdated);
+    };
+  }, [currentChat]);
+
+  // Batch mark incoming DM messages as read only when chat is open, visible, focused, and uncovered
+  useEffect(() => {
+    const markVisibleDmRead = () => {
+      if (
+        !currentChat ||
+        currentChat.isGroupChat ||
+        currentChat.isChannel ||
+        !currentChat.username ||
+        isCallCoveringChat ||
+        document.visibilityState !== "visible" ||
+        !document.hasFocus()
+      ) {
+        return;
+      }
+
+      const unreadIds = messages
+        .filter((m) => !m.fromSelf && !m.readAt && (m.id || m.Id))
+        .map((m) => String(m.id || m.Id));
+
+      if (unreadIds.length === 0) return;
+
+      const nowIso = new Date().toISOString();
+      const idSet = new Set(unreadIds);
+      setMessages((prev) =>
+        prev.map((m) => {
+          const mid = String(m.id || m.Id || "");
+          return idSet.has(mid)
+            ? { ...m, deliveredAt: m.deliveredAt || nowIso, readAt: nowIso }
+            : m;
+        })
+      );
+
+      axios
+        .post(markReadRoute, {
+          fromUsername: currentChat.username,
+          messageIds: unreadIds,
+        })
+        .catch(() => {});
+    };
+
+    markVisibleDmRead();
+    window.addEventListener("focus", markVisibleDmRead);
+    document.addEventListener("visibilitychange", markVisibleDmRead);
+    return () => {
+      window.removeEventListener("focus", markVisibleDmRead);
+      document.removeEventListener("visibilitychange", markVisibleDmRead);
+    };
+  }, [currentChat, messages, isCallCoveringChat]);
 
   useEffect(() => {
     if (arrivalMessage) {
-      setMessages((prev) => [
-        ...prev,
-        {
-          ...arrivalMessage,
-          senderName:
-            arrivalMessage.sender?.username ||
-            arrivalMessage.sender?.name ||
-            "Unknown",
-        },
-      ]);
+      scrollModeRef.current = "append";
+      setMessages((prev) =>
+        mergeUniqueMessages(prev, [
+          {
+            ...arrivalMessage,
+            senderName:
+              arrivalMessage.sender?.username ||
+              arrivalMessage.sender?.name ||
+              "Unknown",
+          },
+        ])
+      );
     }
   }, [arrivalMessage]);
 
-  // setting scroll scrollIntoView
-  useEffect(() => {
-    scrollRef.current?.scrollIntoView({ behavior: "smooth" });
+  // Preserve scroll position on prepend; auto-scroll only on initial load or new message append
+  useLayoutEffect(() => {
+    const container = messagesContainerRef.current;
+    if (!container) return;
+
+    if (scrollModeRef.current === "prepend" && scrollSnapshotRef.current) {
+      const { scrollHeight, scrollTop } = scrollSnapshotRef.current;
+      container.scrollTop = container.scrollHeight - scrollHeight + scrollTop;
+      scrollSnapshotRef.current = null;
+      scrollModeRef.current = "none";
+      return;
+    }
+
+    if (scrollModeRef.current === "initial") {
+      container.scrollTop = container.scrollHeight;
+      scrollModeRef.current = "none";
+      return;
+    }
+
+    if (scrollModeRef.current === "append") {
+      bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+      scrollModeRef.current = "none";
+    }
   }, [messages]);
 
   const dateAndTime = (date) => {
@@ -732,142 +1280,264 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
     );
   };
 
+  const isOnline = onlineUsers?.some(
+    (user) => user?.userId === currentChat?.username
+  );
+
+  const handleOpenDetails = () => {
+    if (currentChat?.isGroupChat) {
+      setOpenGroupDetails((prev) => !prev);
+    } else if (!currentChat?.isChannel) {
+      setOpenContactDetails((prev) => !prev);
+    }
+  };
+
   return (
     <>
       {currentChat && (
-        <div className={`relative flex flex-col xs:w-screen sm:w-[94%] xs:h-[101.5vh] xsm:h-[101vh] sm:h-[100vh] md:w-[100vw] md:ml-[2.8rem] lg:ml-14 xs:ml-8 sm:ml-6 pt-16 bg-chat-bg-2`}>
-          <div className="flex items-center justify-between bg-[#2f3947] xs:p-2 md:p-4 border-b border-gray-300 xs:w-auto">
-            <div className="flex items-center gap-4 xs:ml-10 md:ml-0">
-              {currentChat.isGroupChat ? (
-                currentChat?.profilePic ? (
-                  <img
-                    src={currentChat.profilePic}
-                    alt="Group Profile"
-                    className="w-10 h-10 rounded-full cursor-pointer"
-                    onClick={() => setOpenGroupDetails(!openGroupDetails)}
-                  />
-                ) : (
-                  <div>
-                    <CgProfile
-                      size={"2rem"}
-                      className="text-white cursor-pointer"
-                      onClick={() => setOpenGroupDetails(true)}
-                    />
-                  </div>
-                )
-              ) : currentChat.isChannel ? (
-                currentChat?.channelPic ? (
-                  <img
-                    src={currentChat.channelPic}
-                    alt="Channel Profile"
-                    className="w-10 h-10 rounded-full cursor-pointer"
-                  />
-                ) : (
-
-                  <HiOutlineHashtag size={"2rem"} className="text-white cursor-pointer" />
-
-                )
-              ) : currentChat?.profilePicture ? (
-                <img
-                  src={currentChat.profilePicture}
-                  alt="Contact Profile"
-                  className="w-10 h-10 rounded-full cursor-pointer"
-                  onClick={() => setOpenContactDetails(!OpenContactDetails)}
-                />
-              ) : (
-                <CgProfile
-                  size={"2rem"}
-                  className="text-white cursor-pointer"
-                  onClick={() => setOpenContactDetails(true)}
+        <div className="flex flex-1 min-h-0 overflow-hidden bg-rq-panel">
+        <div className="relative flex flex-1 flex-col min-w-0 min-h-0 bg-rq-panel">
+          <div className="h-16 px-5 flex items-center justify-between bg-rq-panel border-b border-rq-line shrink-0">
+            <div className="flex items-center gap-3 min-w-0">
+              {onOpenSidebar && (
+                <IconButton
+                  icon={Menu}
+                  label="Open sidebar"
+                  onClick={onOpenSidebar}
+                  className="md:hidden -ml-2"
                 />
               )}
+              {currentChat.isGroupChat ? (
+                <button
+                  type="button"
+                  onClick={() => setOpenGroupDetails(!openGroupDetails)}
+                  className="h-9 w-9 shrink-0 rounded-lg bg-rq-elevated border border-rq-line flex items-center justify-center text-rq-muted hover:text-rq-text transition"
+                  aria-label="Group details"
+                >
+                  <Users size={18} />
+                </button>
+              ) : currentChat.isChannel ? (
+                <div className="h-9 w-9 shrink-0 rounded-lg bg-rq-elevated border border-rq-line flex items-center justify-center text-rq-muted">
+                  <Hash size={18} />
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setOpenContactDetails(!OpenContactDetails)}
+                  className="shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rq-accent"
+                  aria-label="Contact details"
+                >
+                  <Avatar
+                    src={currentChat?.profilePicture}
+                    name={currentChat?.username || ""}
+                    size={36}
+                    online={Boolean(isOnline)}
+                  />
+                </button>
+              )}
 
-              <div>
-                <h2 className="text-2xl font-semibold text-gray-50">
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-rq-text truncate">
                   {currentChat.isGroupChat
                     ? currentChat.chatName
-                    : currentChat.username ? currentChat.username : currentChat.name}
+                    : currentChat.username
+                    ? currentChat.username
+                    : currentChat.name}
                 </h2>
-                <div className="text-xs italic">
-                  {currentChat.isGroupChat ? null : onlineUsers?.some(
-                    (user) => user?.userId === currentChat.username
-                  ) ? (
-                    <p className="text-green-400">online</p>
-                  ) : (
-                    <p className="text-gray-300">offline</p>
-                  )}
-                </div>
+                <p className="text-xs text-rq-muted truncate">
+                  {currentChat.isGroupChat
+                    ? `${currentChat.users?.length || users?.length || 0} members`
+                    : currentChat.isChannel
+                    ? currentChat.description ||
+                      `${currentChat.privacy || "channel"} · ${
+                        currentChat.participants?.length || 0
+                      } participants`
+                    : isOnline
+                    ? "Online"
+                    : "Offline"}
+                </p>
               </div>
             </div>
-            <div className="flex flex-row gap-5">
+            <div className="flex items-center gap-1 shrink-0">
+              <IconButton
+                icon={RefreshCw}
+                label="Refresh messages"
+                onClick={handleRefreshMessages}
+                disabled={isRefreshing || isInitialLoading}
+                className={isRefreshing ? "animate-spin text-rq-accent" : ""}
+              />
               <VoiceCall
-                setMessages={setMessages}
-                socket={socket}
-                userDetails={userDetails}
                 currentChat={currentChat}
-                setArrivalMessage={setArrivalMessage}
+                onStartVoiceCall={onStartVoiceCall}
               />
               <VideoCall
-                setMessages={setMessages}
-                socket={socket}
-                userDetails={userDetails}
                 currentChat={currentChat}
-                setArrivalMessage={setArrivalMessage}
+                onStartVideoCall={onStartVideoCall}
               />
-              {/* <Logout /> */}
+              {!currentChat.isChannel && (
+                <IconButton
+                  icon={Info}
+                  label="Details"
+                  onClick={handleOpenDetails}
+                />
+              )}
             </div>
           </div>
-          <div className="flex-auto overflow-y-auto px-2 relative xs:z-10 xs:ml-11 md:ml-0 hide-scrollbar">
+          <div
+            ref={messagesContainerRef}
+            onScroll={handleMessagesScroll}
+            className="flex-1 overflow-y-auto rq-scroll px-5 py-4 bg-rq-panel"
+          >
+            {isLoadingOlder && (
+              <div className="flex items-center justify-center gap-2 py-2 text-xs text-rq-muted">
+                <Spinner size={14} />
+                <span>Loading older messages...</span>
+              </div>
+            )}
+            {!isInitialLoading && hasMore && !isLoadingOlder && (
+              <div className="flex justify-center pb-2">
+                <button
+                  type="button"
+                  onClick={loadOlderMessages}
+                  className="text-xs text-rq-accent hover:underline px-3 py-1 rounded-full bg-rq-elevated border border-rq-line transition"
+                >
+                  Load older messages
+                </button>
+              </div>
+            )}
             {messages.length === 0 && userInChat?.status === "left" && (
-              <div className="text-center text-gray-500 mt-4">
+              <div className="text-center text-xs text-rq-muted mb-4">
                 You have left the group. You can only view previous messages.
               </div>
             )}
-            {messages.map((message, index) => {
-              const previousMessage = messages[index - 1];
-              const showDateTag =
-                !previousMessage ||
-                isDifferentDay(message.date, previousMessage.date);
-              if (
-                userInChat?.status === "left" &&
-                new Date(message.date) > new Date(userInChat?.leftAt)
-              ) {
-                return null;
-              }
+            {isInitialLoading && messages.length === 0 ? (
+              <MessageListSkeleton count={6} />
+            ) : messages.length === 0 ? (
+              <EmptyState
+                icon={MessageSquare}
+                title="No messages yet"
+                hint="Say hello"
+              />
+            ) : (
+              (() => {
+                const isDm = !currentChat?.isGroupChat && !currentChat?.isChannel;
+                let lastReadId = null;
+                if (isDm) {
+                  for (let i = messages.length - 1; i >= 0; i--) {
+                    const m = messages[i];
+                    if (m?.fromSelf && m?.readAt) {
+                      lastReadId = String(m.id || m.Id || "");
+                      break;
+                    }
+                  }
+                }
+                return messages.map((message, index) => {
+                const previousMessage = messages[index - 1];
+                const showDateTag =
+                  !previousMessage ||
+                  isDifferentDay(message.date, previousMessage.date);
+                if (
+                  userInChat?.status === "left" &&
+                  new Date(message.date) > new Date(userInChat?.leftAt)
+                ) {
+                  return null;
+                }
 
-              return (
-                <div key={message.id} className="mt-3 relative">
-                  {showDateTag && (
-                    <div className="my-4 z-20 w-full flex justify-center">
-                      <div className="flex justify-center items-center text-center self-center md:py-2 xs:pb-1 rounded-md  px-2 text-sm xs:font-normal bg-gray-200 shadow">
-                        <span>{formatDate(message.date)}</span>
-                      </div>
-                    </div>
-                  )}
-                  <div
-                    ref={scrollRef}
-                    key={uuidv4()}
-                    className={`flex ${message.fromSelf ? "justify-end" : "justify-start"
-                      } mb-4`}
-                  >
-                    <div
-                      className={`relative md:max-w-[60%] xs:max-w-[50%] p-2 z-10 ṃd:text-xs xs:text-xs lg:text-xl rounded-2xl shadow-md break-words word-break break-all ${message.fromSelf ?
-                        'bg-white text-gray-700 text-wrap shadow-xl ' : 'bg-gray-700 text-white text-wrap'}`}
-                    >
-                      <p className="font-semibold text-sm mb-1">
-                        {currentChat?.isGroupChat
-                          ? message.fromSelf
-                            ? "You"
-                            : message?.sender?.username || "Unknown"
-                          : null}
-                      </p>
+                const currentSenderKey = message.fromSelf
+                  ? userDetails?.username || "self"
+                  : message?.sender?.username ||
+                    (typeof message?.sender === "string"
+                      ? message.sender
+                      : currentChat?.username || "other");
 
-                      {renderMessageContent(message)}
-                    </div>
+                const prevSenderKey = previousMessage
+                  ? previousMessage.fromSelf
+                    ? userDetails?.username || "self"
+                    : previousMessage?.sender?.username ||
+                      (typeof previousMessage?.sender === "string"
+                        ? previousMessage.sender
+                        : currentChat?.username || "other")
+                  : null;
+
+                const withinFiveMinutes =
+                  previousMessage &&
+                  Math.abs(
+                    new Date(message.date).getTime() -
+                      new Date(previousMessage.date).getTime()
+                  ) <=
+                    5 * 60 * 1000;
+
+                const showHeader =
+                  showDateTag ||
+                  currentSenderKey !== prevSenderKey ||
+                  !withinFiveMinutes;
+
+                const senderName = message.fromSelf
+                  ? userDetails?.username || "You"
+                  : message?.sender?.username ||
+                    (typeof message?.sender === "string"
+                      ? message.sender
+                      : currentChat?.username || "Unknown");
+
+                const isGroupOrChannel = Boolean(
+                  currentChat?.isGroupChat || currentChat?.isChannel
+                );
+
+                const senderAvatar = message.fromSelf
+                  ? userDetails?.profilePicture
+                  : isGroupOrChannel
+                  ? message?.sender?.profilePicture
+                  : currentChat?.profilePicture;
+
+                return (
+                  <div key={getMessageKey(message) || index}>
+                    {showDateTag && (
+                      <DateDivider label={formatDate(message.date)} />
+                    )}
+                    <MessageRow
+                      message={message}
+                      showHeader={showHeader}
+                      senderName={senderName}
+                      senderAvatar={senderAvatar}
+                      formattedTime={dateAndTime(message.date)}
+                      isDm={isDm}
+                      isLastRead={Boolean(
+                        lastReadId &&
+                          String(message.id || message.Id || "") === lastReadId
+                      )}
+                      isSaved={Boolean(
+                        savedMessageIds?.has(
+                          String(message.id || message.Id || message._id || "")
+                        )
+                      )}
+                      isHighlighted={Boolean(
+                        highlightedMessageId &&
+                          highlightedMessageId ===
+                            String(message.id || message.Id || message._id || "")
+                      )}
+                      onOpenThread={(m) => setActiveThreadParent(m)}
+                      onToggleSave={onToggleSave}
+                      onRetrySend={(failedMsg) => {
+                        setMessages((prev) =>
+                          prev.filter((m) => m.tempId !== failedMsg.tempId)
+                        );
+                        handleSendMsg(failedMsg.message);
+                      }}
+                      onCallAgain={
+                        !currentChat?.isGroupChat && !currentChat?.isChannel
+                          ? (callType) =>
+                              callType === "video"
+                                ? onStartVideoCall?.(currentChat)
+                                : onStartVoiceCall?.(currentChat)
+                          : undefined
+                      }
+                    />
                   </div>
-                </div>
-              );
-            })}
+                );
+              });
+              })()
+            )}
+            <div ref={bottomRef} />
           </div>
 
           <ChatInput
@@ -880,9 +1550,38 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
             userDetails={userDetails}
             handleAudioFile={handleAudioFile}
             handleChannelFile={handleChannelFile}
+            isSending={isSending}
+            isUploadingFile={isUploadingFile}
           />
-
-          <ToastContainer />
+        </div>
+        {activeThreadParent && (
+          <ThreadPanel
+            parentMessage={activeThreadParent}
+            currentChat={currentChat}
+            userDetails={userDetails}
+            socket={socket}
+            socketStatus={socketStatus}
+            socketReconnectKey={socketReconnectKey}
+            onClose={() => setActiveThreadParent(null)}
+            onParentUpdated={(parentUpdate) => {
+              const targetId = String(parentUpdate?.parentMessageId || "");
+              if (!targetId) return;
+              setMessages((prev) =>
+                prev.map((m) => {
+                  const mid = String(m.id || m.Id || m._id || "");
+                  if (mid !== targetId) return m;
+                  return {
+                    ...m,
+                    replyCount: Number(parentUpdate.replyCount || 0),
+                    lastReplyAt: parentUpdate.lastReplyAt || m.lastReplyAt || null,
+                    lastReplySenderName:
+                      parentUpdate.lastReplySenderName || m.lastReplySenderName || "",
+                  };
+                })
+              );
+            }}
+          />
+        )}
         </div>
       )}
       {OpenContactDetails && (
@@ -906,5 +1605,3 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
     </>
   );
 }
-
-export default ChatContainer;

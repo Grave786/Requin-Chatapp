@@ -1,5 +1,8 @@
 import React, { useEffect, useState, useRef } from "react";
+import { Upload, X } from "lucide-react";
 import axios from "axios";
+import { host } from "../utilis/APIRoutes";
+import { ModalShell, IconButton } from "./ui";
 
 const ImageUploadCard = ({ userDetails, onImageUploaded, onSave, onClose, note }) => {
   const [image, setImage] = useState(null);
@@ -73,7 +76,7 @@ const ImageUploadCard = ({ userDetails, onImageUploaded, onSave, onClose, note }
     try {
       if (note && note._id) {
         response = await axios.put(
-          `http://localhost:5000/api/notes/editnotes/${userDetails._id}/${note._id}`, // Update endpoint with user and note ID
+          `${host}/api/notes/editnotes/${userDetails._id}/${note._id}`, // Update endpoint with user and note ID
           formData,
           {
             headers: {
@@ -83,7 +86,7 @@ const ImageUploadCard = ({ userDetails, onImageUploaded, onSave, onClose, note }
         );
       } else {
         response = await axios.post(
-          `http://localhost:5000/api/notes/addNoteFiles/${userDetails._id}`,
+          `${host}/api/notes/addNoteFiles/${userDetails._id}`,
           formData,
           {
             headers: {
@@ -107,69 +110,85 @@ const ImageUploadCard = ({ userDetails, onImageUploaded, onSave, onClose, note }
   
 
   return (
-    <div className="max-w-lg mx-auto h-[32rem] lg:w-[40rem] flex flex-col bg-white p-6 md:p-8 rounded-lg shadow-lg">
-      {/* Title Input */}
-      <div className="flex items-center justify-between px-4 py-3 bg-blue-600 text-white rounded-md mb-6">
-        <input
-          type="text"
-          placeholder="Enter a title..."
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          className="w-full bg-transparent outline-none placeholder-gray-200 text-lg font-semibold focus:ring-2 focus:ring-blue-400"
-        />
-      </div>
+    <ModalShell
+      open={true}
+      onClose={onClose}
+      title={note && note._id ? "Update Image Note" : "Upload Image Note"}
+      footer={
+        <div className="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="bg-rq-elevated text-rq-text border border-rq-line rounded-lg px-4 py-2 text-sm font-medium hover:bg-rq-hover transition"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={handleSubmit}
+            className="bg-rq-accent text-white rounded-lg px-4 py-2 text-sm font-medium hover:opacity-90 transition"
+          >
+            Submit Note
+          </button>
+        </div>
+      }
+    >
+      <div className="space-y-4">
+        <div>
+          <label className="block text-sm text-rq-muted mb-1">Title</label>
+          <input
+            type="text"
+            placeholder="Enter a title..."
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            className="h-10 w-full rounded-lg bg-rq-elevated border border-rq-line px-3 text-sm text-rq-text placeholder:text-rq-faint focus:border-rq-accent focus:outline-none"
+          />
+        </div>
 
-      {/* Drag and Drop Area */}
-      <div
-        className={`relative flex items-center justify-center border-2 transition-all ${
-          isDragging
-            ? "border-blue-500 bg-blue-50"
-            : "border-dashed border-gray-300"
-        } rounded-lg w-full h-80 mb-8 cursor-pointer hover:border-blue-400 hover:bg-blue-50`}
-        onDrop={handleDrop}
-        onDragOver={handleDragOver}
-        onDragLeave={handleDragLeave}
-      >
-        {previewUrl ? (
-          <div className="relative w-full h-full">
-            <img
-              src={previewUrl}
-              alt="Uploaded Preview"
-              className="w-full h-full object-cover rounded-lg"
-            />
-            <button
-              onClick={handleRemoveImage}
-              className="absolute top-2 right-2 bg-gray-800 text-white p-2 rounded-full"
-            >
-              X
-            </button>
-          </div>
-        ) : (
-          <div className="text-center text-gray-500">
-            <p className="text-sm font-semibold">Drag and Drop File Here</p>
-            <p className="text-xs text-gray-400">or</p>
-            <label className="text-blue-500 underline cursor-pointer">
-              Choose a File
-              <input
-                ref={fileInputRef}  
-                type="file"
-                className="hidden"
-                accept="image/*"
-                onChange={handleImageUpload}
+        <div
+          className={`relative flex items-center justify-center border-2 border-dashed rounded-xl w-full h-64 transition cursor-pointer ${
+            isDragging
+              ? "border-rq-accent bg-rq-accent-soft"
+              : "border-rq-line bg-rq-elevated hover:border-rq-accent"
+          }`}
+          onDrop={handleDrop}
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
+        >
+          {previewUrl ? (
+            <div className="relative w-full h-full p-2">
+              <img
+                src={previewUrl}
+                alt="Uploaded Preview"
+                className="w-full h-full object-cover rounded-lg"
               />
-            </label>
-          </div>
-        )}
+              <IconButton
+                icon={X}
+                label="Remove image"
+                onClick={handleRemoveImage}
+                className="absolute top-3 right-3 bg-rq-panel border border-rq-line"
+                size={16}
+              />
+            </div>
+          ) : (
+            <div className="text-center text-rq-muted space-y-2">
+              <Upload size={24} className="mx-auto text-rq-faint" />
+              <p className="text-sm font-medium text-rq-text">Drag and drop image here</p>
+              <label className="inline-block text-xs font-medium text-rq-accent hover:underline cursor-pointer">
+                Choose a File
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  className="hidden"
+                  accept="image/*"
+                  onChange={handleImageUpload}
+                />
+              </label>
+            </div>
+          )}
+        </div>
       </div>
-
-      {/* Submit Button */}
-      <button
-        onClick={handleSubmit}
-        className="w-full bg-blue-600 text-white py-3 rounded-lg hover:bg-blue-700 transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-blue-400"
-      >
-        Submit Note
-      </button>
-    </div>
+    </ModalShell>
   );
 };
 

@@ -1,7 +1,11 @@
 import React, { useState } from "react";
+import { Upload } from "lucide-react";
 import axios from "axios";
+import { host } from "../utilis/APIRoutes";
+import { ModalShell } from "./ui";
 
-const NotePdfUpload = ({ userDetails, onPdfUploaded,onSave,onclose}) => {
+const NotePdfUpload = ({ userDetails, onPdfUploaded, onSave, onClose, onclose }) => {
+  const handleClose = onClose || onclose;
   const [file, setFile] = useState(null); // State for uploaded file (image or PDF)
   const [isDragging, setIsDragging] = useState(false); // State for drag-over effect
   const [title, setTitle] = useState("");
@@ -44,7 +48,7 @@ const NotePdfUpload = ({ userDetails, onPdfUploaded,onSave,onclose}) => {
     formData.append("title", title); 
     try {
       const response = await axios.post(
-        `http://localhost:5000/api/notes/addNoteFiles/${userDetails._id}`, // API endpoint
+        `${host}/api/notes/addNoteFiles/${userDetails._id}`, // API endpoint
         formData,
         {
           headers: {
@@ -58,7 +62,7 @@ const NotePdfUpload = ({ userDetails, onPdfUploaded,onSave,onclose}) => {
       onPdfUploaded(response.data.data.image); // Pass the image URL
       setFile(null);
       onSave() // Reset the file state after upload
-      onclose()
+      handleClose?.()
     } catch (error) {
       console.error("Error adding note:", error);
       alert("Error adding note. Please try again.");
@@ -66,66 +70,86 @@ const NotePdfUpload = ({ userDetails, onPdfUploaded,onSave,onclose}) => {
   };
 
   return (
-    <div className="h-screen bg-[#e7efdb] flex flex-col">
-      <div className="flex items-center justify-between px-4 py-2 bg-[#2f3e46] text-white">
-        <input
-          type="text"
-          placeholder="Title"
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          className="flex-grow bg-transparent outline-none text-gray-200 placeholder-gray-400 text-lg"
-        />
-      </div>
-      <div
-        className={`w-full h-48 rounded-lg flex items-center justify-center relative ${
-          isDragging ? "border-blue-500 bg-blue-100" : "border-dashed border-gray-400"
-        }`}
-        onDrop={handleDrop}
-        onDragOver={handleDragOver}
-        onDragLeave={handleDragLeave}
-      >
-        {file ? (
-          <div className="absolute inset-0">
-            {file.type.endsWith("pdf") ? (
-              <iframe
-                src={URL.createObjectURL(file)}
-                title="PDF Preview"
-                className="w-full h-full rounded-lg"
-                frameBorder="0"
-              />
-            ) : (
-              <img
-                src={URL.createObjectURL(file)} // Use createObjectURL for images
-                alt="Uploaded File"
-                className="w-full h-full object-cover rounded-lg"
-              />
-            )}
-          </div>
-        ) : (
-          <div className="text-center">
-            <p className="text-gray-600">Drag and Drop File</p>
-            <p className="text-gray-400">or</p>
-            <label className="cursor-pointer text-blue-500 underline">
-              Choose a File to Upload
-              <input
-                type="file"
-                className="hidden"
-                accept="image/*,application/pdf" // Accept both images and PDFs
-                onChange={handleFileUpload}
-              />
-            </label>
-          </div>
-        )}
-      </div>
-      <div className="flex items-center justify-end px-4 py-2 bg-[#dde7cf] text-gray-700 border-t">
-        <button
-          className="bg-green-500 text-white px-4 py-2 rounded hover:bg-green-600 transition"
-          onClick={handleSubmit}
+    <ModalShell
+      open={true}
+      onClose={handleClose}
+      title="Attach File Note"
+      footer={
+        <div className="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={handleClose}
+            className="bg-rq-elevated text-rq-text border border-rq-line rounded-lg px-4 py-2 text-sm font-medium hover:bg-rq-hover transition"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={handleSubmit}
+            className="bg-rq-accent text-white rounded-lg px-4 py-2 text-sm font-medium hover:opacity-90 transition"
+          >
+            Save Note
+          </button>
+        </div>
+      }
+    >
+      <div className="space-y-4">
+        <div>
+          <label className="block text-sm text-rq-muted mb-1">Title</label>
+          <input
+            type="text"
+            placeholder="Title"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            className="h-10 w-full rounded-lg bg-rq-elevated border border-rq-line px-3 text-sm text-rq-text placeholder:text-rq-faint focus:border-rq-accent focus:outline-none"
+          />
+        </div>
+
+        <div
+          className={`w-full h-60 rounded-xl border-2 border-dashed flex items-center justify-center relative transition ${
+            isDragging
+              ? "border-rq-accent bg-rq-accent-soft"
+              : "border-rq-line bg-rq-elevated hover:border-rq-accent"
+          }`}
+          onDrop={handleDrop}
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
         >
-          Save Note
-        </button>
+          {file ? (
+            <div className="absolute inset-2">
+              {file.type.endsWith("pdf") ? (
+                <iframe
+                  src={URL.createObjectURL(file)}
+                  title="PDF Preview"
+                  className="w-full h-full rounded-lg"
+                  frameBorder="0"
+                />
+              ) : (
+                <img
+                  src={URL.createObjectURL(file)}
+                  alt="Uploaded File"
+                  className="w-full h-full object-cover rounded-lg"
+                />
+              )}
+            </div>
+          ) : (
+            <div className="text-center space-y-2 text-rq-muted">
+              <Upload size={24} className="mx-auto text-rq-faint" />
+              <p className="text-sm font-medium text-rq-text">Drag and drop file here</p>
+              <label className="inline-block cursor-pointer text-xs font-medium text-rq-accent hover:underline">
+                Choose a File to Upload
+                <input
+                  type="file"
+                  className="hidden"
+                  accept="image/*,application/pdf"
+                  onChange={handleFileUpload}
+                />
+              </label>
+            </div>
+          )}
+        </div>
       </div>
-    </div>
+    </ModalShell>
   );
 };
 

@@ -4,7 +4,8 @@
   "main": "index.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
-    "start": "nodemon index.js"
+    "start": "nodemon index.js",
+    "dev": "nodemon index.js"
   },
   "author": "",
   "license": "ISC",
@@ -27,6 +28,7 @@
     "socket.io": "^4.8.1",
     "util": "^0.12.5",
     "uuid": "^11.0.3",
+    "web-push": "^4.0.0",
     "webrtc": "^1.14.1"
   },
   "description": ""

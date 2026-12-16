@@ -1,9 +1,9 @@
 import React, { useState } from "react";
-import { Modal, Button, Input, Form, Tag, Checkbox, message, Spin } from "antd";
+import { Form, message } from "antd";
+import { Users, Check, X } from "lucide-react";
 import axios from "axios";
-import { Tooltip as ReactTooltip } from "react-tooltip";
-import { FaUsers } from "react-icons/fa6";
-import "tailwindcss/tailwind.css";
+import { host } from "../utilis/APIRoutes";
+import { ModalShell, Avatar, Spinner, EmptyState } from "./ui";
 
 const GroupChatModal = ({ userDetails }) => {
   const [isModalVisible, setIsModalVisible] = useState(false);
@@ -33,7 +33,7 @@ const GroupChatModal = ({ userDetails }) => {
         groupAdmin: userDetails._id,
       };
 
-      const { data } = await axios.post("http://localhost:5000/api/chat/create",
+      const { data } = await axios.post(`${host}/api/chat/create`,
         requestBody
       );
 
@@ -73,7 +73,7 @@ const GroupChatModal = ({ userDetails }) => {
     try {
       setLoading(true);
       const { data } = await axios.get(
-        `http://localhost:5000/api/auth/getUsers?search=${query}`
+        `${host}/api/auth/getUsers?search=${query}`
       );
       setSearchResult(data.filter((item) => item._id !== userDetails._id));
       setLoading(false);
@@ -103,48 +103,40 @@ const GroupChatModal = ({ userDetails }) => {
   };
 
   return (
-    <div className="cursor-pointer flex flex-col gap-25">
-      <div className="cursor-pointer flex flex-col gap-1">
-        <button className="text-black ml-2"
-          onClick={showModal}
-          data-tooltip-id="groupChatTooltip"
-          data-tooltip-content="Create Groups"
-        >
-          <FaUsers fontSize="30px" className="cursor-pointer" />
-        </button>
-        <span className='text-black cursor-pointer self-center text-sm text-shadow-sm'>
-          Groups
-        </span>
-      </div>
+    <div>
+      <button
+        type="button"
+        onClick={showModal}
+        title="Create Group"
+        className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium bg-rq-elevated border border-rq-line text-rq-text hover:bg-rq-hover transition"
+      >
+        <Users size={14} />
+        <span>New</span>
+      </button>
 
-      <ReactTooltip id="groupChatTooltip" place="top" effect="solid" />
-
-      <Modal
-        title={
-          <span className="text-xl font-semibold">Create a Group Chat</span>
+      <ModalShell
+        open={isModalVisible}
+        onClose={handleCancel}
+        title="Create a Group Chat"
+        footer={
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={handleCancel}
+              className="bg-rq-elevated text-rq-text border border-rq-line rounded-lg px-4 py-2 text-sm font-medium hover:bg-rq-hover transition"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleOk}
+              disabled={loading}
+              className="inline-flex items-center gap-2 bg-rq-accent text-white rounded-lg px-4 py-2 text-sm font-medium disabled:opacity-50 transition"
+            >
+              {loading ? <Spinner size={16} /> : "Create Group"}
+            </button>
+          </div>
         }
-        visible={isModalVisible}
-        onOk={handleOk}
-        onCancel={handleCancel}
-        okText="Create"
-        cancelText="Cancel"
-        className="bg-opacity-0 backdrop-blur-lg bg-white rounded-lg"
-        footer={[
-          <Button
-            key="cancel"
-            onClick={handleCancel}
-            className="bg-gray-300 text-gray-700 rounded-lg px-5 py-2 hover:bg-gray-400 focus:outline-none text-lg"
-          >
-            Cancel
-          </Button>,
-          <Button
-            key="create"
-            onClick={handleOk}
-            className="bg-green-500 text-white rounded-lg px-5 py-2 hover:bg-green-600 focus:outline-none focus:ring-2 focus:ring-green-500 focus:ring-offset-2 text-lg"
-          >
-            {loading ? <Spin size="small" /> : "Create Group"}
-          </Button>,
-        ]}
       >
         <Form
           form={form}
@@ -156,66 +148,84 @@ const GroupChatModal = ({ userDetails }) => {
           }}
         >
           <Form.Item
-            label="Group Name"
+            label={<span className="block text-sm text-rq-muted mb-1">Group Name</span>}
             name="chatName"
             rules={[{ required: true, message: "Please input the group name!" }]}
           >
-            <Input
+            <input
+              type="text"
               placeholder="Group Name"
               onChange={(e) => setGroupChatName(e.target.value)}
-              className="bg-gray-600 text-white rounded-md p-3 focus:outline-none focus:ring-2 focus:ring-green-500 focus:text-black placeholder-gray-300"
+              className="h-10 w-full rounded-lg bg-rq-elevated border border-rq-line px-3 text-sm text-rq-text placeholder:text-rq-faint focus:border-rq-accent focus:outline-none"
             />
           </Form.Item>
 
-
           <Form.Item
-            label={<span className="text-lg font-semibold">Participants</span>}
+            label={<span className="block text-sm text-rq-muted mb-1">Participants</span>}
             name="users"
             rules={[{ required: true, message: "Please add participants!" }]}
           >
-            <Input
+            <input
+              type="text"
               placeholder="Search and add participants"
               onChange={(e) => handleSearch(e.target.value)}
-              className="bg-gray-600 text-black rounded-md p-3 focus:outline-none  focus:ring-2 focus:ring-green-500 text-lg placeholder-gray-300"
+              className="h-10 w-full rounded-lg bg-rq-elevated border border-rq-line px-3 text-sm text-rq-text placeholder:text-rq-faint focus:border-rq-accent focus:outline-none"
             />
           </Form.Item>
 
-          {/* Display selected users as tags */}
-          <div style={{ marginBottom: "1rem" }}>
-            {selectUsers.map((user) => (
-              <Tag
-                key={user._id}
-                closable
-                onClose={() => handleRemoveUser(user)}
-                className="bg-gray-800 text-white m-1 text-lg"
-              >
-                {user.username}
-              </Tag>
-            ))}
-          </div>
+          {selectUsers.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 mb-3">
+              {selectUsers.map((user) => (
+                <span
+                  key={user._id}
+                  className="inline-flex items-center gap-1.5 bg-rq-accent-soft text-rq-accent rounded-full px-2.5 py-1 text-xs font-medium"
+                >
+                  <span>{user.username}</span>
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveUser(user)}
+                    aria-label={`Remove ${user.username}`}
+                    className="hover:opacity-75"
+                  >
+                    <X size={12} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
 
           {loading ? (
-            <div>Loading...</div>
+            <div className="flex justify-center py-4">
+              <Spinner />
+            </div>
+          ) : searchResult?.length === 0 && search ? (
+            <EmptyState icon={Users} title="No users found" />
           ) : (
-            searchResult?.map((user) => (
-              <div
-                key={user._id}
-                className={`flex justify-between items-center bg-white bg-opacity-10 p-3 rounded-lg hover:bg-opacity-20 transition ease-in-out duration-300 ${selectUsers.some((u) => u._id === user._id)
-                    ? "bg-opacity-20"
-                    : ""
-                  }`}
-              >
-                <span className="text-black text-lg">{user.username}</span>
-                <Checkbox
-                  checked={selectUsers.some((u) => u._id === user._id)}
-                  onChange={(e) => handleSelectUser(user, e.target.checked)}
-                  className="text-green-500"
-                />
-              </div>
-            ))
+            <div className="space-y-1 max-h-56 overflow-y-auto rq-scroll">
+              {searchResult?.map((user) => {
+                const isSelected = selectUsers.some((u) => u._id === user._id);
+                return (
+                  <div
+                    key={user._id}
+                    onClick={() => handleSelectUser(user, !isSelected)}
+                    className={`flex items-center justify-between px-3 py-2 rounded-lg cursor-pointer transition ${
+                      isSelected
+                        ? "bg-rq-accent-soft text-rq-text"
+                        : "hover:bg-rq-hover text-rq-text"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Avatar src={user.profilePicture} name={user.username} size={30} />
+                      <span className="text-sm truncate">{user.username}</span>
+                    </div>
+                    {isSelected && <Check size={16} className="text-rq-accent shrink-0" />}
+                  </div>
+                );
+              })}
+            </div>
           )}
         </Form>
-      </Modal>
+      </ModalShell>
     </div>
   );
 };

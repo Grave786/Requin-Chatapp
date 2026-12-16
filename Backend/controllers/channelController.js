@@ -1,5 +1,10 @@
 const Channel = require("../models/ChannelModel");
-const User = require("../models/userModel");
+const {
+  findHrmsUserById,
+  findHrmsUsersByIds,
+  hydrateDocsWithHrmsUsers,
+  assertUsersInOrg,
+} = require("../utils/hrmsIdentityResolver");
 
 const addChannel = async (req, res) => {
   try {
@@ -15,7 +20,7 @@ const addChannel = async (req, res) => {
     // }
 
     // Check if the creator exists
-    const userExists = await User.findById(createdBy);
+    const userExists = await findHrmsUserById(createdBy);
     if (!userExists) {
       return res.status(404).json({
         success: false,
@@ -25,15 +30,25 @@ const addChannel = async (req, res) => {
 
     const isAdmin = userExists.role === "admin";
 
-    // Validate participants
-    const validParticipants = await User.find({
-      _id: { $in: participants },
-    });
+    // Validate participants & organization boundary
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+    const orgCheck = await assertUsersInOrg(
+      participants,
+      req.identity?.orgId || userExists.orgId || "",
+      isGlobalSuper
+    );
+    const participantMap = orgCheck.userMap;
 
-    if (validParticipants.length !== participants.length) {
+    if (participantMap.size !== participants.length) {
       return res.status(400).json({
         success: false,
         message: "One or more participant IDs are invalid",
+      });
+    }
+    if (!orgCheck.ok) {
+      return res.status(403).json({
+        success: false,
+        message: "Cross-organization channel participants are not allowed",
       });
     }
 
@@ -97,7 +112,7 @@ if (privacy === 'public' && !isAdmin) {
 const approveChannel = async (req, res) => {
   try {
     const { channelId, adminId } = req.params;
-    const adminUser = await User.findById(adminId);
+    const adminUser = await findHrmsUserById(adminId);
     if (!adminUser || adminUser.role !== "admin") {
       return res.status(403).json({
         success: false,
@@ -149,7 +164,12 @@ const approveChannel = async (req, res) => {
 
 const getAllChannels = async (req, res) => {
   try {
-    const { userId, role } = req.query;
+    const userId = req.identity?.subjectId || req.query.userId;
+    const role = req.identity
+      ? req.identity.role === "admin" || req.identity.role === "super_admin"
+        ? "admin"
+        : "user"
+      : req.query.role;
     let filter = {};
 
     if (role === "admin") {
@@ -192,10 +212,22 @@ const getAllChannels = async (req, res) => {
     }
 
      // Make sure the filter includes only channels that are marked as valid
-    const channels = await Channel.find(filter).populate(
-      "createdBy participants.user",
-      "username email"
-    ).select(["name", "description", "status", "privacy", "createdBy", "participants", "approvedBy","isChannel"]).lean();
+    const rawChannels = await Channel.find(filter)
+      .sort({ createdAt: -1 })
+      .select(["name", "description", "status", "privacy", "createdBy", "participants", "approvedBy", "isChannel", "createdAt"])
+      .lean();
+    let channels = await hydrateDocsWithHrmsUsers(rawChannels, [
+      "createdBy",
+      "participants.user",
+    ]);
+
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+    const orgId = req.identity?.orgId || "";
+    if (!isGlobalSuper && orgId) {
+      channels = channels.filter(
+        (ch) => !ch.createdBy?.orgId || ch.createdBy.orgId === orgId
+      );
+    }
     
     return res.status(200).json({
       success: true,
@@ -212,7 +244,7 @@ const getAllChannels = async (req, res) => {
 const rejectChannel = async (req, res) => {
   try {
     const { channelId, adminId } = req.params;
-    const adminUser = await User.findById(adminId);
+    const adminUser = await findHrmsUserById(adminId);
 
     if (!adminUser || adminUser.role !== "admin") {
       return res.status(403).json({ success: false, message: "Only admins can reject channels" });

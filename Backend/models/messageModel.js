@@ -32,7 +32,48 @@ const MessageSchema = mongoose.Schema(
     channels:{
      type: mongoose.Schema.Types.ObjectId,
      ref:"Channel"
-    }
+    },
+    deliveredAt: {
+      type: Date,
+      default: null,
+    },
+    readAt: {
+      type: Date,
+      default: null,
+    },
+    messageType: {
+      type: String,
+      default: "text",
+    },
+    call: {
+      type: Object,
+      default: null,
+    },
+    parentMessageId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Messages",
+      default: null,
+    },
+    replyCount: {
+      type: Number,
+      default: 0,
+    },
+    lastReplyAt: {
+      type: Date,
+      default: null,
+    },
+    lastReplySenderName: {
+      type: String,
+      default: "",
+    },
+    isDeleted: {
+      type: Boolean,
+      default: false,
+    },
+    editedAt: {
+      type: Date,
+      default: null,
+    },
     
   },
   {
@@ -40,5 +81,16 @@ const MessageSchema = mongoose.Schema(
   }
 );
 
-module.exports = mongoose.model("Messages", MessageSchema);
+const { getChatDB } = require("../config/db");
+MessageSchema.index({ users: 1, createdAt: -1 });
+MessageSchema.index({ chat: 1, createdAt: -1 });
+MessageSchema.index({ channels: 1, createdAt: -1 });
+MessageSchema.index({ sender: 1, createdAt: -1 });
+MessageSchema.index({ parentMessageId: 1, createdAt: 1 });
+MessageSchema.index({ chat: 1, parentMessageId: 1, createdAt: -1 });
+MessageSchema.index({ channels: 1, parentMessageId: 1, createdAt: -1 });
+MessageSchema.index({ users: 1, parentMessageId: 1, createdAt: -1 });
+const chatDB = getChatDB();
+
+module.exports = chatDB.models.Messages || chatDB.model("Messages", MessageSchema);
 
