@@ -5,7 +5,7 @@ import { ArrowLeft, Users, UserPlus, History, LogOut } from 'lucide-react';
 import { logoutRoute } from '../utilis/APIRoutes';
 import ErrorRoute from './ErrorRoute';
 import { fetchingCurrentUserDetails } from '../utilis/APIRoutes';
-import { getStoredUser } from '../utilis/authStorage';
+import { getStoredUser, clearAuthSession } from '../utilis/authStorage';
 import GetAllUsers from '../pages/GetAllUsers';
 import Register from "../pages/Register";
 import ChatHistory from './ChatHistory';
@@ -74,15 +74,18 @@ const Admin = () => {
   }
 
   const handleLogout = async () => {
-    const id = await JSON.parse(
-      localStorage.getItem("chat-app-user")
-    )._id;
-    const data = await axios.get(`${logoutRoute}/${id}`);
-    if (data.status === 200) {
-      localStorage.clear();
+    try {
+      const stored = getStoredUser();
+      const parsed = stored ? JSON.parse(stored) : null;
+      const id = parsed?._id || parsed;
+      if (id) {
+        await axios.get(`${logoutRoute}/${id}`).catch(() => {});
+      }
+    } finally {
+      clearAuthSession();
       navigate("/login");
     }
-  }
+  };
   if (loading) {
     return (
       <div className="rq-app flex min-h-screen items-center justify-center gap-3">

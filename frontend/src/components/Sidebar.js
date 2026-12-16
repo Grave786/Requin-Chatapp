@@ -1,12 +1,13 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, Suspense, lazy } from 'react';
 import { MessageSquareText, Bookmark, StickyNote, FolderOpen, Shield } from "lucide-react";
 import Logout from './Logout';
 import { useNavigate } from 'react-router-dom';
-import SharedFiles from './SharedFiles';
 import { Avatar, SidebarItem } from './ui';
-import ProfilePanel from './profile/ProfilePanel';
 import { loadStatus, PRESENCE_OPTIONS } from '../utilis/userStatus';
 import { cleanValue, prettyRole, fullName, jobRole } from '../utilis/format';
+
+const SharedFiles = lazy(() => import('./SharedFiles'));
+const ProfilePanel = lazy(() => import('./profile/ProfilePanel'));
 
 const Sidebar = ({ showChannel, setShowChat, setShowChannel, showChat, showNote, setShowNote, extraView, setExtraView, currentUser, contacts, userDetails, handleCloseChatContainer, groupChats, handleCloseChannelContainer, handleCloseNoteContainer, handleShowNote }) => {
 
@@ -88,7 +89,9 @@ const Sidebar = ({ showChannel, setShowChat, setShowChannel, showChat, showNote,
           <FolderOpen size={16} className='shrink-0' />
           <span className='text-sm flex-1 truncate'>Files</span>
           <div className='rq-files-trigger'>
-            <SharedFiles currentUser={currentUser} userDetails={userDetails} contacts={contacts} />
+            <Suspense fallback={null}>
+              <SharedFiles currentUser={currentUser} userDetails={userDetails} contacts={contacts} />
+            </Suspense>
           </div>
         </div>
         {role === "admin" && (
@@ -128,13 +131,17 @@ const Sidebar = ({ showChannel, setShowChat, setShowChannel, showChat, showNote,
         </div>
       </div>
 
-      <ProfilePanel
-        open={profileOpen}
-        onClose={() => setProfileOpen(false)}
-        user={userDetails}
-      />
+      {profileOpen && (
+        <Suspense fallback={null}>
+          <ProfilePanel
+            open={profileOpen}
+            onClose={() => setProfileOpen(false)}
+            user={userDetails}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };
 
-export default Sidebar;
+export default React.memo(Sidebar);

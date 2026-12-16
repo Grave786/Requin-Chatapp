@@ -14,6 +14,12 @@ const {
   buildNotificationPreview,
   createAndDispatchNotifications,
 } = require("../utils/notificationService");
+const {
+  validateUploadFile,
+  buildUniqueObjectKey,
+  uploadPrivateObject,
+  signSpacesUrl,
+} = require("../utils/fileUploadGuard");
 
 const s3 = new AWS.S3({
   endpoint: "https://nyc3.digitaloceanspaces.com",
@@ -187,13 +193,23 @@ const createThreadReply = async (req, res) => {
       if (!process.env.AWS_BUCKETNAME) {
         return res.status(500).json({ status: false, msg: "File storage is not configured" });
       }
-      const uploaded = await uploadBufferToSpaces(
-        uploadFile.data,
-        uploadFile.name,
-        ""
-      );
+      const validation = validateUploadFile(uploadFile);
+      if (!validation.ok) {
+        return res.status(400).json({ status: false, msg: validation.error });
+      }
+      const key = buildUniqueObjectKey("threads", validation.cleanName);
+      const uploaded = await uploadPrivateObject({
+        buffer: uploadFile.data,
+        key,
+        contentType: validation.mime,
+        originalName: validation.cleanName,
+      });
       messageText = uploaded.Location;
-      messageDetails = { fileName: uploadFile.name || path.basename(uploaded.Location) };
+      messageDetails = {
+        fileName: validation.cleanName,
+        fileSize: validation.size,
+        mimeType: validation.mime,
+      };
       messageType = "file";
     } else if (rawAudio && typeof rawAudio === "string" && rawAudio.startsWith("data:audio/")) {
       if (!process.env.AWS_BUCKETNAME) {
@@ -203,15 +219,13 @@ const createThreadReply = async (req, res) => {
       const ext = isMp3 ? "mp3" : "webm";
       const base64Data = rawAudio.replace(/^data:audio\/[^;]+(?:;[^;]+)*;base64,/i, "");
       const buffer = Buffer.from(base64Data, "base64");
-      const uploaded = await s3
-        .upload({
-          Bucket: process.env.AWS_BUCKETNAME,
-          Key: `audio/${Date.now()}.${ext}`,
-          Body: buffer,
-          ContentType: isMp3 ? "audio/mpeg" : "audio/webm",
-          ACL: "public-read",
-        })
-        .promise();
+      const key = buildUniqueObjectKey("audio/threads", `voice-reply.${ext}`);
+      const uploaded = await uploadPrivateObject({
+        buffer,
+        key,
+        contentType: isMp3 ? "audio/mpeg" : "audio/webm",
+        originalName: `voice-reply.${ext}`,
+      });
       messageText = uploaded.Location;
       messageDetails = { fileName: `voice-reply.${ext}` };
       messageType = "audio";
@@ -256,6 +270,7 @@ const createThreadReply = async (req, res) => {
     const replyObj = projectThreadMessage(
       {
         ...savedReply.toObject(),
+        message: { text: await signSpacesUrl(messageText) },
         sender: senderUser || { _id: senderId, username: senderUsername },
       },
       req.identity

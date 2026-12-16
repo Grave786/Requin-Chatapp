@@ -96,12 +96,14 @@ const createGroup = async (req, res) => {
 
 const removeParticipant = async (req, res) => {
   try {
-    const { chatId, userId, participantId } = req.body;
+    const { chatId, participantId } = req.body;
+    const actingUserId = String(req.identity?.subjectId || "");
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
 
-    if (!chatId || !userId) {
+    if (!chatId || !actingUserId) {
       return res.status(400).json({
         success: false,
-        message: "Chat ID and User ID are required.",
+        message: "Chat ID is required.",
       });
     }
     const chat = await Chat.findById(chatId);
@@ -112,7 +114,7 @@ const removeParticipant = async (req, res) => {
       });
     }
 
-    if (chat.groupAdmin.toString() !== userId.toString()) {
+    if (chat.groupAdmin?.toString() !== actingUserId && !isGlobalSuper) {
       return res.status(403).json({
         success: false,
         message: "Only the group admin can remove participants.",
@@ -149,10 +151,20 @@ const removeParticipant = async (req, res) => {
 
 const getAllChats = async (req, res, next) => {
   try {
-    const baseFilter = { "users.userId": req.params.id };
+    const actingUserId = String(req.identity?.subjectId || "");
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+    if (!isGlobalSuper && String(req.params.id) !== actingUserId) {
+      return res.status(403).json({ success: false, msg: "Forbidden" });
+    }
+    const targetUserId = isGlobalSuper && req.params.id ? req.params.id : actingUserId;
+    const baseFilter = { "users.userId": targetUserId };
     if (req.query.search && String(req.query.search).trim()) {
+      const escapedSearch = String(req.query.search)
+        .trim()
+        .slice(0, 100)
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       baseFilter.chatName = {
-        $regex: String(req.query.search).trim(),
+        $regex: escapedSearch,
         $options: "i",
       };
     }
@@ -215,32 +227,48 @@ const getAllChats = async (req, res, next) => {
 };
 
 const removeGroup = async (req, res) => {
-  const { chatId, userId } = req.body;
+  const { chatId } = req.body;
+  const actingUserId = String(req.identity?.subjectId || "");
+  const isGlobalSuper = req.identity?.globalRole === "super_admin";
 
   try {
-    const deletedRecord = await DeletedChats.create({
-      chatId: chatId,
-      userId: userId,
-      reason: "User removed from group",
-    });
     const rawUpdatedChat = await Chat.findById(chatId).lean();
 
     if (!rawUpdatedChat) {
       return res
-        .status(400)
+        .status(404)
         .json({ success: false, message: "Chat not found" });
     }
+
+    const isMember = (rawUpdatedChat.users || []).some(
+      (u) => String(u?.userId) === actingUserId
+    );
+    const isAdmin = rawUpdatedChat.groupAdmin?.toString() === actingUserId;
+    if (!isAdmin && !isMember && !isGlobalSuper) {
+      return res.status(403).json({ success: false, message: "Forbidden" });
+    }
+
+    const targetRemoveId =
+      (isAdmin || isGlobalSuper) && req.body?.userId
+        ? String(req.body.userId)
+        : actingUserId;
+
+    const deletedRecord = await DeletedChats.create({
+      chatId: chatId,
+      userId: targetRemoveId,
+      reason: "User removed from group",
+    });
 
     const updatedChat = await hydrateDocsWithHrmsUsers(rawUpdatedChat, [
       "users.userId",
       "groupAdmin",
     ]);
 
-    const isAdminRemoved = updatedChat.groupAdmin?._id?.toString() === userId;
+    const isAdminRemoved = updatedChat.groupAdmin?._id?.toString() === targetRemoveId;
 
     if (isAdminRemoved) {
       const sortedUsers = updatedChat.users
-        .filter((user) => user.userId._id.toString() !== userId)
+        .filter((user) => user.userId._id.toString() !== targetRemoveId)
         .sort((a, b) => a.userId.username.localeCompare(b.userId.username));
       if (sortedUsers.length > 0) {
         await Chat.findByIdAndUpdate(chatId, {
@@ -252,7 +280,7 @@ const removeGroup = async (req, res) => {
     await Chat.findByIdAndUpdate(
       chatId,
       {
-        $pull: { users: { userId: userId } },
+        $pull: { users: { userId: targetRemoveId } },
       },
       { new: true }
     );
@@ -310,18 +338,25 @@ const rename = async (req, res, next) => {
   try {
     const profilePic = req.files;
     const { chatName } = req.body;
+    const actingUserId = String(req.identity?.subjectId || "");
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
 
-    const chat = await Chat.findByIdAndUpdate(
-      req.params.id,
-      { chatName },
-      { new: true }
-    );
-
-    if (!chat) {
+    const existingChat = await Chat.findById(req.params.id);
+    if (!existingChat) {
       return res
-        .status(400)
+        .status(404)
         .json({ success: false, message: "Chat not found" });
     }
+
+    const isMember = (existingChat.users || []).some(
+      (u) => String(u?.userId) === actingUserId && u?.status !== "left"
+    );
+    if (!isMember && !isGlobalSuper) {
+      return res.status(403).json({ success: false, message: "Forbidden" });
+    }
+
+    if (chatName) existingChat.chatName = chatName;
+    const chat = existingChat;
 
     if (profilePic && profilePic.profilePic) {
       const awsuploads = await ReuploadFileOnly(
@@ -345,28 +380,29 @@ const rename = async (req, res, next) => {
 };
 
 const exitGroup = async (req, res) => {
-  const { chatId, userId } = req.body;
+  const { chatId } = req.body;
+  const actingUserId = String(req.identity?.subjectId || "");
 
   try {
     const chat = await Chat.findById(chatId);
 
     if (!chat) {
       return res
-        .status(400)
+        .status(404)
         .json({ success: false, message: "Chat not found" });
     }
     const userIndex = chat.users.findIndex(
-      (user) => user.userId.toString() === userId.toString()
+      (user) => user.userId.toString() === actingUserId
     );
 
     if (userIndex === -1) {
       return res
-        .status(400)
+        .status(403)
         .json({ success: false, message: "User is not part of the group" });
     }
     chat.users[userIndex].status = "left";
     chat.users[userIndex].leftAt = new Date();
-    if (chat.groupAdmin.toString() === userId.toString()) {
+    if (chat.groupAdmin?.toString() === actingUserId) {
       const activeUserIds = chat.users
         .filter((user) => user.status !== "left")
         .map((user) => user.userId);
@@ -396,9 +432,9 @@ const exitGroup = async (req, res) => {
 
 const addMemberToGroup = async (req, res) => {
   try {
-    const { chatId, userIdToAdd, adminId } = req.body;
-
-
+    const { chatId, userIdToAdd } = req.body;
+    const actingUserId = String(req.identity?.subjectId || "");
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
 
     const chat = await Chat.findById(chatId);
     if (!chat) {
@@ -408,8 +444,7 @@ const addMemberToGroup = async (req, res) => {
       });
     }
 
-
-    if (chat.groupAdmin.toString() !== adminId.toString()) {
+    if (chat.groupAdmin?.toString() !== actingUserId && !isGlobalSuper) {
       return res.status(403).json({
         success: false,
         message: "Only the group admin can add members.",
@@ -436,7 +471,6 @@ const addMemberToGroup = async (req, res) => {
         message: "User not found.",
       });
     }
-    const isGlobalSuper = req.identity?.globalRole === "super_admin";
     if (!isGlobalSuper && req.identity?.orgId && userToAdd.orgId && userToAdd.orgId !== req.identity.orgId) {
       return res.status(403).json({
         success: false,

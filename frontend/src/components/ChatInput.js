@@ -1,10 +1,11 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, Suspense, lazy } from "react";
 import { Paperclip, Smile, Mic, Send, FileText, Image } from "lucide-react";
-import EmojiPicker from "emoji-picker-react";
 import { toast } from "react-toastify";
 import ReadableBytes from "../utilis/ReadableBytes";
-import VoiceRecorder from "./VoiceRecorder";
 import { IconButton, Spinner } from "./ui";
+
+const EmojiPicker = lazy(() => import("emoji-picker-react"));
+const VoiceRecorder = lazy(() => import("./VoiceRecorder"));
 
 const ChatInput = ({
   currentChat,
@@ -150,10 +151,12 @@ setModal(false);
     <div className="mx-5 mb-5 rounded-2xl border border-rq-line bg-rq-elevated focus-within:border-rq-accent focus-within:ring-2 focus-within:ring-[#0F766E]/15 dark:focus-within:ring-0 transition relative">
       {showEmojiPicker && (
         <div className="absolute bottom-full left-0 mb-2 z-50 shadow-xl rounded-xl overflow-hidden">
-          <EmojiPicker
-            onEmojiClick={handleEmojiClick}
-            theme={isDark ? "dark" : "light"}
-          />
+          <Suspense fallback={<div className="p-4 bg-rq-elevated"><Spinner size={18} /></div>}>
+            <EmojiPicker
+              onEmojiClick={handleEmojiClick}
+              theme={isDark ? "dark" : "light"}
+            />
+          </Suspense>
         </div>
       )}
 
@@ -274,12 +277,16 @@ setModal(false);
         </div>
       )}
 
-      <VoiceRecorder
-        handleMic={handleMic}
-        closeRecordModel={closeRecordModel}
-        addAudioElement={addAudioElement}
-        audioFile={audioFile}
-      />
+      {handleMic && (
+        <Suspense fallback={null}>
+          <VoiceRecorder
+            handleMic={handleMic}
+            closeRecordModel={closeRecordModel}
+            addAudioElement={addAudioElement}
+            audioFile={audioFile}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

@@ -1,15 +1,18 @@
 const Notes = require("../models/notesModel");
 const { hydrateDocsWithHrmsUsers } = require("../utils/hrmsIdentityResolver");
-const AWS = require("aws-sdk");
-const s3 = new AWS.S3({
-  endpoint: "https://nyc3.digitaloceanspaces.com",
-  region: "us-east-1",
-  accessKeyId: process.env.AWS_ACCESSKEYID,
-  secretAccessKey: process.env.AWS_SECRETACCESSKEY,
-});
+const {
+  validateUploadFile,
+  buildUniqueObjectKey,
+  uploadPrivateObject,
+  signSpacesUrl,
+} = require("../utils/fileUploadGuard");
 
 const addNote = async (req, res, next) => {
   try {
+    const ownerId = String(req.identity?.subjectId || "");
+    if (!ownerId || (req.params.id && String(req.params.id) !== ownerId)) {
+      return res.status(403).json({ success: false, message: "Forbidden" });
+    }
     const uploadFiles = req.files
     const { title, description, tags } = req.body;
 
@@ -18,20 +21,31 @@ const addNote = async (req, res, next) => {
       return res.status(400).json({ error: "All fields are required" });
     }
     let imageUrl = null;
-    if (uploadFiles?.image) { // Check if the image is uploaded
-      const awsUpload = await uploadNoteFileOnly(
-        uploadFiles.image.data,
-        `notes/${Date.now()}_${uploadFiles.image.name}`,
-        uploadFiles.image.encoding
-      );
-      imageUrl = awsUpload.data; // Get the image URL from AWS S3 upload
+    if (uploadFiles?.image) {
+      const validation = validateUploadFile(uploadFiles.image, {
+        maxSizeBytes: 5 * 1024 * 1024,
+      });
+      if (!validation.ok) {
+        return res.status(400).json({ success: false, message: validation.error });
+      }
+      const key = buildUniqueObjectKey("notes", validation.cleanName);
+      const uploaded = await uploadPrivateObject({
+        buffer: uploadFiles.image.data,
+        key,
+        contentType: validation.mime,
+        originalName: validation.cleanName,
+      });
+      imageUrl = uploaded.Location;
     }
+    const safeTags = Array.isArray(tags)
+      ? tags.slice(0, 20).map((t) => String(t).slice(0, 50))
+      : [];
     // Create a new note
     const notes = new Notes({
-      title,
-      description,
-      tags: tags || [],
-      user: req.params.id,
+      title: String(title),
+      description: String(description),
+      tags: safeTags,
+      user: ownerId,
       image:imageUrl
     });
 
@@ -56,10 +70,14 @@ const addNote = async (req, res, next) => {
 
 const getNotes = async (req, res, next) => {
   try {
+    const ownerId = String(req.identity?.subjectId || "");
+    if (!ownerId || (req.params.id && String(req.params.id) !== ownerId)) {
+      return res.status(403).json({ success: false, message: "Forbidden" });
+    }
     const hasLimit =
       req.query.limit !== undefined && String(req.query.limit).trim() !== "";
 
-    let query = Notes.find({ user: req.params.id });
+    let query = Notes.find({ user: ownerId });
     if (hasLimit) {
       const parsedLimit = parseInt(req.query.limit, 10);
       const limit = Math.min(
@@ -75,7 +93,7 @@ const getNotes = async (req, res, next) => {
       query = query.sort({ isPinned: -1, date: -1 });
     }
 
-    const notes = await query;
+    const notes = await query.lean();
 
     if (notes.length === 0) {
       return res.status(404).json({
@@ -84,13 +102,18 @@ const getNotes = async (req, res, next) => {
         data: [],
       });
     }
+    const signedNotes = await Promise.all(
+      notes.map(async (n) => ({
+        ...n,
+        image: n.image ? await signSpacesUrl(n.image) : null,
+      }))
+    );
     res
       .status(200)
-      
       .json({
         success: true,
         message: "All notes retrieved successfully",
-        data: notes,
+        data: signedNotes,
       });
   } catch (error) {
     res
@@ -141,7 +164,8 @@ const getNotes = async (req, res, next) => {
 
 const updateNotes = async (req, res, next) => {
   const { title, description, tags, isPinned } = req.body;
-  const { id, noteId } = req.params;
+  const { noteId } = req.params;
+  const ownerId = String(req.identity?.subjectId || "");
 
   try {
     // Find the note by noteId
@@ -149,31 +173,44 @@ const updateNotes = async (req, res, next) => {
     if (!note) {
       return res.status(404).json({ error: "Note not found." });
     }
+    if (note.user?.toString() !== ownerId) {
+      return res.status(403).json({ success: false, message: "Forbidden: You can only update your own notes." });
+    }
 
     // If a new image is uploaded, upload it and get the image URL
-    let imageUrl = note.image; // Keep the old image URL if no new image is uploaded
+    let imageUrl = note.image;
     if (req.files?.image) {
-      // Upload the new image and get the URL
-      const awsUpload = await uploadNoteFileOnly(
-        req.files.image.data,
-        `notes/${Date.now()}_${req.files.image.name}`,
-        req.files.image.encoding
-      );
-      imageUrl = awsUpload.data; // Update the image URL with the new one
+      const validation = validateUploadFile(req.files.image, {
+        maxSizeBytes: 5 * 1024 * 1024,
+      });
+      if (!validation.ok) {
+        return res.status(400).json({ success: false, message: validation.error });
+      }
+      const key = buildUniqueObjectKey("notes", validation.cleanName);
+      const uploaded = await uploadPrivateObject({
+        buffer: req.files.image.data,
+        key,
+        contentType: validation.mime,
+        originalName: validation.cleanName,
+      });
+      imageUrl = uploaded.Location;
     }
+
+    const updates = {};
+    if (title !== undefined) updates.title = String(title);
+    if (description !== undefined) updates.description = String(description);
+    if (tags !== undefined) {
+      updates.tags = Array.isArray(tags)
+        ? tags.slice(0, 20).map((t) => String(t).slice(0, 50))
+        : [];
+    }
+    if (isPinned !== undefined) updates.isPinned = Boolean(isPinned);
+    updates.image = imageUrl;
 
     // Update the note with the new data
     const updatedNote = await Notes.findByIdAndUpdate(
       { _id: noteId },
-      {
-        $set: {
-          title,
-          description,
-          tags,
-          isPinned,
-          image: imageUrl, // Update the image URL
-        },
-      },
+      { $set: updates },
       { new: true }
     );
 
@@ -196,12 +233,13 @@ const updateNotes = async (req, res, next) => {
 
 const deleteNote = async(req,res,next) =>{
     try {
-        const { id, noteId } = req.params;
+        const { noteId } = req.params;
+        const ownerId = String(req.identity?.subjectId || "");
         const note = await Notes.findById(noteId)
         if (!note) {
             return res.status(404).json({ success: false, message: "Note not found" });
         }
-        if (note.user.toString() !== id) {
+        if (note.user?.toString() !== ownerId) {
             return res.status(403).json({ success: false, message: "You do not have permission to delete this note" });
         }
 
@@ -221,13 +259,16 @@ const deleteNote = async(req,res,next) =>{
 
 const getNoteById = async(req,res,next) =>{
     try {
-        const { id, noteId } = req.params;
-        //console.log("req.params",req.params);
+        const { noteId } = req.params;
+        const ownerId = String(req.identity?.subjectId || "");
         
    // Find the note
    const rawNote = await Notes.findById({_id:noteId});
    if (!rawNote) {
        return res.status(404).json({ success: false, message: "Note not found" });
+   }
+   if (rawNote.user?.toString() !== ownerId) {
+       return res.status(403).json({ success: false, message: "Forbidden: You cannot access another user's note" });
    }
    const [note] = await hydrateDocsWithHrmsUsers([rawNote.toObject()], ["user"]);
 
@@ -278,27 +319,43 @@ const uploadNoteFileOnly = (fileContent, fileName, ContentEncoding) => {
 
 const getNoteUploadFile = async (req, res) => {
   try {
+    const ownerId = String(req.identity?.subjectId || "");
+    if (!ownerId || (req.params.id && String(req.params.id) !== ownerId)) {
+      return res.status(403).json({ success: false, message: "Forbidden" });
+    }
     // Get uploaded files and note data
     const uploadNoteFiles = req.files;
     const { title, description, tags } = req.body;
 
     // Handle file upload (image in this case)
     let imageUrl = null;
-    if (uploadNoteFiles?.image) { // Check if the image is uploaded
-      const awsUpload = await uploadNoteFileOnly(
-        uploadNoteFiles.image.data,
-        `notes/${Date.now()}_${uploadNoteFiles.image.name}`,
-        uploadNoteFiles.image.encoding
-      );
-      imageUrl = awsUpload.data; // Get the image URL from AWS S3 upload
+    if (uploadNoteFiles?.image) {
+      const validation = validateUploadFile(uploadNoteFiles.image, {
+        maxSizeBytes: 5 * 1024 * 1024,
+      });
+      if (!validation.ok) {
+        return res.status(400).json({ status: 400, message: validation.error });
+      }
+      const key = buildUniqueObjectKey("notes", validation.cleanName);
+      const uploaded = await uploadPrivateObject({
+        buffer: uploadNoteFiles.image.data,
+        key,
+        contentType: validation.mime,
+        originalName: validation.cleanName,
+      });
+      imageUrl = uploaded.Location;
     }
+
+    const safeTags = Array.isArray(tags)
+      ? tags.slice(0, 20).map((t) => String(t).slice(0, 50))
+      : [];
 
     // Create a new note
     const newNote = new Notes({
-      title,
-      description,
-      tags: tags || [],
-      user: req.params.id, // Assuming `req.params.id` holds the user ID
+      title: String(title || ""),
+      description: String(description || ""),
+      tags: safeTags,
+      user: ownerId,
       image: imageUrl, // Save the image URL in the image field
     });
 

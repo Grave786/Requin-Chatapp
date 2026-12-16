@@ -36,15 +36,6 @@ const verifyToken = async (req, res, next) => {
     };
     return next();
   } catch (centralErr) {
-    if (process.env.ALLOW_LEGACY_JWT === "true" && process.env.SECRET_KEY) {
-      try {
-        const decoded = jwt.verify(token, process.env.SECRET_KEY);
-        req.user = decoded;
-        return next();
-      } catch (legacyErr) {
-        return res.status(401).json({ status: false, msg: "Unauthorized" });
-      }
-    }
     return res.status(centralErr.statusCode || 401).json({
       status: false,
       msg: centralErr.message || "Unauthorized",

@@ -90,6 +90,11 @@ MessageSchema.index({ parentMessageId: 1, createdAt: 1 });
 MessageSchema.index({ chat: 1, parentMessageId: 1, createdAt: -1 });
 MessageSchema.index({ channels: 1, parentMessageId: 1, createdAt: -1 });
 MessageSchema.index({ users: 1, parentMessageId: 1, createdAt: -1 });
+MessageSchema.index({ chat: 1, isDeleted: 1, createdAt: -1 });
+MessageSchema.index({ channels: 1, isDeleted: 1, createdAt: -1 });
+MessageSchema.index({ chat: 1, _id: -1 });
+MessageSchema.index({ channels: 1, _id: -1 });
+MessageSchema.index({ users: 1, _id: -1 });
 const chatDB = getChatDB();
 
 module.exports = chatDB.models.Messages || chatDB.model("Messages", MessageSchema);

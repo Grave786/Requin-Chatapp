@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef, useCallback, Suspense } from 'react';
+import React, { useEffect, useState, useRef, useCallback, lazy, Suspense } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Menu, MessageSquareText, Bookmark, RefreshCw } from 'lucide-react';
 import axios from 'axios';
@@ -26,14 +26,8 @@ import Sidebar from "../components/Sidebar";
 import logo_copy2 from "../utilis/Images/logo_copy2.png";
 import { useTheme } from "../utilis/theme";
 import Channels from '../components/Channels';
-import Notes from '../components/Notes';
 import RecentSection from '../components/RecentSection';
-import ThreadsView from '../components/ThreadsView';
-import SavedItemsView from '../components/SavedItemsView';
-import { VoiceCallModal } from '../components/VoiceCall';
-import { VideoCallModal } from '../components/VideoCall';
-import MinimizedCallBar from '../components/MinimizedCallBar';
-import { IconButton, EmptyState, MessageListSkeleton } from '../components/ui';
+import { IconButton, EmptyState, MessageListSkeleton, Spinner } from '../components/ui';
 import {
   allUsersRoute,
   fetchingCurrentUserDetails,
@@ -46,6 +40,17 @@ import {
   savedItemsRoute,
   savedItemIdsRoute,
 } from '../utilis/APIRoutes';
+
+const Notes = lazy(() => import('../components/Notes'));
+const ThreadsView = lazy(() => import('../components/ThreadsView'));
+const SavedItemsView = lazy(() => import('../components/SavedItemsView'));
+const VoiceCallModal = lazy(() =>
+  import('../components/VoiceCall').then((m) => ({ default: m.VoiceCallModal }))
+);
+const VideoCallModal = lazy(() =>
+  import('../components/VideoCall').then((m) => ({ default: m.VideoCallModal }))
+);
+const MinimizedCallBar = lazy(() => import('../components/MinimizedCallBar'));
 
 const ChatContainer = React.lazy(() => import('../components/ChatContainer'))
 function Chat() {
@@ -1426,6 +1431,18 @@ function Chat() {
 
 
 
+  const handleOpenSidebar = useCallback(() => setMobileSidebarOpen(true), []);
+  const handleStartVoiceCall = useCallback(
+    (target) => handleStartCall(target, "voice"),
+    [handleStartCall]
+  );
+  const handleStartVideoCall = useCallback(
+    (target) => handleStartCall(target, "video"),
+    [handleStartCall]
+  );
+  const handleClearInitialThread = useCallback(() => setInitialThreadParentId(null), []);
+  const handleClearJumpToMessage = useCallback(() => setJumpToMessageId(null), []);
+
   return (
     <div className="rq-app flex h-screen w-full overflow-hidden">
       {mobileSidebarOpen && (
@@ -1563,32 +1580,38 @@ function Chat() {
           </div>
         )}
         {showNote ? (
-          <Notes showNote={showNote} userDetails={userDetails} currentUser={currentUser} />
+          <Suspense fallback={<div className="flex-1 flex items-center justify-center bg-rq-panel"><Spinner size={24} /></div>}>
+            <Notes showNote={showNote} userDetails={userDetails} currentUser={currentUser} />
+          </Suspense>
         ) : extraView === "threads" ? (
-          <ThreadsView
-            onOpenSidebar={() => setMobileSidebarOpen(true)}
-            onOpenThread={({ parent, conversation }) =>
-              openConversationFromReference(conversation, {
-                threadParentId: parent?.id || parent?.Id,
-                jumpToMessageId: parent?.id || parent?.Id,
-              })
-            }
-          />
+          <Suspense fallback={<div className="flex-1 flex items-center justify-center bg-rq-panel"><Spinner size={24} /></div>}>
+            <ThreadsView
+              onOpenSidebar={handleOpenSidebar}
+              onOpenThread={({ parent, conversation }) =>
+                openConversationFromReference(conversation, {
+                  threadParentId: parent?.id || parent?.Id,
+                  jumpToMessageId: parent?.id || parent?.Id,
+                })
+              }
+            />
+          </Suspense>
         ) : extraView === "saved" ? (
-          <SavedItemsView
-            onOpenSidebar={() => setMobileSidebarOpen(true)}
-            onOpenConversation={(item, opts) =>
-              openConversationFromReference(item, opts)
-            }
-            onSavedIdsChange={(msgId, isSaved) => {
-              setSavedMessageIds((prev) => {
-                const next = new Set(prev);
-                if (isSaved) next.add(String(msgId));
-                else next.delete(String(msgId));
-                return next;
-              });
-            }}
-          />
+          <Suspense fallback={<div className="flex-1 flex items-center justify-center bg-rq-panel"><Spinner size={24} /></div>}>
+            <SavedItemsView
+              onOpenSidebar={handleOpenSidebar}
+              onOpenConversation={(item, opts) =>
+                openConversationFromReference(item, opts)
+              }
+              onSavedIdsChange={(msgId, isSaved) => {
+                setSavedMessageIds((prev) => {
+                  const next = new Set(prev);
+                  if (isSaved) next.add(String(msgId));
+                  else next.delete(String(msgId));
+                  return next;
+                });
+              }}
+            />
+          </Suspense>
         ) : currentChat === undefined ? (
           <div className="relative flex flex-1 flex-col items-center justify-center p-8 text-center rq-fade-in">
             <IconButton
@@ -1621,18 +1644,18 @@ function Chat() {
               closeChatContainer={closeChatContainer}
               closeChannelContainer={closeChannelContainer}
               onlineUsers={onlineUsers}
-              onOpenSidebar={() => setMobileSidebarOpen(true)}
+              onOpenSidebar={handleOpenSidebar}
               socketStatus={socketStatus}
               socketReconnectKey={socketReconnectKey}
-              onStartVoiceCall={(target) => handleStartCall(target, "voice")}
-              onStartVideoCall={(target) => handleStartCall(target, "video")}
+              onStartVoiceCall={handleStartVoiceCall}
+              onStartVideoCall={handleStartVideoCall}
               isCallCoveringChat={callState !== "idle" && !isCallMinimized}
               savedMessageIds={savedMessageIds}
               onToggleSave={handleToggleSave}
               initialThreadParentId={initialThreadParentId}
-              onClearInitialThread={() => setInitialThreadParentId(null)}
+              onClearInitialThread={handleClearInitialThread}
               jumpToMessageId={jumpToMessageId}
-              onClearJumpToMessage={() => setJumpToMessageId(null)}
+              onClearJumpToMessage={handleClearJumpToMessage}
             />
           </Suspense>
         )}
@@ -1640,54 +1663,58 @@ function Chat() {
 
       <audio ref={remoteAudioRef} autoPlay className="hidden" />
 
-      <VoiceCallModal
-        open={callState !== "idle" && !isCallMinimized && callType === "voice"}
-        callState={callState}
-        peer={callPeer}
-        callDuration={callDuration}
-        isMuted={isMuted}
-        mediaError={mediaError}
-        onAccept={handleAcceptCall}
-        onReject={handleRejectCall}
-        onEnd={handleEndCall}
-        onToggleMute={handleToggleMute}
-        onRetry={handleRetryMedia}
-        onCloseError={cleanupCallState}
-        onMinimize={() => setIsCallMinimized(true)}
-      />
+      {callState !== "idle" && (
+        <Suspense fallback={null}>
+          <VoiceCallModal
+            open={callState !== "idle" && !isCallMinimized && callType === "voice"}
+            callState={callState}
+            peer={callPeer}
+            callDuration={callDuration}
+            isMuted={isMuted}
+            mediaError={mediaError}
+            onAccept={handleAcceptCall}
+            onReject={handleRejectCall}
+            onEnd={handleEndCall}
+            onToggleMute={handleToggleMute}
+            onRetry={handleRetryMedia}
+            onCloseError={cleanupCallState}
+            onMinimize={() => setIsCallMinimized(true)}
+          />
 
-      <VideoCallModal
-        open={callState !== "idle" && !isCallMinimized && callType === "video"}
-        callState={callState}
-        peer={callPeer}
-        callDuration={callDuration}
-        isMuted={isMuted}
-        isCameraOff={isCameraOff}
-        localStream={localStream}
-        remoteStream={remoteStream}
-        mediaError={mediaError}
-        onAccept={handleAcceptCall}
-        onReject={handleRejectCall}
-        onEnd={handleEndCall}
-        onToggleMute={handleToggleMute}
-        onToggleCamera={handleToggleCamera}
-        onRetry={handleRetryMedia}
-        onCloseError={cleanupCallState}
-        onMinimize={() => setIsCallMinimized(true)}
-      />
+          <VideoCallModal
+            open={callState !== "idle" && !isCallMinimized && callType === "video"}
+            callState={callState}
+            peer={callPeer}
+            callDuration={callDuration}
+            isMuted={isMuted}
+            isCameraOff={isCameraOff}
+            localStream={localStream}
+            remoteStream={remoteStream}
+            mediaError={mediaError}
+            onAccept={handleAcceptCall}
+            onReject={handleRejectCall}
+            onEnd={handleEndCall}
+            onToggleMute={handleToggleMute}
+            onToggleCamera={handleToggleCamera}
+            onRetry={handleRetryMedia}
+            onCloseError={cleanupCallState}
+            onMinimize={() => setIsCallMinimized(true)}
+          />
 
-      <MinimizedCallBar
-        open={callState !== "idle" && isCallMinimized && callState !== "error"}
-        callType={callType}
-        callState={callState}
-        peer={callPeer}
-        callDuration={callDuration}
-        isMuted={isMuted}
-        remoteStream={remoteStream}
-        onExpand={() => setIsCallMinimized(false)}
-        onToggleMute={handleToggleMute}
-        onEnd={callState === "incoming" ? handleRejectCall : handleEndCall}
-      />
+          <MinimizedCallBar
+            open={callState !== "idle" && isCallMinimized && callState !== "error"}
+            callType={callType}
+            callState={callState}
+            peer={callPeer}
+            callDuration={callDuration}
+            isMuted={isMuted}
+            remoteStream={remoteStream}
+            onExpand={() => setIsCallMinimized(false)}
+            onToggleMute={handleToggleMute}
+            onEnd={callState === "incoming" ? handleRejectCall : handleEndCall}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

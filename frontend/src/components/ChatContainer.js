@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, lazy, Suspense } from "react";
 import format from "date-fns/format";
 import axios from "axios";
 import ChatInput from "./ChatInput";
@@ -18,24 +18,49 @@ import {
   markReadRoute,
   threadsRoute,
 } from "../utilis/APIRoutes";
-import ThreadPanel from "./chat/ThreadPanel";
 import { getPresenceMeta, formatCustomStatusText } from "../utilis/userStatus";
 import { toast } from "react-toastify";
-import "@react-pdf-viewer/core/lib/styles/index.css";
-import "@react-pdf-viewer/thumbnail/lib/styles/index.css";
-import ContactChatDetails from "./ContactChatDetails";
-import UpdateGroupDetails from "./UpdateGroupDetails";
 import VoiceCall from "./VoiceCall";
 import VideoCall from "./VideoCall";
 import { IoMdNotifications } from "react-icons/io";
 import { BsFillFilePdfFill } from "react-icons/bs";
-import { Users, Hash, Info, MessageSquare, Menu, RefreshCw } from "lucide-react";
-import { Avatar, IconButton, EmptyState, MessageListSkeleton, Spinner } from "./ui";
+import { Users, Hash, Info, MessageSquare, Menu, RefreshCw, ArrowDown } from "lucide-react";
+import { Avatar, IconButton, EmptyState, Skeleton } from "./ui";
 import { MessageRow } from "./chat/MessageRow";
 import { DateDivider } from "./chat/DateDivider";
 import { touchRecent } from "../utilis/recentChats";
 
+const ThreadPanel = lazy(() => import("./chat/ThreadPanel"));
+const ContactChatDetails = lazy(() => import("./ContactChatDetails"));
+const UpdateGroupDetails = lazy(() => import("./UpdateGroupDetails"));
+
 const MESSAGE_PAGE_SIZE = 30;
+
+const SKELETON_ROWS = [
+  { w1: "w-3/4", w2: "w-1/2" },
+  { w1: "w-2/3", w2: null },
+  { w1: "w-4/5", w2: "w-2/5" },
+  { w1: "w-1/2", w2: null },
+  { w1: "w-3/5", w2: "w-1/3" },
+  { w1: "w-5/6", w2: "w-2/3" },
+  { w1: "w-2/5", w2: null },
+];
+
+function MessageSkeletonRow({ line1 = "w-3/4", line2 = "w-1/2" }) {
+  return (
+    <div className="flex items-start gap-3 px-3 py-1.5">
+      <Skeleton className="h-9 w-9 rounded-full shrink-0 mt-0.5" />
+      <div className="flex-1 min-w-0 space-y-2">
+        <div className="flex items-center gap-2">
+          <Skeleton className="h-3 w-28" />
+          <Skeleton className="h-2.5 w-10" />
+        </div>
+        <Skeleton className={`h-3 ${line1} max-w-full`} />
+        {line2 && <Skeleton className={`h-3 ${line2} max-w-full`} />}
+      </div>
+    </div>
+  );
+}
 
 function getMessageKey(msg) {
   const explicitId = msg?.id || msg?.Id || msg?._id;
@@ -62,7 +87,7 @@ function mergeUniqueMessages(existing, incoming, { prepend = false } = {}) {
   return result;
 }
 
-export default function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUsers, onOpenSidebar, socketStatus = "connected", socketReconnectKey = 0, onStartVoiceCall, onStartVideoCall, isCallCoveringChat = false, savedMessageIds, onToggleSave, initialThreadParentId = null, onClearInitialThread, jumpToMessageId = null, onClearJumpToMessage }) {
+function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUsers, onOpenSidebar, socketStatus = "connected", socketReconnectKey = 0, onStartVoiceCall, onStartVideoCall, isCallCoveringChat = false, savedMessageIds, onToggleSave, initialThreadParentId = null, onClearInitialThread, jumpToMessageId = null, onClearJumpToMessage }) {
   const [messages, setMessages] = useState([]);
   const [arrivalMessage, setArrivalMessage] = useState(null);
   const [OpenContactDetails, setOpenContactDetails] = useState(false);
@@ -78,9 +103,13 @@ export default function ChatContainer({ currentChat, currentUser, userDetails, s
   const [nextCursor, setNextCursor] = useState(null);
   const [activeThreadParent, setActiveThreadParent] = useState(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState(null);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
 
   const messagesContainerRef = useRef(null);
+  const topSentinelRef = useRef(null);
   const bottomRef = useRef(null);
+  const wasNearBottomRef = useRef(true);
+  const scrollRafRef = useRef(null);
   const scrollModeRef = useRef("initial"); // "initial" | "append" | "prepend" | "none"
   const scrollSnapshotRef = useRef(null);
   const activeAbortRef = useRef(null);
@@ -118,7 +147,10 @@ export default function ChatContainer({ currentChat, currentUser, userDetails, s
         }
         return {
           items: response.data.data || [],
-          hasMore: Boolean(response.data.hasMore),
+          hasMore:
+            typeof response.data.hasMore === "boolean"
+              ? response.data.hasMore
+              : (response.data.data || []).length === MESSAGE_PAGE_SIZE,
           nextCursor: response.data.nextCursor || null,
         };
       }
@@ -147,7 +179,10 @@ export default function ChatContainer({ currentChat, currentUser, userDetails, s
         }
         return {
           items: response.data.data || [],
-          hasMore: Boolean(response.data.hasMore),
+          hasMore:
+            typeof response.data.hasMore === "boolean"
+              ? response.data.hasMore
+              : (response.data.data || []).length === MESSAGE_PAGE_SIZE,
           nextCursor: response.data.nextCursor || null,
         };
       }
@@ -167,7 +202,10 @@ export default function ChatContainer({ currentChat, currentUser, userDetails, s
         : response.data?.data || [];
       return {
         items: list,
-        hasMore: Boolean(response.data?.hasMore),
+        hasMore:
+          typeof response.data?.hasMore === "boolean"
+            ? response.data.hasMore
+            : list.length === MESSAGE_PAGE_SIZE,
         nextCursor: response.data?.nextCursor || null,
       };
     },
@@ -212,7 +250,12 @@ export default function ChatContainer({ currentChat, currentUser, userDetails, s
   }, [currentChat?._id, userDetails?._id, fetchMessagesPage]);
 
   const loadOlderMessages = useCallback(async () => {
-    if (!hasMore || !nextCursor || olderInFlightRef.current || isInitialLoading) return;
+    if (!hasMore || olderInFlightRef.current || isInitialLoading || messages.length === 0) return;
+    const oldest = messages[0];
+    const beforeCursor =
+      nextCursor || oldest?.Id || oldest?.id || oldest?._id || null;
+    if (!beforeCursor) return;
+
     const container = messagesContainerRef.current;
     if (container) {
       scrollSnapshotRef.current = {
@@ -225,20 +268,20 @@ export default function ChatContainer({ currentChat, currentUser, userDetails, s
     scrollModeRef.current = "prepend";
 
     try {
-      const res = await fetchMessagesPage({ before: nextCursor, mode: "older" });
+      const res = await fetchMessagesPage({ before: beforeCursor, mode: "older" });
       if (res) {
         setMessages((prev) => mergeUniqueMessages(prev, res.items, { prepend: true }));
         setHasMore(res.hasMore);
         setNextCursor(res.nextCursor);
       }
     } catch (error) {
-      console.error("loadOlderMessages failed", error?.message);
+      console.error("loadOlderMessages failed", error?.response?.status, error?.message);
       toast.error("Could not load older messages", { toastId: "older-messages-error" });
     } finally {
       olderInFlightRef.current = false;
       setIsLoadingOlder(false);
     }
-  }, [hasMore, nextCursor, isInitialLoading, fetchMessagesPage]);
+  }, [hasMore, nextCursor, isInitialLoading, messages, fetchMessagesPage]);
 
   const handleRefreshMessages = useCallback(async () => {
     if (!currentChat || refreshInFlightRef.current || isInitialLoading) return;
@@ -262,10 +305,49 @@ export default function ChatContainer({ currentChat, currentUser, userDetails, s
   const handleMessagesScroll = useCallback(() => {
     const container = messagesContainerRef.current;
     if (!container) return;
+    const distanceFromBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight;
+    wasNearBottomRef.current = distanceFromBottom <= 200;
+
+    if (!scrollRafRef.current) {
+      scrollRafRef.current = requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        const el = messagesContainerRef.current;
+        if (!el) return;
+        const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+        setShowJumpToLatest(dist > 300);
+      });
+    }
+
     if (container.scrollTop < 120 && hasMore && !olderInFlightRef.current && !isInitialLoading) {
       loadOlderMessages();
     }
   }, [hasMore, isInitialLoading, loadOlderMessages]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const root = messagesContainerRef.current;
+    const sentinel = topSentinelRef.current;
+    if (!root || !sentinel || !hasMore) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          loadOlderMessages();
+        }
+      },
+      { root, rootMargin: "200px 0px 0px 0px" }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasMore, loadOlderMessages, currentChat?._id]);
 
   // Re-join room and sync missed messages after Socket.IO reconnect
   useEffect(() => {
@@ -1140,12 +1222,18 @@ export default function ChatContainer({ currentChat, currentUser, userDetails, s
 
     if (scrollModeRef.current === "initial") {
       container.scrollTop = container.scrollHeight;
+      wasNearBottomRef.current = true;
       scrollModeRef.current = "none";
       return;
     }
 
     if (scrollModeRef.current === "append") {
-      bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+      const lastMsg = messages[messages.length - 1];
+      const isOwn = Boolean(lastMsg?.fromSelf);
+      if (isOwn || wasNearBottomRef.current) {
+        bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+        wasNearBottomRef.current = true;
+      }
       scrollModeRef.current = "none";
     }
   }, [messages]);
@@ -1397,21 +1485,18 @@ export default function ChatContainer({ currentChat, currentUser, userDetails, s
             onScroll={handleMessagesScroll}
             className="flex-1 overflow-y-auto rq-scroll px-5 py-4 bg-rq-panel"
           >
+            <div ref={topSentinelRef} className="h-px w-full shrink-0" aria-hidden="true" />
             {isLoadingOlder && (
-              <div className="flex items-center justify-center gap-2 py-2 text-xs text-rq-muted">
-                <Spinner size={14} />
-                <span>Loading older messages...</span>
+              <div className="space-y-2 py-2 rq-fade-in" aria-label="Loading older messages">
+                {SKELETON_ROWS.slice(0, 3).map((row, idx) => (
+                  <MessageSkeletonRow key={idx} line1={row.w1} line2={row.w2} />
+                ))}
               </div>
             )}
-            {!isInitialLoading && hasMore && !isLoadingOlder && (
-              <div className="flex justify-center pb-2">
-                <button
-                  type="button"
-                  onClick={loadOlderMessages}
-                  className="text-xs text-rq-accent hover:underline px-3 py-1 rounded-full bg-rq-elevated border border-rq-line transition"
-                >
-                  Load older messages
-                </button>
+            {!hasMore && !isInitialLoading && messages.length > 0 && (
+              <div className="flex items-center justify-center gap-2 py-6 text-xs text-rq-muted">
+                <MessageSquare className="h-4 w-4 shrink-0" />
+                <span>This is the beginning of your conversation</span>
               </div>
             )}
             {messages.length === 0 && userInChat?.status === "left" && (
@@ -1420,8 +1505,12 @@ export default function ChatContainer({ currentChat, currentUser, userDetails, s
               </div>
             )}
             {isInitialLoading && messages.length === 0 ? (
-              <MessageListSkeleton count={6} />
-            ) : messages.length === 0 ? (
+              <div className="space-y-3 py-2 rq-fade-in" aria-label="Loading messages">
+                {SKELETON_ROWS.map((row, idx) => (
+                  <MessageSkeletonRow key={idx} line1={row.w1} line2={row.w2} />
+                ))}
+              </div>
+            ) : !isInitialLoading && messages.length === 0 ? (
               <EmptyState
                 icon={MessageSquare}
                 title="No messages yet"
@@ -1549,6 +1638,21 @@ export default function ChatContainer({ currentChat, currentUser, userDetails, s
             <div ref={bottomRef} />
           </div>
 
+          {showJumpToLatest && (
+            <button
+              type="button"
+              onClick={() => {
+                bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+                setShowJumpToLatest(false);
+              }}
+              aria-label="Jump to latest"
+              style={{ color: "#fff" }}
+              className="absolute bottom-24 right-6 z-20 h-10 w-10 rounded-full bg-rq-accent text-white shadow-xl flex items-center justify-center rq-fade-in transition"
+            >
+              <ArrowDown size={18} />
+            </button>
+          )}
+
           <ChatInput
             handleSendMsg={handleSendMsg}
             handleSendFile={handleSendFile}
@@ -1564,53 +1668,61 @@ export default function ChatContainer({ currentChat, currentUser, userDetails, s
           />
         </div>
         {activeThreadParent && (
-          <ThreadPanel
-            parentMessage={activeThreadParent}
-            currentChat={currentChat}
-            userDetails={userDetails}
-            socket={socket}
-            socketStatus={socketStatus}
-            socketReconnectKey={socketReconnectKey}
-            onClose={() => setActiveThreadParent(null)}
-            onParentUpdated={(parentUpdate) => {
-              const targetId = String(parentUpdate?.parentMessageId || "");
-              if (!targetId) return;
-              setMessages((prev) =>
-                prev.map((m) => {
-                  const mid = String(m.id || m.Id || m._id || "");
-                  if (mid !== targetId) return m;
-                  return {
-                    ...m,
-                    replyCount: Number(parentUpdate.replyCount || 0),
-                    lastReplyAt: parentUpdate.lastReplyAt || m.lastReplyAt || null,
-                    lastReplySenderName:
-                      parentUpdate.lastReplySenderName || m.lastReplySenderName || "",
-                  };
-                })
-              );
-            }}
-          />
+          <Suspense fallback={null}>
+            <ThreadPanel
+              parentMessage={activeThreadParent}
+              currentChat={currentChat}
+              userDetails={userDetails}
+              socket={socket}
+              socketStatus={socketStatus}
+              socketReconnectKey={socketReconnectKey}
+              onClose={() => setActiveThreadParent(null)}
+              onParentUpdated={(parentUpdate) => {
+                const targetId = String(parentUpdate?.parentMessageId || "");
+                if (!targetId) return;
+                setMessages((prev) =>
+                  prev.map((m) => {
+                    const mid = String(m.id || m.Id || m._id || "");
+                    if (mid !== targetId) return m;
+                    return {
+                      ...m,
+                      replyCount: Number(parentUpdate.replyCount || 0),
+                      lastReplyAt: parentUpdate.lastReplyAt || m.lastReplyAt || null,
+                      lastReplySenderName:
+                        parentUpdate.lastReplySenderName || m.lastReplySenderName || "",
+                    };
+                  })
+                );
+              }}
+            />
+          </Suspense>
         )}
         </div>
       )}
       {OpenContactDetails && (
-        <ContactChatDetails
-          currentChat={currentChat}
-          OpenContactDetails={OpenContactDetails}
-          closeContactDetails={() => setOpenContactDetails(false)}
-        />
+        <Suspense fallback={null}>
+          <ContactChatDetails
+            currentChat={currentChat}
+            OpenContactDetails={OpenContactDetails}
+            closeContactDetails={() => setOpenContactDetails(false)}
+          />
+        </Suspense>
       )}
 
       {openGroupDetails && (
-        <UpdateGroupDetails
-          currentUser={currentUser}
-          currentChat={currentChat}
-          userDetails={userDetails}
-          openGroupDetails={openGroupDetails}
-          closeGroupDetails={() => setOpenGroupDetails(false)}
-          onChatUpdate={handleChatUpdate}
-        />
+        <Suspense fallback={null}>
+          <UpdateGroupDetails
+            currentUser={currentUser}
+            currentChat={currentChat}
+            userDetails={userDetails}
+            openGroupDetails={openGroupDetails}
+            closeGroupDetails={() => setOpenGroupDetails(false)}
+            onChatUpdate={handleChatUpdate}
+          />
+        </Suspense>
       )}
     </>
   );
 }
+
+export default React.memo(ChatContainer);

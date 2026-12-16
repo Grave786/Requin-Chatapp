@@ -16,10 +16,13 @@ const NotesRoute = require("./routes/noteRoute")
 const notificationRoute = require("./routes/notificationRoute");
 const savedRoute = require("./routes/savedRoute");
 const { setSocketContext } = require("./utils/notificationService");
-const { connectDB, getSharedConnection, getHrmsDB } = require("./config/db");
+const { connectDB, disconnectDB, getSharedConnection, getHrmsDB } = require("./config/db");
+const { apiRateLimiter } = require("./middleware/rateLimitMiddleware");
 const { setHrmsIdentityConnection, identityRoutes, tokenService } = require("../../Requin-Office-Identity");
-const { buildDisplayName } = require("./utils/hrmsIdentityResolver");
+const { buildDisplayName, findHrmsUserById } = require("./utils/hrmsIdentityResolver");
 const Messages = require("./models/messageModel");
+const Chat = require("./models/chatModel");
+const Channel = require("./models/ChannelModel");
 const app = express();
 require("dotenv").config();
 
@@ -35,12 +38,51 @@ const corsOptions = {
   allowedHeaders: ["Content-Type", "Authorization"],
 };
 
-app.use(bodyParser.json({ limit: "25mb" }));
-app.use(bodyParser.urlencoded({ extended: true, limit: "25mb" }));
-app.use(fileUpload());
+app.set("trust proxy", 1);
+
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(self), microphone=(self), geolocation=()");
+  if (process.env.NODE_ENV === "production") {
+    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  }
+  next();
+});
+
+app.use("/api/messages/get-audio", express.json({ limit: "12mb" }));
+app.use("/api/messages/getVoiceFiles", express.json({ limit: "12mb" }));
+app.use("/api/messages/get-channel-audio", express.json({ limit: "12mb" }));
+app.use(bodyParser.json({ limit: "2mb" }));
+app.use(bodyParser.urlencoded({ extended: true, limit: "2mb" }));
+app.use(fileUpload({ limits: { fileSize: 25 * 1024 * 1024 }, abortOnLimit: true }));
 app.use(cors(corsOptions));
-app.use(express.json({ limit: "25mb" }));
+app.use(express.json({ limit: "2mb" }));
 app.use(cookieParser());
+
+const zlib = require("zlib");
+app.use((req, res, next) => {
+  const acceptEncoding = String(req.headers["accept-encoding"] || "");
+  if (!acceptEncoding.includes("gzip")) return next();
+  const originalJson = res.json.bind(res);
+  res.json = (body) => {
+    try {
+      const payload = JSON.stringify(body);
+      if (!payload || payload.length < 1024 || res.headersSent) {
+        return originalJson(body);
+      }
+      const compressed = zlib.gzipSync(Buffer.from(payload, "utf8"));
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.setHeader("Content-Encoding", "gzip");
+      res.setHeader("Vary", "Accept-Encoding");
+      return res.send(compressed);
+    } catch {
+      return originalJson(body);
+    }
+  };
+  next();
+});
 app.get("/", (req, res) => {
   res.status(200).json({
     success: true,
@@ -48,6 +90,14 @@ app.get("/", (req, res) => {
     dbConnected: getSharedConnection().readyState === 1,
   });
 });
+app.get("/healthz", (req, res) => {
+  res.status(200).json({ status: "ok", uptime: process.uptime() });
+});
+app.get("/readyz", (req, res) => {
+  const ready = getSharedConnection().readyState === 1;
+  res.status(ready ? 200 : 503).json({ ready, dbConnected: ready });
+});
+app.use("/api/", apiRateLimiter);
 app.use("/api/chat", chatRoute);
 app.use("/api/auth", userRoutes);
 app.use("/api/messages", messageRoutes);
@@ -96,9 +146,48 @@ async function startServer() {
 
 startServer();
 
+function gracefulShutdown(signal) {
+  console.log(`Received ${signal}. Shutting down gracefully...`);
+  io.close(() => {
+    server.close(async () => {
+      try {
+        await disconnectDB();
+      } catch {
+        // ignore close error
+      }
+      process.exit(0);
+    });
+  });
+  setTimeout(() => process.exit(1), 10000).unref();
+}
+
+process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+process.on("SIGINT", () => gracefulShutdown("SIGINT"));
+
 global.onlineUsers = new Map();
+const onlineUserSockets = new Map(); // username -> Set<socketId>
 app.set("io", io);
 setSocketContext(io, global.onlineUsers);
+
+function getTargetSocketIds(username) {
+  const key = String(username || "");
+  const set = onlineUserSockets.get(key);
+  if (set && set.size > 0) return Array.from(set);
+  const single = onlineUsers.get(key);
+  return single ? [single] : [];
+}
+
+function isSameOrgTarget(senderSock, targetSockId) {
+  const senderOrg = senderSock.identity?.orgId || "";
+  const targetSock = targetSockId ? io.sockets.sockets.get(targetSockId) : null;
+  const targetOrg = targetSock?.identity?.orgId || "";
+  return (
+    !senderOrg ||
+    !targetOrg ||
+    senderOrg === targetOrg ||
+    senderSock.identity?.globalRole === "super_admin"
+  );
+}
 
 io.use(async (sock, next) => {
   try {
@@ -121,6 +210,7 @@ io.use(async (sock, next) => {
       orgId: verified.orgId || (verified.subject.org_id ? String(verified.subject.org_id) : ""),
       deptId: verified.deptId || (verified.subject.dept_id ? String(verified.subject.dept_id) : ""),
     };
+    sock.tokenExp = verified.exp || null;
     return next();
   } catch (err) {
     return next(new Error("Unauthorized: Invalid socket token"));
@@ -132,11 +222,26 @@ io.on("connection", (socket) => {
   if (socket.identity?.subjectId) {
     socket.join(`user:${socket.identity.subjectId}`);
   }
+
+  // Enforce JWT expiration on long-lived sockets
+  socket.use(([, ..._args], next) => {
+    if (socket.tokenExp && Date.now() >= socket.tokenExp * 1000) {
+      socket.emit("auth:expired", { msg: "Session expired" });
+      socket.disconnect(true);
+      return;
+    }
+    next();
+  });
+
   socket.on("add-user", () => {
     const verifiedUserId = socket.identity?.username;
     const verifiedRole = socket.identity?.role;
     const orgId = socket.identity?.orgId || "";
     if (!verifiedUserId) return;
+    if (!onlineUserSockets.has(verifiedUserId)) {
+      onlineUserSockets.set(verifiedUserId, new Set());
+    }
+    onlineUserSockets.get(verifiedUserId).add(socket.id);
     onlineUsers.set(verifiedUserId, socket.id);
     if (orgId) {
       socket.join(`org:${orgId}`);
@@ -182,25 +287,56 @@ io.on("connection", (socket) => {
     }
   });
 
-  // Join chat room
-  socket.on("join chat", (chatId, userId) => {
-    socket.join(chatId);
-    console.log(`User ${userId} joined chat room ${chatId}`);
+  // Join chat room (with strict DB membership & org check)
+  socket.on("join chat", async (chatId) => {
+    try {
+      const subjectId = String(socket.identity?.subjectId || "");
+      const orgId = socket.identity?.orgId || "";
+      const isGlobalSuper = socket.identity?.globalRole === "super_admin";
+      if (!chatId || !mongoose.isValidObjectId(chatId) || !subjectId) return;
 
-    console.log(`Rooms for socket ${socket.id}:`, socket.rooms);
-    socket.to(chatId).emit("user-joined", { userId, chatId });
-    socket.emit("joined-chat", {
-      message: `You have joined chat ${chatId}`,
-      chatId,
-    });
+      const chat = await Chat.findById(chatId).select("users groupAdmin").lean();
+      if (!chat) return;
+      const isMember = (chat.users || []).some(
+        (u) => String(u?.userId) === subjectId
+      );
+      if (!isMember && !isGlobalSuper) return;
+
+      if (!isGlobalSuper && orgId && chat.groupAdmin) {
+        const admin = await findHrmsUserById(chat.groupAdmin);
+        if (admin?.orgId && String(admin.orgId) !== orgId) return;
+      }
+
+      const room = String(chatId);
+      socket.join(room);
+      socket.to(room).emit("user-joined", {
+        userId: socket.identity.username,
+        chatId: room,
+      });
+      socket.emit("joined-chat", {
+        message: `You have joined chat ${room}`,
+        chatId: room,
+      });
+    } catch {
+      // ignore invalid room join
+    }
   });
 
   socket.on("disconnect", () => {
-    const userId = [...onlineUsers].find(
-      ([id, sockId]) => sockId === socket.id
+    const userId = socket.identity?.username || [...onlineUsers].find(
+      ([, sockId]) => sockId === socket.id
     )?.[0];
 
     if (userId) {
+      const set = onlineUserSockets.get(userId);
+      if (set) {
+        set.delete(socket.id);
+        if (set.size > 0) {
+          onlineUsers.set(userId, Array.from(set)[0]);
+          return; // Other tabs still active
+        }
+        onlineUserSockets.delete(userId);
+      }
       onlineUsers.delete(userId);
       const orgId = socket.identity?.orgId || "";
 
@@ -226,48 +362,71 @@ io.on("connection", (socket) => {
     }
   });
 
-  // Join channel room (new functionality)
-  socket.on("join-channel", (channelId, userId) => {
-    socket.join(channelId);  // Join the channel room
-    console.log(`User ${userId} joined channel ${channelId}`);
+  // Join channel room (with strict DB access & org check)
+  socket.on("join-channel", async (channelId) => {
+    try {
+      const subjectId = String(socket.identity?.subjectId || "");
+      const orgId = socket.identity?.orgId || "";
+      const isGlobalSuper = socket.identity?.globalRole === "super_admin";
+      if (!channelId || !mongoose.isValidObjectId(channelId) || !subjectId) return;
 
-    // Optionally, notify the channel that the user joined
-    socket.to(channelId).emit("user-joined-channel", { userId, channelId });
+      const channel = await Channel.findById(channelId)
+        .select("isChannel privacy status participants createdBy")
+        .lean();
+      if (!channel || !channel.isChannel) return;
 
-    // Notify the user that they have joined the channel
-    socket.emit("joined-channel", {
-      message: `You have joined channel ${channelId}`,
-      channelId,
-    });
+      const isParticipant = (channel.participants || []).some(
+        (p) => String(p?.user?._id || p?.user || "") === subjectId
+      );
+      const isApprovedPublic =
+        channel.privacy === "public" && channel.status === "approved";
+      if (!isParticipant && !isApprovedPublic && !isGlobalSuper) return;
+
+      if (!isGlobalSuper && orgId && channel.createdBy) {
+        const creator = await findHrmsUserById(channel.createdBy);
+        if (creator?.orgId && String(creator.orgId) !== orgId) return;
+      }
+
+      const room = String(channelId);
+      socket.join(room);
+      socket.to(room).emit("user-joined-channel", {
+        userId: socket.identity.username,
+        channelId: room,
+      });
+      socket.emit("joined-channel", {
+        message: `You have joined channel ${room}`,
+        channelId: room,
+      });
+    } catch {
+      // ignore invalid room join
+    }
   });
-  //Messages
+  //Messages (derive sender from socket.identity, support multi-tab delivery)
   socket.on("send-msg", (data, ack) => {
-    const sendUserSocket = onlineUsers.get(data?.to);
-    const senderOrg = socket.identity?.orgId || "";
-    const targetSock = sendUserSocket ? io.sockets.sockets.get(sendUserSocket) : null;
-    const targetOrg = targetSock?.identity?.orgId || "";
-    const sameOrg =
-      !senderOrg ||
-      !targetOrg ||
-      senderOrg === targetOrg ||
-      socket.identity?.globalRole === "super_admin";
-
-    if (sendUserSocket && sameOrg) {
-      socket.to(sendUserSocket).emit("msg-recieve", {
+    const verifiedFrom = socket.identity?.username;
+    if (!verifiedFrom || !data?.to) {
+      if (typeof ack === "function") ack({ ok: false, delivered: false });
+      return;
+    }
+    const targetSockets = getTargetSocketIds(data.to).filter((sid) =>
+      isSameOrgTarget(socket, sid)
+    );
+    for (const sid of targetSockets) {
+      socket.to(sid).emit("msg-recieve", {
         id: data.id,
         message: data.message,
-        sender: data.from,
+        sender: verifiedFrom,
         date: data.date || new Date(),
       });
-      socket.to(sendUserSocket).emit("getNotification", {
-        senderName: data.from,
+      socket.to(sid).emit("getNotification", {
+        senderName: verifiedFrom,
         msg: data.message,
         isRead: false,
         date: data.date || new Date(),
       });
     }
     if (typeof ack === "function") {
-      ack({ ok: true, delivered: Boolean(sendUserSocket && sameOrg) });
+      ack({ ok: true, delivered: targetSockets.length > 0 });
     }
   });
 
@@ -330,27 +489,30 @@ io.on("connection", (socket) => {
   });
 
   socket.on("send-group-msg", (data, ack) => {
-    const { chatId, message, from, senderName, chatName, id, date } = data || {};
-    if (!chatId) {
-      if (typeof ack === "function") ack({ ok: false, error: "Missing chatId" });
+    const { chatId, message, chatName, id, date } = data || {};
+    const room = String(chatId || "");
+    if (!room || !socket.rooms.has(room)) {
+      if (typeof ack === "function") ack({ ok: false, error: "Unauthorized room" });
       return;
     }
+    const verifiedUsername = socket.identity?.username || "Unknown";
+    const verifiedSubjectId = socket.identity?.subjectId || "";
 
-    socket.to(chatId).emit("group-msg-receive", {
+    socket.to(room).emit("group-msg-receive", {
       id,
       message,
-      senderName,
+      senderName: verifiedUsername,
       chatName,
-      sender: from,
-      chatId,
+      sender: verifiedSubjectId,
+      chatId: room,
       date: date || new Date(),
     });
 
-    socket.to(chatId).emit("getGroupNotification", {
-      sender: from,
+    socket.to(room).emit("getGroupNotification", {
+      sender: verifiedSubjectId,
       msg: message,
       chatName,
-      chatId,
+      chatId: room,
       isRead: false,
       date: date || new Date(),
     });
@@ -361,26 +523,28 @@ io.on("connection", (socket) => {
   });
 
   socket.on("group-file-upload", (data, ack) => {
-    const { chatId, message, from, chatName, id, date } = data || {};
-    if (!chatId) {
-      if (typeof ack === "function") ack({ ok: false, error: "Missing chatId" });
+    const { chatId, message, chatName, id, date } = data || {};
+    const room = String(chatId || "");
+    if (!room || !socket.rooms.has(room)) {
+      if (typeof ack === "function") ack({ ok: false, error: "Unauthorized room" });
       return;
     }
+    const verifiedSubjectId = socket.identity?.subjectId || "";
 
-    socket.to(chatId).emit("group-file-receive", {
+    socket.to(room).emit("group-file-receive", {
       id,
       message: data.Url,
       messageDetails: data.messageDetails,
-      chatId: chatId,
-      sender: from,
+      chatId: room,
+      sender: verifiedSubjectId,
       chatName: chatName,
       date: date || new Date(),
     });
-    socket.to(chatId).emit("getGroupNotification", {
-      sender: from,
+    socket.to(room).emit("getGroupNotification", {
+      sender: verifiedSubjectId,
       msg: message,
       chatName,
-      chatId,
+      chatId: room,
       isRead: false,
       date: date || new Date(),
     });
@@ -391,102 +555,115 @@ io.on("connection", (socket) => {
 
   //Files
   socket.on("send-file", (data, ack) => {
-    const sendUserSocket = onlineUsers.get(data?.to);
-    const senderOrg = socket.identity?.orgId || "";
-    const targetSock = sendUserSocket ? io.sockets.sockets.get(sendUserSocket) : null;
-    const targetOrg = targetSock?.identity?.orgId || "";
-    const sameOrg =
-      !senderOrg ||
-      !targetOrg ||
-      senderOrg === targetOrg ||
-      socket.identity?.globalRole === "super_admin";
-
-    if (sendUserSocket && sameOrg) {
-      socket.to(sendUserSocket).emit("file-upload", {
+    const verifiedFrom = socket.identity?.username;
+    if (!verifiedFrom || !data?.to) {
+      if (typeof ack === "function") ack({ ok: false, delivered: false });
+      return;
+    }
+    const targetSockets = getTargetSocketIds(data.to).filter((sid) =>
+      isSameOrgTarget(socket, sid)
+    );
+    for (const sid of targetSockets) {
+      socket.to(sid).emit("file-upload", {
         id: data.id,
         message: data.Url,
         messageDetails: data.messageDetails,
-        sender: data.from,
+        sender: verifiedFrom,
         date: data.date || new Date(),
       });
 
-      socket.to(sendUserSocket).emit("getNotification", {
-        senderName: data.from,
+      socket.to(sid).emit("getNotification", {
+        senderName: verifiedFrom,
         msg: data.message,
         isRead: false,
         date: data.date || new Date(),
       });
     }
     if (typeof ack === "function") {
-      ack({ ok: true, delivered: Boolean(sendUserSocket && sameOrg) });
+      ack({ ok: true, delivered: targetSockets.length > 0 });
     }
   });
 
-  //voice calling
-
-  socket.on("outgoing-voice-call", (data) => {
-
-    const sendUserSocket = onlineUsers.get(data.to)
-    if (sendUserSocket) {
-      socket.to(sendUserSocket).emit("incoming-voice-call", {
-        from: data.from,
-        to: data.to,
-        message: data.message,
-        profilePicture: data.profilePicture
-      });
-    }
-  })
-
-  socket.on("reject-voice-call", (data) => {
-    const sendUserSocket = onlineUsers.get(data.to);
-    if (sendUserSocket) {
-      socket.to(sendUserSocket).emit("voice-call-rejected", {});
+  //voice calling (enforce org isolation & verified sender)
+  socket.on("outgoing-voice-call", (data = {}) => {
+    const verifiedFrom = socket.identity?.username;
+    if (!verifiedFrom || !data.to) return;
+    for (const sid of getTargetSocketIds(data.to)) {
+      if (isSameOrgTarget(socket, sid)) {
+        socket.to(sid).emit("incoming-voice-call", {
+          from: verifiedFrom,
+          to: data.to,
+          message: data.message,
+          profilePicture: data.profilePicture,
+        });
+      }
     }
   });
 
-  socket.on("accept-incoming-call", ({ id }) => {
-    const sendUserSocket = onlineUsers.get(id);
-    socket.to(sendUserSocket).emit("voice-call-accepted");
+  socket.on("reject-voice-call", (data = {}) => {
+    if (!data.to) return;
+    for (const sid of getTargetSocketIds(data.to)) {
+      if (isSameOrgTarget(socket, sid)) {
+        socket.to(sid).emit("voice-call-rejected", {});
+      }
+    }
   });
 
-  socket.on("end-voice-call", ({ from, to }) => {
-    const receiverSocketId = onlineUsers.get(to);
-    if (receiverSocketId) {
-      io.to(receiverSocketId).emit("voice-call-ended", { from });
+  socket.on("accept-incoming-call", ({ id } = {}) => {
+    if (!id) return;
+    for (const sid of getTargetSocketIds(id)) {
+      if (isSameOrgTarget(socket, sid)) {
+        socket.to(sid).emit("voice-call-accepted");
+        socket.to(sid).emit("accept-video-call");
+      }
+    }
+  });
+
+  socket.on("end-voice-call", ({ to } = {}) => {
+    const verifiedFrom = socket.identity?.username;
+    if (!to || !verifiedFrom) return;
+    for (const sid of getTargetSocketIds(to)) {
+      if (isSameOrgTarget(socket, sid)) {
+        io.to(sid).emit("voice-call-ended", { from: verifiedFrom });
+      }
     }
   });
 
   //video call
-  socket.on("outgoing-video-call", (data) => {
-    const sendUserSocket = onlineUsers.get(data.to);
-    if (sendUserSocket) {
-      socket.to(sendUserSocket).emit("incoming-video-call", {
-        from: data.from,
-        to: data.to,
-        message: data.message,
-      });
+  socket.on("outgoing-video-call", (data = {}) => {
+    const verifiedFrom = socket.identity?.username;
+    if (!verifiedFrom || !data.to) return;
+    for (const sid of getTargetSocketIds(data.to)) {
+      if (isSameOrgTarget(socket, sid)) {
+        socket.to(sid).emit("incoming-video-call", {
+          from: verifiedFrom,
+          to: data.to,
+          message: data.message,
+        });
+      }
     }
   });
 
-  socket.on("reject-video-call", (data) => {
-    const sendUserSocket = onlineUsers.get(data.to)
-    if (sendUserSocket) {
-      socket.to(sendUserSocket).emit("video-call-rejected", {
-        from: data.from,
-        to: data.to,
-      });
+  socket.on("reject-video-call", (data = {}) => {
+    const verifiedFrom = socket.identity?.username;
+    if (!verifiedFrom || !data.to) return;
+    for (const sid of getTargetSocketIds(data.to)) {
+      if (isSameOrgTarget(socket, sid)) {
+        socket.to(sid).emit("video-call-rejected", {
+          from: verifiedFrom,
+          to: data.to,
+        });
+      }
     }
-  })
-
-  socket.on("accept-incoming-call", ({ id }) => {
-    const sendUserSocket = onlineUsers.get(id);
-    socket.to(sendUserSocket).emit("accept-video-call");
   });
 
-  socket.on("end-video-call", ({ from, to }) => {
-    const receiverSocketId = onlineUsers.get(to);
-    if (receiverSocketId) {
-      io.to(receiverSocketId).emit("Video-call-ended", { from });
+  socket.on("end-video-call", ({ to } = {}) => {
+    const verifiedFrom = socket.identity?.username;
+    if (!to || !verifiedFrom) return;
+    for (const sid of getTargetSocketIds(to)) {
+      if (isSameOrgTarget(socket, sid)) {
+        io.to(sid).emit("Video-call-ended", { from: verifiedFrom });
+      }
     }
   });
 
@@ -547,129 +724,120 @@ io.on("connection", (socket) => {
     socket.to(chatId).emit("user-picked-up", { userId: pickedUpBy, chatId });
   });
 
-  // Channels
-
-  socket.on("channel-approval-request", (channelData) => {
-    const { channelId, channelName, createdBy, creatorRole, privacy } = channelData
-
-    if (channelData) {
-
-      onlineUsers.forEach((value, key) => {
-        console.log("value", value);
-        if (value && key !== createdBy) {
-          io.to(value).emit("notify-admin", {
-            channelId, channelName, createdBy, creatorRole, privacy
-          })
-          console.log(`Notification sent to ${key} (socket ID: ${value})`);
-          console.log("Notification Data:", {
-            channelId,
-            channelName,
-            createdBy,
-            creatorRole,
-            privacy,
-          });
-
-        }
-      })
+  // Channels (org-scoped approval notifications & room-validated channel sends)
+  socket.on("channel-approval-request", (channelData = {}) => {
+    const { channelId, channelName, creatorRole, privacy } = channelData;
+    const orgId = socket.identity?.orgId || "";
+    const verifiedCreator = socket.identity?.username || "";
+    if (!channelId) return;
+    const payload = {
+      channelId,
+      channelName,
+      createdBy: verifiedCreator,
+      creatorRole,
+      privacy,
+    };
+    if (orgId) {
+      socket.to(`org:${orgId}`).emit("notify-admin", payload);
     }
-  })
+  });
 
-  // Assuming you already have an object 'onlineUsers' that maps user IDs to socket IDs
-  socket.on("channel-approve", (channelData) => {
+  socket.on("channel-approve", (channelData = {}) => {
+    const isAdmin =
+      socket.identity?.role === "admin" ||
+      socket.identity?.globalRole === "super_admin";
+    if (!isAdmin) return;
     const { channelId, channelName, createdBy, creatorRole } = channelData;
-
-    console.log("channelData", channelData);
-
-    if (channelData) {
-      // Check if the creator of the channel is online
-      if (onlineUsers.has(createdBy)) {
-        const creatorSocketId = onlineUsers.get(createdBy);
-
-        // Emit the approval notification to the creator
-        io.to(creatorSocketId).emit("channel-approved", {
+    for (const sid of getTargetSocketIds(createdBy)) {
+      if (isSameOrgTarget(socket, sid)) {
+        io.to(sid).emit("channel-approved", {
           channelId,
           channelName,
           createdBy,
           creatorRole,
-          message: `Your channel "${channelName}" has been approved by an admin.`
+          message: `Your channel "${channelName}" has been approved by an admin.`,
         });
-      } else {
-        console.log(`User with ID ${createdBy} is not online.`);
       }
     }
   });
 
-  socket.on("channel-reject", (channelData) => {
-    const { channelId, channelName, createdBy, creatorRole } = channelData
-    if (channelData) {
-      if (onlineUsers.has(createdBy)) {
-        const creatorSocketId = onlineUsers.get(createdBy)
-        io.to(creatorSocketId).emit("channel-rejected", {
+  socket.on("channel-reject", (channelData = {}) => {
+    const isAdmin =
+      socket.identity?.role === "admin" ||
+      socket.identity?.globalRole === "super_admin";
+    if (!isAdmin) return;
+    const { channelId, channelName, createdBy, creatorRole } = channelData;
+    for (const sid of getTargetSocketIds(createdBy)) {
+      if (isSameOrgTarget(socket, sid)) {
+        io.to(sid).emit("channel-rejected", {
           channelId,
           channelName,
           createdBy,
           creatorRole,
-          message: `Your channel "${channelName}" has been rejected by an admin.`
-        })
-      } else {
-        console.log(`User with ID ${createdBy} is not online.`);
+          message: `Your channel "${channelName}" has been rejected by an admin.`,
+        });
       }
     }
-  })
+  });
 
   socket.on("send-channel-msg", (data, ack) => {
-    const { channelId, message, from, senderName, id, date } = data || {};
-    if (!channelId) {
-      if (typeof ack === "function") ack({ ok: false, error: "Missing channelId" });
+    const { channelId, message, id, date } = data || {};
+    const room = String(channelId || "");
+    if (!room || !socket.rooms.has(room)) {
+      if (typeof ack === "function") ack({ ok: false, error: "Unauthorized channel room" });
       return;
     }
+    const verifiedUsername = socket.identity?.username || "Unknown";
+    const verifiedSubjectId = socket.identity?.subjectId || "";
 
-    socket.to(channelId).emit("channel-msg-receive", {
+    socket.to(room).emit("channel-msg-receive", {
       id,
       message,
-      senderName,
-      sender: from,
-      channelId: channelId,
+      senderName: verifiedUsername,
+      sender: verifiedSubjectId,
+      channelId: room,
       date: date || new Date(),
     });
-    socket.to(channelId).emit("getChannelNotification", {
-      sender: from,
+    socket.to(room).emit("getChannelNotification", {
+      sender: verifiedSubjectId,
       msg: message,
-      channelId: channelId,
+      channelId: room,
       isRead: false,
       date: date || new Date(),
     });
     if (typeof ack === "function") {
       ack({ ok: true });
     }
-  })
+  });
 
   socket.on("channel-file-upload", (data, ack) => {
-    const { channelId, message, from, id, date } = data || {};
-    if (!channelId) {
-      if (typeof ack === "function") ack({ ok: false, error: "Missing channelId" });
+    const { channelId, message, id, date } = data || {};
+    const room = String(channelId || "");
+    if (!room || !socket.rooms.has(room)) {
+      if (typeof ack === "function") ack({ ok: false, error: "Unauthorized channel room" });
       return;
     }
+    const verifiedSubjectId = socket.identity?.subjectId || "";
 
-    socket.to(channelId).emit("channel-file-receive", {
+    socket.to(room).emit("channel-file-receive", {
       id,
       message: data.Url,
-      from: from,
-      sender: from,
+      from: verifiedSubjectId,
+      sender: verifiedSubjectId,
       messageDetails: data.messageDetails,
-      channelId: channelId,
+      channelId: room,
       date: date || new Date(),
-    })
+    });
 
-    socket.to(channelId).emit("getChannelNotification", {
-      sender: from,
+    socket.to(room).emit("getChannelNotification", {
+      sender: verifiedSubjectId,
       msg: message,
-      channelId: channelId,
+      channelId: room,
       isRead: false,
       date: date || new Date(),
-    })
+    });
     if (typeof ack === "function") {
       ack({ ok: true });
     }
-  })
+  });
 })

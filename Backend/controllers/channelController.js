@@ -8,18 +8,15 @@ const {
 
 const addChannel = async (req, res) => {
   try {
-    const { name, description, privacy, participants } = req.body;
-    const createdBy = req.params.id;
+    const { name, description, privacy, participants = [] } = req.body;
+    const createdBy = String(req.identity?.subjectId || "");
+    if (!createdBy || !name || !Array.isArray(participants)) {
+      return res.status(400).json({
+        success: false,
+        message: "Channel name and participants are required",
+      });
+    }
 
-    // // Validate input
-    // if (!name || !createdBy || !participants || participants.length === 0) {
-    //   return res.status(400).json({
-    //     success: false,
-    //     message: "Channel name, createdBy, and participants are required",
-    //   });
-    // }
-
-    // Check if the creator exists
     const userExists = await findHrmsUserById(createdBy);
     if (!userExists) {
       return res.status(404).json({
@@ -28,7 +25,10 @@ const addChannel = async (req, res) => {
       });
     }
 
-    const isAdmin = userExists.role === "admin";
+    const isAdmin =
+      req.identity?.role === "admin" ||
+      req.identity?.globalRole === "super_admin" ||
+      userExists.role === "admin";
 
     // Validate participants & organization boundary
     const isGlobalSuper = req.identity?.globalRole === "super_admin";
@@ -111,9 +111,14 @@ if (privacy === 'public' && !isAdmin) {
 
 const approveChannel = async (req, res) => {
   try {
-    const { channelId, adminId } = req.params;
+    const { channelId } = req.params;
+    const adminId = String(req.identity?.subjectId || "");
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
     const adminUser = await findHrmsUserById(adminId);
-    if (!adminUser || adminUser.role !== "admin") {
+    if (
+      !adminUser ||
+      (req.identity?.role !== "admin" && !isGlobalSuper && adminUser.role !== "admin")
+    ) {
       return res.status(403).json({
         success: false,
         message: "Only admins can approve channels",
@@ -126,6 +131,16 @@ const approveChannel = async (req, res) => {
         success: false,
         message: "Channel not found",
       });
+    }
+
+    if (!isGlobalSuper && req.identity?.orgId && channel.createdBy) {
+      const creator = await findHrmsUserById(channel.createdBy);
+      if (creator?.orgId && String(creator.orgId) !== String(req.identity.orgId)) {
+        return res.status(403).json({
+          success: false,
+          message: "Forbidden: Cross-organization channel approval denied",
+        });
+      }
     }
 
     if (channel.status === "approved") {
@@ -243,16 +258,31 @@ const getAllChannels = async (req, res) => {
 
 const rejectChannel = async (req, res) => {
   try {
-    const { channelId, adminId } = req.params;
+    const { channelId } = req.params;
+    const adminId = String(req.identity?.subjectId || "");
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
     const adminUser = await findHrmsUserById(adminId);
 
-    if (!adminUser || adminUser.role !== "admin") {
+    if (
+      !adminUser ||
+      (req.identity?.role !== "admin" && !isGlobalSuper && adminUser.role !== "admin")
+    ) {
       return res.status(403).json({ success: false, message: "Only admins can reject channels" });
     }
 
     const channels = await Channel.findById(channelId);
     if (!channels) {
       return res.status(404).json({ success: false, message: "Channel not found" });
+    }
+
+    if (!isGlobalSuper && req.identity?.orgId && channels.createdBy) {
+      const creator = await findHrmsUserById(channels.createdBy);
+      if (creator?.orgId && String(creator.orgId) !== String(req.identity.orgId)) {
+        return res.status(403).json({
+          success: false,
+          message: "Forbidden: Cross-organization channel rejection denied",
+        });
+      }
     }
 
     if (channels.status === "rejected") {
@@ -277,7 +307,9 @@ const rejectChannel = async (req, res) => {
 
 const joinChannel = async(req,res)=>{
  try {
-  const { channelId, userId } = req.params
+  const { channelId } = req.params;
+  const userId = String(req.identity?.subjectId || "");
+  const isGlobalSuper = req.identity?.globalRole === "super_admin";
   const channel = await Channel.findById(channelId)
 
   if(!channel ){
@@ -285,6 +317,16 @@ const joinChannel = async(req,res)=>{
       success: false,
       message: "Channel not found",
     });
+  }
+
+  if (!isGlobalSuper && req.identity?.orgId && channel.createdBy) {
+    const creator = await findHrmsUserById(channel.createdBy);
+    if (creator?.orgId && String(creator.orgId) !== String(req.identity.orgId)) {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden: Cross-organization channel access denied",
+      });
+    }
   }
 
   //Check if the channel is public and approved

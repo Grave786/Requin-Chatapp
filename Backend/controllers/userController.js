@@ -181,6 +181,10 @@ const logOut = async (req, res) => {
         appCode: "CHAT",
         ip: req.ip,
       });
+      const io = req.app?.get("io");
+      if (io) {
+        io.in(`user:${String(req.identity.subjectId)}`).disconnectSockets(true);
+      }
     }
     return res.status(200).send();
   } catch (error) {

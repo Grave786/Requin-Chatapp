@@ -1,9 +1,10 @@
 const {register, login, getAllUsers, logOut, updateUserDetails, fetchingCurrentUserDetails, allUsers, updateUserStatus} = require("../controllers/userController")
 const { verifyToken, requireChatAdmin, requirePermission } = require("../middleware/authMiddleware")
+const { loginRateLimiter } = require("../middleware/rateLimitMiddleware")
 const router = require("express").Router();
 
 router.post("/register", register);
-router.post("/login",login);
+router.post("/login", loginRateLimiter, login);
 router.post("/updateUserDetails/:id", verifyToken, requirePermission("chat:read"), updateUserDetails);
 router.put("/status/:userId", verifyToken, requirePermission("chat:read"), updateUserStatus);
 router.get("/fetchingCurrentUserDetails/:id", verifyToken, requirePermission("chat:read"), fetchingCurrentUserDetails);

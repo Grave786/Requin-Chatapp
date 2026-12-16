@@ -1,8 +1,16 @@
+const mongoose = require("mongoose");
 const Messages = require("../models/messageModel");
 const Chat = require("../models/chatModel");
 const Channel = require("../models/ChannelModel")
 const { hydrateDocsWithHrmsUsers, findHrmsUserById, listAuthorizedChatUsers } = require("../utils/hrmsIdentityResolver");
 const { buildNotificationPreview, createAndDispatchNotifications, setSocketContext } = require("../utils/notificationService");
+const {
+  validateUploadFile,
+  buildUniqueObjectKey,
+  uploadPrivateObject,
+  signSpacesUrl,
+} = require("../utils/fileUploadGuard");
+const { authorizeMessageConversation } = require("../utils/conversationAuth");
 const AWS = require("aws-sdk");
 const path = require("path"); // Import path module
 require("dotenv").config();
@@ -115,50 +123,130 @@ const s3 = new AWS.S3({
 
 const addMessage = async (req, res, next) => {
   try {
-      const { from, to, message } = req.body;
-
-      // Create the message document
-      const data = await Messages.create({
-          message: { text: message },
-          users: [from, to], 
-          sender: from, 
-      });
-
-      dispatchDmNotification({
-        req,
-        toUsername: to,
-        text: message,
-        messageId: data._id,
-        type: "dm",
-      });
-
-      return res.json({
-          status: 200,
-          success: true,
-          msg: "Message added successfully.",
-          data: data,
-      });
-  } 
-  catch (error) {
-      console.error("Error adding message:", error);
+    const senderId = String(req.identity?.subjectId || "");
+    const { to, message } = req.body || {};
+    if (!senderId || !to || !String(message || "").trim()) {
       return res.status(400).json({
-          status: 400,
-          msg: error.message || "An error occurred",
+        status: 400,
+        msg: "Recipient and message are required.",
       });
+    }
+
+    const orgId = req.identity?.orgId || "";
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+    const [senderUser, candidates] = await Promise.all([
+      findHrmsUserById(senderId),
+      listAuthorizedChatUsers({
+        excludeId: null,
+        search: to,
+        orgId,
+        isGlobalSuper,
+      }),
+    ]);
+
+    if (!senderUser?.username) {
+      return res.status(401).json({ status: 401, msg: "Unauthorized" });
+    }
+
+    const targetKey = String(to).trim().toLowerCase();
+    const recipient = (candidates || []).find(
+      (u) => String(u?.username || "").trim().toLowerCase() === targetKey
+    );
+    if (!recipient?.username) {
+      return res.status(403).json({
+        status: 403,
+        msg: "Forbidden: Recipient not accessible in your organization.",
+      });
+    }
+
+    const from = senderUser.username;
+    const data = await Messages.create({
+      message: { text: message },
+      users: [from, recipient.username],
+      sender: from,
+    });
+
+    dispatchDmNotification({
+      req,
+      toUsername: recipient.username,
+      text: message,
+      messageId: data._id,
+      type: "dm",
+    });
+
+    return res.json({
+      status: 200,
+      success: true,
+      msg: "Message added successfully.",
+      data: data,
+    });
+  } catch (error) {
+    console.error("Error adding message:", error);
+    return res.status(400).json({
+      status: 400,
+      msg: error.message || "An error occurred",
+    });
   }
 };
 
 // api to get all the text messages for single user (supports optional limit & before cursor)
 const getallMessage = async (req, res) => {
   try {
-    const { from, to } = req.body;
-    const rawLimit = req.body.limit ?? req.query.limit;
-    const rawBefore = req.body.before ?? req.query.before;
-    const hasPagination = rawLimit !== undefined || rawBefore !== undefined;
+    const actorId = String(req.identity?.subjectId || "");
+    const actor = await findHrmsUserById(actorId);
+    if (!actor?.username) {
+      return res.status(401).json({ status: 401, msg: "Unauthorized" });
+    }
+
+    const requestedFrom = req.body?.from;
+    if (
+      requestedFrom &&
+      String(requestedFrom).trim().toLowerCase() !==
+        actor.username.trim().toLowerCase()
+    ) {
+      return res.status(403).json({
+        status: 403,
+        msg: "Forbidden: Cannot read another user's conversation.",
+      });
+    }
+
+    const from = actor.username;
+    const { to } = req.body || {};
+    if (!to) {
+      return res.status(400).json({ status: 400, msg: "Recipient is required." });
+    }
+
+    const orgId = req.identity?.orgId || "";
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+    const candidates = await listAuthorizedChatUsers({
+      excludeId: null,
+      search: to,
+      orgId,
+      isGlobalSuper,
+    });
+    const targetKey = String(to).trim().toLowerCase();
+    const peer = (candidates || []).find(
+      (u) => String(u?.username || "").trim().toLowerCase() === targetKey
+    );
+    if (!peer && targetKey !== from.trim().toLowerCase() && !isGlobalSuper) {
+      return res.status(403).json({
+        status: 403,
+        msg: "Forbidden: Cross-organization conversation access denied.",
+      });
+    }
+    const peerUsername = peer?.username || to;
+
+    const rawLimit = req.body?.limit;
+    const rawBefore = req.body?.before;
+    const parsedLimit =
+      rawLimit !== undefined && rawLimit !== null && rawLimit !== ""
+        ? parseInt(rawLimit, 10)
+        : NaN;
+    const hasPagination = !Number.isNaN(parsedLimit);
 
     const query = {
       users: {
-        $all: [from, to],
+        $all: [from, peerUsername],
       },
       parentMessageId: null,
       $and: [
@@ -167,41 +255,40 @@ const getallMessage = async (req, res) => {
       ],
     };
 
-    if (rawBefore) {
-      const beforeDate = new Date(rawBefore);
-      if (!isNaN(beforeDate.getTime())) {
-        query.createdAt = { $lt: beforeDate };
-      }
+    if (hasPagination && rawBefore && mongoose.isValidObjectId(rawBefore)) {
+      query._id = { $lt: rawBefore };
     }
 
     if (hasPagination) {
-      const safeLimit = Math.max(1, Math.min(100, Number(rawLimit) || 30));
+      const safeLimit = Math.max(1, Math.min(100, parsedLimit));
       const docs = await Messages.find(query)
-        .sort({ createdAt: -1 })
+        .sort({ _id: -1 })
         .limit(safeLimit + 1)
         .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1 })
         .lean();
 
       const hasMore = docs.length > safeLimit;
       const sliced = docs.slice(0, safeLimit).reverse();
-      const projectedMessages = sliced.map((msg) => ({
-        fromSelf: msg.sender?.toString() === from,
-        message: msg.message?.text || "",
-        messageDetails: msg.messageDetails,
-        messageType: msg.messageType || undefined,
-        call: msg.call || null,
-        date: msg.createdAt,
-        deliveredAt: msg.deliveredAt || null,
-        readAt: msg.readAt || null,
-        replyCount: Number(msg.replyCount || 0),
-        lastReplyAt: msg.lastReplyAt || null,
-        lastReplySenderName: msg.lastReplySenderName || "",
-        isDeleted: Boolean(msg.isDeleted),
-        editedAt: msg.editedAt || null,
-        Id: msg._id,
-        id: msg._id,
-      }));
-      const nextCursor = projectedMessages.length > 0 ? projectedMessages[0].date : null;
+      const projectedMessages = await Promise.all(
+        sliced.map(async (msg) => ({
+          fromSelf: msg.sender?.toString() === from,
+          message: await signSpacesUrl(msg.message?.text || ""),
+          messageDetails: msg.messageDetails,
+          messageType: msg.messageType || undefined,
+          call: msg.call || null,
+          date: msg.createdAt,
+          deliveredAt: msg.deliveredAt || null,
+          readAt: msg.readAt || null,
+          replyCount: Number(msg.replyCount || 0),
+          lastReplyAt: msg.lastReplyAt || null,
+          lastReplySenderName: msg.lastReplySenderName || "",
+          isDeleted: Boolean(msg.isDeleted),
+          editedAt: msg.editedAt || null,
+          Id: msg._id,
+          id: msg._id,
+        }))
+      );
+      const nextCursor = projectedMessages.length > 0 ? projectedMessages[0].Id : null;
 
       return res.json({
         success: true,
@@ -216,23 +303,25 @@ const getallMessage = async (req, res) => {
       .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1 })
       .lean();
 
-    const projectedMessages = messages.map((msg) => ({
-      fromSelf: msg.sender?.toString() === from,
-      message: msg.message?.text || "",
-      messageDetails: msg.messageDetails,
-      messageType: msg.messageType || undefined,
-      call: msg.call || null,
-      date: msg.createdAt,
-      deliveredAt: msg.deliveredAt || null,
-      readAt: msg.readAt || null,
-      replyCount: Number(msg.replyCount || 0),
-      lastReplyAt: msg.lastReplyAt || null,
-      lastReplySenderName: msg.lastReplySenderName || "",
-      isDeleted: Boolean(msg.isDeleted),
-      editedAt: msg.editedAt || null,
-      Id: msg._id,
-      id: msg._id,
-    }));
+    const projectedMessages = await Promise.all(
+      messages.map(async (msg) => ({
+        fromSelf: msg.sender?.toString() === from,
+        message: await signSpacesUrl(msg.message?.text || ""),
+        messageDetails: msg.messageDetails,
+        messageType: msg.messageType || undefined,
+        call: msg.call || null,
+        date: msg.createdAt,
+        deliveredAt: msg.deliveredAt || null,
+        readAt: msg.readAt || null,
+        replyCount: Number(msg.replyCount || 0),
+        lastReplyAt: msg.lastReplyAt || null,
+        lastReplySenderName: msg.lastReplySenderName || "",
+        isDeleted: Boolean(msg.isDeleted),
+        editedAt: msg.editedAt || null,
+        Id: msg._id,
+        id: msg._id,
+      }))
+    );
     res.json(projectedMessages);
   } catch (error) {
     return res.json({
@@ -503,37 +592,42 @@ const getMsgHistory = async (req, res) => {
 const getUploadFile = async (req, res) => {
   try {
     const uploadFiles = req.files;
-    const { from, to } = req.body;
+    const { to } = req.body;
+    const senderId = String(req.identity?.subjectId || "");
+    const actor = await findHrmsUserById(senderId);
+    if (!actor?.username) {
+      return res.status(401).json({ status: 401, message: "Unauthorized" });
+    }
+    const from = actor.username;
 
-    // Validate input
-    if (!uploadFiles || !uploadFiles.files || !uploadFiles.files.data || !uploadFiles.files.name) {
+    // Validate input & file safety
+    if (!uploadFiles || !uploadFiles.files) {
       return res.status(400).json({ status: 400, message: "No files found in the request." });
     }
-
-    // Upload file to S3
-    const awsuploads = await uploadFileOnly(
-      uploadFiles.files.data,
-      uploadFiles.files.name,
-      ""
-    );
-
-    // Check AWS upload response
-    if (awsuploads.statusCode !== 200) {
-      return res.status(500).json({
-        status: 500,
-        message: "File upload failed.",
-        error: awsuploads.error,
-      });
+    const validation = validateUploadFile(uploadFiles.files);
+    if (!validation.ok) {
+      return res.status(400).json({ status: 400, message: validation.error });
     }
 
-    // Extract file name from URL
-    const uploadedFileUrl = awsuploads.data;
-    const fileName = path.basename(uploadedFileUrl);
+    const key = buildUniqueObjectKey("dm", validation.cleanName);
+    const uploaded = await uploadPrivateObject({
+      buffer: uploadFiles.files.data,
+      key,
+      contentType: validation.mime,
+      originalName: validation.cleanName,
+    });
+
+    const uploadedFileUrl = uploaded.Location;
+    const fileName = validation.cleanName;
 
     // Save message in the database
     const data = new Messages({
       message: { text: uploadedFileUrl || "" },
-      messageDetails: { fileName },
+      messageDetails: {
+        fileName,
+        fileSize: validation.size,
+        mimeType: validation.mime,
+      },
       users: [from, to],
       sender: from,
     });
@@ -548,10 +642,16 @@ const getUploadFile = async (req, res) => {
       type: "dm",
     });
 
+    const signedUrl = await signSpacesUrl(uploadedFileUrl);
+    const responseData = {
+      ...data.toObject(),
+      message: { text: signedUrl },
+    };
+
     return res.status(200).json({
       status: 200,
       msg: "File uploaded successfully.",
-      data: data,
+      data: responseData,
     });
   } catch (error) {
     console.error("Error in getUploadFile:", error);
@@ -622,78 +722,91 @@ const getaudioUrl = async (req, res) => {
 
 const getUploadFileUrl = async (req, res) => {
   try {
-    const fileUrl = req.body.file;
-    const getFile = await get_secure_url(fileUrl);
+    const fileUrl = req.body?.file;
+    const messageId = req.body?.messageId;
+    if (!fileUrl && !messageId) {
+      return res.status(400).json({ status: 400, msg: "file or messageId is required" });
+    }
 
-    return res.status(200).json({
-      status: 200,
-      data: getFile,
-    });
+    if (messageId) {
+      const msg = await Messages.findById(messageId).lean();
+      if (!msg) {
+        return res.status(404).json({ status: 404, msg: "Message not found" });
+      }
+      const authz = await authorizeMessageConversation(msg, req.identity);
+      if (!authz.allowed) {
+        return res.status(authz.status || 403).json({ status: 403, msg: authz.msg });
+      }
+      const signed = await signSpacesUrl(msg.message?.text || "", {
+        downloadName: req.body?.download ? msg.messageDetails?.fileName : "",
+      });
+      return res.status(200).json({ status: 200, data: signed });
+    }
+
+    const actor = await findHrmsUserById(req.identity?.subjectId);
+    if (!actor?.username) {
+      return res.status(401).json({ status: 401, msg: "Unauthorized" });
+    }
+    const candidate = await Messages.findOne({ "message.text": String(fileUrl) }).lean();
+    if (candidate) {
+      const authz = await authorizeMessageConversation(candidate, req.identity);
+      if (!authz.allowed) {
+        return res.status(403).json({ status: 403, msg: "Forbidden" });
+      }
+    }
+
+    const signed = await signSpacesUrl(String(fileUrl));
+    return res.status(200).json({ status: 200, data: signed });
   } catch (error) {
-    return res.json({
+    return res.status(400).json({
       status: 400,
       msg: error.message,
     });
   }
 };
 
-const uploadFileOnly = (fileContent, fileName, ContentEncoding) => {
-  // Setting up S3 upload parameters
-  var params = {
-    Bucket: process.env.AWS_BUCKETNAME,
-    Key: fileName,
-    Body: fileContent,
-    ACL:'public-read'
-  };
-
-  if (ContentEncoding) {
-    params.ContentEncoding = ContentEncoding;
-  }
-
-  // Uploading files to the bucket
-  return new Promise((resolve, reject) => {
-    s3.upload(params, function (err, data) {
-      if (err) {
-        resolve({
-          statusCode: 500,
-          error: err,
-        });
-        return;
-      }
-      resolve({
-        statusCode: 200,
-        data: data.Location,
-      });
+const uploadFileOnly = async (fileContent, fileName, ContentEncoding) => {
+  const key = buildUniqueObjectKey("uploads", fileName);
+  try {
+    const uploaded = await uploadPrivateObject({
+      buffer: fileContent,
+      key,
+      originalName: fileName,
     });
-  });
+    return { statusCode: 200, data: uploaded.Location };
+  } catch (err) {
+    return { statusCode: 500, error: err };
+  }
 };
 
 const sendMessageToGroup = async (req, res) => {
   const {
     chatId,
     chatName,
-    senderName,
-    senderId,
     messageContent,
     messageDetails,
   } = req.body;
 
-  // if (!chatId || !senderId || !messageContent) {
-  //   return res.status(400).json({ error: "All fields are required." });
-  // }
+  const senderId = String(req.identity?.subjectId || "");
 
   try {
+    const senderUser = await findHrmsUserById(senderId);
+    if (!senderUser) {
+      return res.status(401).json({ error: "Unauthorized" });
+    }
+    const senderName = senderUser.username;
+
     const chat = await Chat.findById(chatId);
 
     if (!chat) {
       return res.status(404).json({ error: "Chat not found." });
     }
     const userInChat = chat.users.find(
-      (user) => user.userId && user.userId.toString() === senderId.toString()
+      (user) => user.userId && user.userId.toString() === senderId
     );
 
     if (!userInChat) {
-      return res.status(400).json({ error: "User is not part of the group." });
+      return res.status(403).json({ error: "User is not part of the group." });
     }
 
     if (userInChat.status === "left") {
@@ -750,7 +863,11 @@ const getGroupMessages = async (req, res) => {
     const { chatId, userId } = req.params;
     const rawLimit = req.query.limit;
     const rawBefore = req.query.before;
-    const hasPagination = rawLimit !== undefined || rawBefore !== undefined;
+    const parsedLimit =
+      rawLimit !== undefined && rawLimit !== null && rawLimit !== ""
+        ? parseInt(rawLimit, 10)
+        : NaN;
+    const hasPagination = !Number.isNaN(parsedLimit);
 
     const chat = await Chat.findById(chatId).select("isGroupChat users").lean();
 
@@ -771,26 +888,19 @@ const getGroupMessages = async (req, res) => {
     }
 
     const condition = { chat: chatId, parentMessageId: null };
-    const upperBound =
-      userDetail.status === "left" && userDetail.leftAt
-        ? new Date(userDetail.leftAt)
-        : null;
-    const beforeDate = rawBefore ? new Date(rawBefore) : null;
-
-    if (upperBound && beforeDate && !isNaN(beforeDate.getTime())) {
-      condition.createdAt = { $lt: beforeDate < upperBound ? beforeDate : upperBound };
-    } else if (upperBound) {
-      condition.createdAt = { $lt: upperBound };
-    } else if (beforeDate && !isNaN(beforeDate.getTime())) {
-      condition.createdAt = { $lt: beforeDate };
+    if (userDetail.status === "left" && userDetail.leftAt) {
+      condition.createdAt = { $lt: new Date(userDetail.leftAt) };
+    }
+    if (hasPagination && rawBefore && mongoose.isValidObjectId(rawBefore)) {
+      condition._id = { $lt: rawBefore };
     }
 
     let rawMessages;
     let hasMore = false;
     if (hasPagination) {
-      const safeLimit = Math.max(1, Math.min(100, Number(rawLimit) || 30));
+      const safeLimit = Math.max(1, Math.min(100, parsedLimit));
       const docs = await Messages.find(condition)
-        .sort({ createdAt: -1 })
+        .sort({ _id: -1 })
         .limit(safeLimit + 1)
         .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1 })
         .lean();
@@ -824,7 +934,7 @@ const getGroupMessages = async (req, res) => {
       },
     }));
 
-    const nextCursor = projectedMessages.length > 0 ? projectedMessages[0].date : null;
+    const nextCursor = projectedMessages.length > 0 ? projectedMessages[0].id : null;
 
     return res.json({
       success: true,
@@ -843,14 +953,21 @@ const getGroupMessages = async (req, res) => {
 const getUploadFileForGroup = async (req, res) => {
   try {
     const uploadFiles = req.files;
-    const { chatName, senderName, sender, chatId } = req.body
-    
+    const { chatName, chatId } = req.body;
+    const sender = String(req.identity?.subjectId || "");
+    const actor = await findHrmsUserById(sender);
+    const senderName = actor?.username || "Unknown";
 
     if (!chatId || !sender) {
       return res.status(400).json({
         status: 400,
-        message: "Sender and Chat ID are required.",
+        message: "Chat ID is required.",
       });
+    }
+
+    const validation = validateUploadFile(uploadFiles?.files);
+    if (!validation.ok) {
+      return res.status(400).json({ status: 400, message: validation.error });
     }
 
     const chat = await Chat.findById(chatId);
@@ -863,12 +980,12 @@ const getUploadFileForGroup = async (req, res) => {
     }
 
     const userInChat = chat.users.find(
-      (user) => user.userId && user.userId.toString() === sender.toString()
+      (user) => user.userId && user.userId.toString() === sender
     );
 
     if (!userInChat) {
-      return res.status(400).json({
-        status: 400,
+      return res.status(403).json({
+        status: 403,
         message: "User is not part of the group.",
       });
     }
@@ -880,19 +997,20 @@ const getUploadFileForGroup = async (req, res) => {
         message: "You have left the group and cannot upload files.",
       });
     }
-    
-    const awsuploads = await uploadFileOnly(
-      uploadFiles.files.data,
-      uploadFiles.files.name,
-      ""
-    );
 
-    // Extract file name from URL
-    const uploadedFileUrl = awsuploads.data; // URL returned by S3 upload
-    const fileName = path.basename(uploadedFileUrl);
+    const key = buildUniqueObjectKey("group", validation.cleanName);
+    const uploaded = await uploadPrivateObject({
+      buffer: uploadFiles.files.data,
+      key,
+      contentType: validation.mime,
+      originalName: validation.cleanName,
+    });
+
+    const uploadedFileUrl = uploaded.Location;
+    const fileName = validation.cleanName;
     const data = new Messages({
-      message: { text: awsuploads.data },
-       messageDetails: {fileName},
+      message: { text: uploadedFileUrl },
+      messageDetails: { fileName, fileSize: validation.size, mimeType: validation.mime },
       users: chat.users.map((user) => user._id),
       sender: sender,
       chatName: chatName,
@@ -1208,10 +1326,22 @@ const startGroupVideoCall = async (req, res) => {
 
 const sendMessageToChannel = async (req,res)=>{
 try {
-  const {channelId, senderId,senderName, messageContent, messageDetails} = req.body
+  const {channelId, messageContent, messageDetails} = req.body;
+  const senderId = String(req.identity?.subjectId || "");
+  const actor = await findHrmsUserById(senderId);
+  const senderName = actor?.username || "Unknown";
+
   const channel = await Channel.findById(channelId)
   if(!channel){
     return res.status(404).json({message:"Channel Not Found"})
+  }
+  const isParticipant = (channel.participants || []).some(
+    (p) => String(p?.user?._id || p?.user || "") === senderId
+  );
+  const isApprovedPublic =
+    channel.privacy === "public" && channel.status === "approved";
+  if (!isParticipant && !isApprovedPublic && req.identity?.globalRole !== "super_admin") {
+    return res.status(403).json({ message: "Forbidden: Not a channel member" });
   }
 
   //Create a new Message
@@ -1264,7 +1394,11 @@ const getChannelMessages = async (req, res) => {
     const { channelId, userId } = req.params;
     const rawLimit = req.query.limit;
     const rawBefore = req.query.before;
-    const hasPagination = rawLimit !== undefined || rawBefore !== undefined;
+    const parsedLimit =
+      rawLimit !== undefined && rawLimit !== null && rawLimit !== ""
+        ? parseInt(rawLimit, 10)
+        : NaN;
+    const hasPagination = !Number.isNaN(parsedLimit);
 
     const channel = await Channel.findById(channelId)
       .select("isChannel participants")
@@ -1279,19 +1413,16 @@ const getChannelMessages = async (req, res) => {
     }
 
     const condition = { channels: channelId, parentMessageId: null };
-    if (rawBefore) {
-      const beforeDate = new Date(rawBefore);
-      if (!isNaN(beforeDate.getTime())) {
-        condition.createdAt = { $lt: beforeDate };
-      }
+    if (hasPagination && rawBefore && mongoose.isValidObjectId(rawBefore)) {
+      condition._id = { $lt: rawBefore };
     }
 
     let rawMessages;
     let hasMore = false;
     if (hasPagination) {
-      const safeLimit = Math.max(1, Math.min(100, Number(rawLimit) || 30));
+      const safeLimit = Math.max(1, Math.min(100, parsedLimit));
       const docs = await Messages.find(condition)
-        .sort({ createdAt: -1 })
+        .sort({ _id: -1 })
         .limit(safeLimit + 1)
         .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1 })
         .lean();
@@ -1327,7 +1458,7 @@ const getChannelMessages = async (req, res) => {
     }));
 
     const nextCursor =
-      projectedChannelMessages.length > 0 ? projectedChannelMessages[0].date : null;
+      projectedChannelMessages.length > 0 ? projectedChannelMessages[0].id : null;
 
     // Return the response
     return res.status(200).json({

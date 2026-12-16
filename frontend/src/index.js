@@ -7,6 +7,8 @@ import { initTheme } from "./utilis/theme";
 import "./index.css";
 import App from "./App";
 
+axios.defaults.timeout = 20000;
+
 axios.interceptors.request.use(
   (config) => {
     try {
