@@ -55,3 +55,5 @@ export const threadsRoute = `${host}/api/messages/threads`
 export const savedItemsRoute = `${host}/api/saved`
 export const savedItemIdsRoute = `${host}/api/saved/ids`
 export const userStatusRoute = `${host}/api/auth/status`
+export const adminUsersRoute = `${host}/api/auth/admin/users`
+export const adminChatHistoryRoute = `${host}/api/messages/admin/conversations`

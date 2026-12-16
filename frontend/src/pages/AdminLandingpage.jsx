@@ -1,77 +1,74 @@
-import React, {useState, useEffect} from 'react';
-import axios from 'axios';
-import { useNavigate } from 'react-router-dom';
-import { ArrowLeft, Users, UserPlus, History, LogOut } from 'lucide-react';
-import { logoutRoute } from '../utilis/APIRoutes';
-import ErrorRoute from './ErrorRoute';
-import { fetchingCurrentUserDetails } from '../utilis/APIRoutes';
-import { getStoredUser, clearAuthSession } from '../utilis/authStorage';
-import GetAllUsers from '../pages/GetAllUsers';
-import Register from "../pages/Register";
-import ChatHistory from './ChatHistory';
-import { IconButton, Spinner, ThemeToggle } from '../components/ui';
+import React, { useState, useEffect, lazy, Suspense } from "react";
+import axios from "axios";
+import { useNavigate } from "react-router-dom";
+import { ArrowLeft, Users, History, LogOut, Building2 } from "lucide-react";
+import { logoutRoute, fetchingCurrentUserDetails } from "../utilis/APIRoutes";
+import { getStoredUser, clearAuthSession, hasActiveSession } from "../utilis/authStorage";
+import { IconButton, Spinner, ThemeToggle } from "../components/ui";
 
+const GetAllUsers = lazy(() => import("../pages/GetAllUsers"));
+const ChatHistory = lazy(() => import("./ChatHistory"));
+
+function TabFallback() {
+  return (
+    <div className="flex flex-1 items-center justify-center gap-2 py-12">
+      <Spinner size={22} />
+      <span className="text-sm text-rq-muted">Loading module...</span>
+    </div>
+  );
+}
 
 const Admin = () => {
-
-  const [role, setRole] = useState(undefined);
-  const [currentUser, setCurrentUser] = useState(undefined);
-  const [loading, setLoading] = useState(true);
-  const [showAllUsers, SetShowAllUsers] = useState(true);
-  const [createUser, SetCreateUser] = useState(false);
-  const [showChatHistory, setShowChatHistory ] = useState(false);
-  const [activeItem, setActiveItem] = useState("users")
-  const [showSidebar, setShowSidebar] = useState(false)
-  
-  
-  const navigate = useNavigate()
+  const [authorized, setAuthorized] = useState(null);
+  const [activeTab, setActiveTab] = useState("users");
+  const navigate = useNavigate();
 
   useEffect(() => {
-    const fetchCurrentUser = async () => {
-      const storedUser = getStoredUser();
-      if (!storedUser) {
-        navigate("/login");
-      } else {
-        const user = JSON.parse(storedUser);
-        setCurrentUser(user);
-        
-        // Fetch user details after setting currentUser
-        try {
-          const response = await axios.get(`${fetchingCurrentUserDetails}/${user}`);
-          setRole(response.data.user.role);
-          setLoading(false)
-        } catch (error) {
-          console.log("error", error);
-          setLoading(false)
+    let cancelled = false;
+    if (!hasActiveSession()) {
+      navigate("/login", { replace: true });
+      return;
+    }
+    const storedUser = getStoredUser();
+    let userId = null;
+    try {
+      const parsed = storedUser ? JSON.parse(storedUser) : null;
+      userId = parsed?._id || parsed;
+    } catch {
+      userId = null;
+    }
+    if (!userId) {
+      navigate("/login", { replace: true });
+      return;
+    }
+
+    axios
+      .get(`${fetchingCurrentUserDetails}/${userId}`)
+      .then((response) => {
+        if (cancelled) return;
+        const u = response.data?.user;
+        const perms = Array.isArray(u?.permissions) ? u.permissions : [];
+        const allowed =
+          u?.role === "admin" ||
+          u?.appRole === "admin" ||
+          u?.appRole === "super_admin" ||
+          u?.globalRole === "super_admin" ||
+          perms.includes("*") ||
+          perms.includes("chat:users:view");
+        if (!allowed) {
+          navigate("/", { replace: true });
+          return;
         }
-      }
+        setAuthorized(true);
+      })
+      .catch(() => {
+        if (!cancelled) navigate("/", { replace: true });
+      });
+
+    return () => {
+      cancelled = true;
     };
-    fetchCurrentUser();
   }, [navigate]);
-
-  const handleCreateUser = () =>{
-    setActiveItem("createUser")
-    SetCreateUser(true)
-    SetShowAllUsers(false)
-    setShowChatHistory(false)
-  }
-  const handleListUsers = () =>{
-    setActiveItem("users")
-    SetShowAllUsers(true)
-    SetCreateUser(false)
-    setShowChatHistory(false)
-  }
-
-  const handleGetChatHistory = () => {
-    setActiveItem("chatHistory")
-    setShowChatHistory(true)
-    SetCreateUser(false)
-    SetShowAllUsers(false)
-  }
-  const handleChat = () =>{
-    setActiveItem("chat")
-    navigate("/")
-  }
 
   const handleLogout = async () => {
     try {
@@ -86,93 +83,75 @@ const Admin = () => {
       navigate("/login");
     }
   };
-  if (loading) {
+
+  if (authorized === null) {
     return (
-      <div className="rq-app flex min-h-screen items-center justify-center gap-3">
+      <div className="rq-app flex h-screen items-center justify-center gap-3">
         <Spinner size={24} />
-        <span className="text-sm text-rq-muted">Loading...</span>
+        <span className="text-sm text-rq-muted">Verifying access...</span>
       </div>
     );
   }
 
   return (
-    <>
-      {role === "admin" ? (
-        <div className="rq-app h-screen overflow-y-auto rq-scroll flex flex-col">
-          <header className="h-16 px-6 border-b border-rq-line bg-rq-sidebar flex items-center justify-between shrink-0">
-            <div className="flex items-center gap-3">
-              <IconButton icon={ArrowLeft} label="Back to chat" onClick={handleChat} />
-              <h1 className="text-lg font-semibold text-rq-text">Admin Dashboard</h1>
-            </div>
-            <div className="flex items-center gap-2">
-              <ThemeToggle />
-              <IconButton icon={LogOut} label="Sign Out" danger onClick={handleLogout} />
-            </div>
-          </header>
-
-          <div className="p-6 max-w-6xl w-full mx-auto space-y-6">
-            <div className="grid gap-4 sm:grid-cols-3">
-              <button
-                type="button"
-                onClick={handleListUsers}
-                className={`flex items-center gap-3 p-4 rounded-xl border text-left transition ${
-                  activeItem === "users"
-                    ? "bg-rq-accent-soft border-rq-accent text-rq-text"
-                    : "bg-rq-elevated border-rq-line text-rq-muted hover:bg-rq-hover hover:text-rq-text"
-                }`}
-              >
-                <Users size={20} className="text-rq-accent shrink-0" />
-                <div>
-                  <p className="text-sm font-semibold text-rq-text">Users</p>
-                  <p className="text-xs text-rq-muted">View and manage workspace users</p>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleCreateUser}
-                className={`flex items-center gap-3 p-4 rounded-xl border text-left transition ${
-                  activeItem === "createUser"
-                    ? "bg-rq-accent-soft border-rq-accent text-rq-text"
-                    : "bg-rq-elevated border-rq-line text-rq-muted hover:bg-rq-hover hover:text-rq-text"
-                }`}
-              >
-                <UserPlus size={20} className="text-rq-accent shrink-0" />
-                <div>
-                  <p className="text-sm font-semibold text-rq-text">Create User</p>
-                  <p className="text-xs text-rq-muted">Add a new team member</p>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleGetChatHistory}
-                className={`flex items-center gap-3 p-4 rounded-xl border text-left transition ${
-                  activeItem === "chatHistory"
-                    ? "bg-rq-accent-soft border-rq-accent text-rq-text"
-                    : "bg-rq-elevated border-rq-line text-rq-muted hover:bg-rq-hover hover:text-rq-text"
-                }`}
-              >
-                <History size={20} className="text-rq-accent shrink-0" />
-                <div>
-                  <p className="text-sm font-semibold text-rq-text">Chat History</p>
-                  <p className="text-xs text-rq-muted">Inspect single and group messages</p>
-                </div>
-              </button>
-            </div>
-
-            <div className="rounded-2xl border border-rq-line bg-rq-panel overflow-hidden">
-              {(showAllUsers && <GetAllUsers />) ||
-                (createUser && <Register />) ||
-                (showChatHistory && <ChatHistory />)}
-            </div>
-          </div>
+    <div className="rq-app h-screen flex flex-col overflow-hidden">
+      <header className="h-14 px-5 border-b border-rq-line bg-rq-sidebar flex items-center justify-between shrink-0">
+        <div className="flex items-center gap-3">
+          <IconButton icon={ArrowLeft} label="Back to chat" onClick={() => navigate("/")} />
+          <h1 className="text-base font-semibold text-rq-text">Admin Panel</h1>
         </div>
-      ) : (
-        <ErrorRoute />
-      )}
-    </>
-  );
-}
+        <div className="flex items-center gap-2">
+          <ThemeToggle />
+          <IconButton icon={LogOut} label="Sign Out" danger onClick={handleLogout} />
+        </div>
+      </header>
 
-export default Admin
+      <div className="px-5 py-2.5 border-b border-rq-line bg-rq-panel flex flex-wrap items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-1.5" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "users"}
+            onClick={() => setActiveTab("users")}
+            className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-sm font-medium transition ${
+              activeTab === "users"
+                ? "bg-rq-accent text-white"
+                : "text-rq-muted hover:bg-rq-hover hover:text-rq-text"
+            }`}
+          >
+            <Users size={15} />
+            <span>Users</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "chatHistory"}
+            onClick={() => setActiveTab("chatHistory")}
+            className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-sm font-medium transition ${
+              activeTab === "chatHistory"
+                ? "bg-rq-accent text-white"
+                : "text-rq-muted hover:bg-rq-hover hover:text-rq-text"
+            }`}
+          >
+            <History size={15} />
+            <span>Chat History</span>
+          </button>
+        </div>
+
+        <div className="inline-flex items-center gap-1.5 rounded-full border border-rq-line bg-rq-elevated px-3 py-1 text-xs text-rq-muted">
+          <Building2 size={13} className="text-rq-accent shrink-0" />
+          <span>Users are managed in HRMS</span>
+        </div>
+      </div>
+
+      <main className="flex-1 min-h-0 flex flex-col overflow-hidden bg-rq-panel">
+        <Suspense fallback={<TabFallback />}>
+          {activeTab === "users" ? <GetAllUsers embedded /> : <ChatHistory embedded />}
+        </Suspense>
+      </main>
+    </div>
+  );
+};
+
+export default Admin;

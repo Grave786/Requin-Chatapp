@@ -1,6 +1,6 @@
-const {addMessage, getallMessage, getRecentChats, markMessagesDelivered, markMessagesRead, finalizeCallMessage, getMsgHistory, getUploadFile, getUploadFileUrl,startCall,startVideoCall, getaudioUrl, sendMessageToGroup, getGroupMessages, getUploadFileForGroup, getAudioUrlForGroup, startGroupCall, startGroupVideoCall, sendMessageToChannel, getChannelMessages, getUploadFileForChannel, getAudioForChannel } = require("../controllers/messagesController");
+const {addMessage, getallMessage, getRecentChats, markMessagesDelivered, markMessagesRead, finalizeCallMessage, getMsgHistory, getAdminConversations, getAdminConversationMessages, getUploadFile, getUploadFileUrl,startCall,startVideoCall, getaudioUrl, sendMessageToGroup, getGroupMessages, getUploadFileForGroup, getAudioUrlForGroup, startGroupCall, startGroupVideoCall, sendMessageToChannel, getChannelMessages, getUploadFileForChannel, getAudioForChannel } = require("../controllers/messagesController");
 const { getThreadReplies, createThreadReply, updateThreadReply, deleteThreadReply, listUserThreads } = require("../controllers/threadController");
-const { verifyToken, requirePermission } = require("../middleware/authMiddleware");
+const { verifyToken, requireChatAdmin, requirePermission } = require("../middleware/authMiddleware");
 const { uploadRateLimiter } = require("../middleware/rateLimitMiddleware");
 const express = require('express');
 const router = express.Router();
@@ -21,6 +21,8 @@ router.delete("/threads/reply/:replyId", requirePermission("chat:send"), deleteT
 router.post("/addmsg", requirePermission("chat:send"), addMessage);
 router.post("/getmsg", requirePermission("chat:read"), getallMessage);
 router.get("/getallmsgHistory", requirePermission("chat:file", "chat:read"), getMsgHistory);
+router.get("/admin/conversations", requireChatAdmin, getAdminConversations);
+router.get("/admin/conversations/:type/:conversationId", requireChatAdmin, getAdminConversationMessages);
 router.post("/get-files", requirePermission("chat:file", "chat:send"), uploadRateLimiter, getUploadFile);
 router.post("/open-files", requirePermission("chat:file", "chat:read"), getUploadFileUrl);
 router.post("/get-audio", requirePermission("chat:send"), uploadRateLimiter, getaudioUrl);

@@ -26,7 +26,17 @@ const Sidebar = ({ showChannel, setShowChat, setShowChannel, showChat, showNote,
     syncStatus();
     window.addEventListener("rq-status-changed", syncStatus);
     const interval = setInterval(syncStatus, 60000);
-    return () => {
+    const perms = Array.isArray(userDetails?.permissions) ? userDetails.permissions : [];
+  const canOpenAdminPanel =
+    role === "admin" ||
+    userDetails?.role === "admin" ||
+    userDetails?.appRole === "admin" ||
+    userDetails?.appRole === "super_admin" ||
+    userDetails?.globalRole === "super_admin" ||
+    perms.includes("*") ||
+    perms.includes("chat:users:view");
+
+  return () => {
       window.removeEventListener("rq-status-changed", syncStatus);
       clearInterval(interval);
     };
@@ -54,6 +64,16 @@ const Sidebar = ({ showChannel, setShowChat, setShowChannel, showChat, showNote,
     statusDisplay ||
     jobRole(userDetails) ||
     prettyRole(userDetails?.role);
+
+  const perms = Array.isArray(userDetails?.permissions) ? userDetails.permissions : [];
+  const canOpenAdminPanel =
+    role === "admin" ||
+    userDetails?.role === "admin" ||
+    userDetails?.appRole === "admin" ||
+    userDetails?.appRole === "super_admin" ||
+    userDetails?.globalRole === "super_admin" ||
+    perms.includes("*") ||
+    perms.includes("chat:users:view");
 
   return (
     <div className='contents'>
@@ -85,7 +105,7 @@ const Sidebar = ({ showChannel, setShowChat, setShowChannel, showChat, showNote,
             handleCloseNoteContainer?.();
           }}
         />
-        <div className='relative h-9 px-3 rounded-lg flex items-center gap-3 text-rq-muted hover:bg-rq-hover hover:text-rq-text transition duration-150 cursor-pointer'>
+        <div className='relative overflow-hidden h-9 px-3 rounded-lg flex items-center gap-3 text-rq-muted hover:bg-rq-hover hover:text-rq-text transition duration-150 cursor-pointer'>
           <FolderOpen size={16} className='shrink-0' />
           <span className='text-sm flex-1 truncate'>Files</span>
           <div className='rq-files-trigger'>
@@ -94,11 +114,15 @@ const Sidebar = ({ showChannel, setShowChat, setShowChannel, showChat, showNote,
             </Suspense>
           </div>
         </div>
-        {role === "admin" && (
+        {canOpenAdminPanel && (
           <SidebarItem
             icon={Shield}
             label="Admin panel"
-            onClick={() => navigate("/admin-panel")}
+            active={!showNote && extraView === "admin"}
+            onClick={() => {
+              setExtraView?.((prev) => (prev === "admin" ? null : "admin"));
+              setShowNote?.(false);
+            }}
           />
         )}
       </div>

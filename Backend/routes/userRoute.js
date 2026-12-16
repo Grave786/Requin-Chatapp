@@ -1,4 +1,4 @@
-const {register, login, getAllUsers, logOut, updateUserDetails, fetchingCurrentUserDetails, allUsers, updateUserStatus} = require("../controllers/userController")
+const {register, login, getAllUsers, logOut, updateUserDetails, fetchingCurrentUserDetails, allUsers, updateUserStatus, getAdminUsers} = require("../controllers/userController")
 const { verifyToken, requireChatAdmin, requirePermission } = require("../middleware/authMiddleware")
 const { loginRateLimiter } = require("../middleware/rateLimitMiddleware")
 const router = require("express").Router();
@@ -11,5 +11,6 @@ router.get("/fetchingCurrentUserDetails/:id", verifyToken, requirePermission("ch
 router.get("/allusers/:id", verifyToken, requirePermission("chat:read"), getAllUsers);
 router.get("/logoutRoute/:id", verifyToken, logOut)
 router.get("/getUsers", verifyToken, requireChatAdmin, requirePermission("chat:users:view"), allUsers)
+router.get("/admin/users", verifyToken, requireChatAdmin, getAdminUsers)
 
 module.exports = router

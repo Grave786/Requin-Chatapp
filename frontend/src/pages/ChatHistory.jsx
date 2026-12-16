@@ -1,408 +1,545 @@
-import React, { useState, useEffect, useMemo } from "react";
-import { useNavigate } from 'react-router-dom';
-import axios from 'axios';
-import { ArrowLeft, FileText, Image, Mic, MessageSquare } from "lucide-react";
-import { FaRegImage, FaRegFilePdf } from "react-icons/fa";
-import { MdKeyboardVoice } from "react-icons/md";
-import { getAllMessageHistory, fetchingCurrentUserDetails } from '../utilis/APIRoutes';
-import { getStoredUser } from '../utilis/authStorage';
-import ErrorRoute from './ErrorRoute';
-import PreviewPdf from '../components/PreviewPdf';
-import PreviewImages from '../components/PreviewImages';
-import '../index.css';
-import PreviewVoiceRecording from "../components/PreviewVoiceRecording";
-import { IconButton, Spinner, EmptyState, ThemeToggle } from "../components/ui";
+import React, {
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useCallback,
+  useRef,
+} from "react";
+import axios from "axios";
+import { useNavigate } from "react-router-dom";
+import format from "date-fns/format";
+import {
+  ArrowLeft,
+  Search,
+  MessageSquare,
+  Users,
+  AlertCircle,
+  RefreshCw,
+  ChevronLeft,
+  ChevronRight,
+  Lock,
+} from "lucide-react";
+import { adminChatHistoryRoute } from "../utilis/APIRoutes";
+import {
+  Avatar,
+  IconButton,
+  EmptyState,
+  ThemeToggle,
+  Skeleton,
+  Spinner,
+} from "../components/ui";
 
-const ChatHistory = () => {
+const CONVO_PAGE_SIZE = 20;
+const MSG_PAGE_SIZE = 30;
+
+function ConversationListSkeleton() {
+  return (
+    <div className="space-y-2 p-3" aria-label="Loading conversations">
+      {Array.from({ length: 7 }).map((_, idx) => (
+        <div
+          key={idx}
+          className="flex items-center gap-3 rounded-xl border border-rq-line bg-rq-elevated px-3 py-2.5"
+        >
+          <Skeleton className="h-9 w-9 rounded-full shrink-0" />
+          <div className="flex-1 min-w-0 space-y-1.5">
+            <Skeleton className="h-3.5 w-36" />
+            <Skeleton className="h-3 w-24" />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function MessagePaneSkeleton() {
+  return (
+    <div className="space-y-3 p-4" aria-label="Loading messages">
+      {Array.from({ length: 6 }).map((_, idx) => (
+        <div key={idx} className="flex items-start gap-3">
+          <Skeleton className="h-8 w-8 rounded-full shrink-0" />
+          <div className="flex-1 space-y-1.5">
+            <Skeleton className="h-3 w-28" />
+            <Skeleton className="h-3.5 w-3/4" />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const ChatHistory = ({ embedded = false }) => {
   const navigate = useNavigate();
-  const [messages, setMessages] = useState([]); // All messages (both single and group)
-  const [singleChatMessages, setSingleChatMessages] = useState([]); // Single chat only
-  const [groupChatMessages, setGroupChatMessages] = useState([]); // Group chat only
-  const [currentUser, setCurrentUser] = useState(undefined);
-  const [role, setRole] = useState(undefined);
-  const [loading, setLoading] = useState(true);
-  const [pdfs, setPdfs] = useState([]);
-  const [images, setImages] = useState([]);
-  const [voiceRecordings, setVoiceRecordings] = useState([]);
-  const [openPdfFile, setOpenPdfFile] = useState(false);
-  const [openImgFile, setOpenImgFile] = useState(false);
-  const [openAudioRecording, setOpenAudioRecording] = useState(false);
-  const [msgId, setMsgId] = useState(undefined);
-  const [showGrpChatHistory, setShowGroupChatHistory] = useState(false)
+  const [chatType, setChatType] = useState("direct");
+  const [searchInput, setSearchInput] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [conversations, setConversations] = useState([]);
+  const [convoLoading, setConvoLoading] = useState(true);
+  const [convoError, setConvoError] = useState("");
+  const [convoPage, setConvoPage] = useState(1);
+  const [convoTotalPages, setConvoTotalPages] = useState(1);
+  const [convoTotal, setConvoTotal] = useState(0);
+  const [convoRetry, setConvoRetry] = useState(0);
 
+  const [selectedConvo, setSelectedConvo] = useState(null);
+  const [messages, setMessages] = useState([]);
+  const [msgLoading, setMsgLoading] = useState(false);
+  const [msgLoadingOlder, setMsgLoadingOlder] = useState(false);
+  const [msgError, setMsgError] = useState("");
+  const [hasMoreMsgs, setHasMoreMsgs] = useState(false);
+  const [nextCursor, setNextCursor] = useState(null);
+  const [msgRetry, setMsgRetry] = useState(0);
 
-  // Fetch current user details
+  const convoAbortRef = useRef(null);
+  const msgAbortRef = useRef(null);
+  const msgListRef = useRef(null);
+  const scrollModeRef = useRef("initial");
+  const scrollSnapshotRef = useRef(null);
+  const olderInFlightRef = useRef(false);
+
   useEffect(() => {
-    const fetchCurrentUser = async () => {
-      const storedUser = getStoredUser();
-      if (!storedUser) {
-        navigate("/login");
-      } else {
-        const user = JSON.parse(storedUser);
-        setCurrentUser(user);
-      }
-    };
-    fetchCurrentUser();
-  }, [navigate]);
+    const timer = setTimeout(() => {
+      setDebouncedSearch(searchInput.trim());
+      setConvoPage(1);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
 
-  // Fetch user role
   useEffect(() => {
-    const fetchData = async () => {
-      try {
-        if (currentUser) {
-          const response = await axios.get(`${fetchingCurrentUserDetails}/${currentUser}`);
-          setRole(response.data.user.role);
-          setLoading(false);
+    if (convoAbortRef.current) convoAbortRef.current.abort();
+    const controller = new AbortController();
+    convoAbortRef.current = controller;
+    setConvoLoading(true);
+    setConvoError("");
+
+    axios
+      .get(adminChatHistoryRoute, {
+        params: {
+          type: chatType,
+          page: convoPage,
+          limit: CONVO_PAGE_SIZE,
+          ...(debouncedSearch ? { search: debouncedSearch } : {}),
+        },
+        signal: controller.signal,
+      })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setConversations(res.data?.data || []);
+        setConvoTotal(Number(res.data?.total || 0));
+        setConvoTotalPages(Number(res.data?.totalPages || 1));
+      })
+      .catch((err) => {
+        if (err?.name === "CanceledError" || err?.code === "ERR_CANCELED") return;
+        if (err?.response?.status === 403) {
+          navigate("/", { replace: true });
+          return;
         }
-      } catch (error) {
-        //console.log("error", error);
-        setLoading(false);
-      }
-    };
-    fetchData();
-  }, [currentUser]);
-
-  // Fetch all messages and separate single and group chats
-  useEffect(() => {
-    const fetchAllMsgs = async () => {
-      if (currentUser) {
-        try {
-          const response = await axios.get(`${getAllMessageHistory}`);
-          const allMessages = response.data.data;
-          
-          const groupMsgs = allMessages.filter((msg) => msg.users.length > 2);
-
-          setGroupChatMessages(groupMsgs);
-          const directMsgs = allMessages.filter((msg) => msg.users.length === 2);
-          setSingleChatMessages(directMsgs); 
-
-          setMessages(allMessages);
-        } catch (error) {
-          //console.log("error", error);
-        }
-      }
-    };
-    fetchAllMsgs();
-  }, [currentUser]);
-
-
-  // Filtering for PDFs, Images, and Voice Recordings  
-  useEffect(() => {
-    const filterMessagesByType = () => {
-      const allMessages = [...singleChatMessages, ...groupChatMessages];
-  
-      const filteredPdfs = allMessages.filter((msg) =>
-        msg.message.text?.endsWith(".pdf")
-      );
-      setPdfs(filteredPdfs);
-  
-      const filteredImages = allMessages.filter(
-        (msg) =>
-          msg.message.text?.startsWith("https") &&
-          (msg.message.text?.endsWith(".jpg") || msg.message.text?.endsWith(".png"))
-      );
-      setImages(filteredImages);
-  
-      const filteredVoiceRecordings = allMessages.filter(
-        (msg) =>
-          msg.message.text?.startsWith("https") && msg.message.text?.endsWith(".webm")
-      );
-      setVoiceRecordings(filteredVoiceRecordings);
-    };
-  
-    filterMessagesByType();
-  }, [singleChatMessages, groupChatMessages]);
-
-
-  // Column definitions for the table
-  const columnDefs = useMemo(() => [
-    { headerName: "Index", valueGetter: "node.rowIndex + 1", width: 100, cellStyle: {
-      fontSize: '20px', 
-      fontFamily: 'Arial, sans-serif'
-    }, },
-    { headerName: "Sender", field: "sender", sortable: true, filter: true, width: 250, cellStyle: {
-      fontSize: '20px',  // Increase font size
-      fontFamily: 'Arial, sans-serif',  // Change font style
-    }, },
-    { 
-      headerName: "Receiver", 
-      valueGetter: (params) => {
-        const users = params.data.users || [];
-        return users.length > 1 ? users[1] : "N/A";
-      },
-      sortable: true, 
-      filter: true, 
-      width: 250,
-      cellStyle: {
-        fontSize: '20px',  // Increase font size
-        fontFamily: 'Arial, sans-serif',  // Change font style
-      }, 
-    },
-    {
-      headerName: "Message Content", 
-      field: "message.text", 
-      cellRenderer: (params) => {
-        const messageText = params.value;
-        if (messageText.startsWith('http')) {
-          if (messageText.endsWith('jpg') || messageText.endsWith('png')) {
-            return (
-              <div className='flex items-center gap-2 text-blue-500 cursor-pointer' onClick={() => { setOpenImgFile(true); setMsgId(params.data._id); }}>
-                <FaRegImage size="1.5rem" />
-                <p>{params.data.messageDetails?.files?.name || "Image File"}</p>
-              </div>
-            );
-          } else if (messageText.endsWith('pdf')) {
-            return (
-              <div className="flex items-center gap-2 text-blue-500 cursor-pointer" onClick={() => { setOpenPdfFile(true); setMsgId(params.data._id); }}>
-                <FaRegFilePdf size="1.5em" />
-                <p>{params.data.messageDetails?.files?.name || 'Pdf File'}</p>
-              </div>
-            );
-          }
-          else if (messageText.endsWith('webm')) {
-            return (
-              <div className="flex items-center gap-2 text-blue-500 cursor-pointer" onClick={() => { setOpenAudioRecording(true); setMsgId(params.data._id); }}>
-                <MdKeyboardVoice size="1.5em" />
-                <p>Voice Recording File</p>
-              </div>
-            );
-          }
-        }
-        return <p>{messageText}</p>;
-      },
-      width: 500,
-      cellStyle: {
-        fontSize: '20px',  
-        fontFamily: 'Arial, sans-serif',  
-      },
-    },
-    { headerName: "Date", field: "createdAt", valueFormatter: (params) => new Date(params.value).toLocaleDateString(), sortable: true, filter: true, width: 280, cellStyle: {
-      fontSize: '20px',  
-      fontFamily: 'Arial, sans-serif', 
-    }, },
-    { headerName: "Time", field: "createdAt", valueFormatter: (params) => new Date(params.value).toLocaleTimeString(), sortable: true, filter: true, width: 280, cellStyle: {
-      fontSize: '20px',  
-      fontFamily: 'Arial, sans-serif', 
-    },},
-  ], []);
-
-  const groupColumnDefs = useMemo(() => [
-    { headerName: "Index", valueGetter: "node.rowIndex + 1", width: 100,  cellStyle: {
-      fontSize: '20px', 
-      fontFamily: 'Arial, sans-serif'
-    }, },
-    { headerName: "Group Name", field: "chatName", sortable: true, filter: true, width: 250,  cellStyle: {
-      fontSize: '20px', 
-      fontFamily: 'Arial, sans-serif'
-    }, },
-    { 
-      headerName: "Sender", 
-      field:"senderName",
-      sortable: true, 
-      filter: true, 
-      width: 250,
-      cellStyle: {
-        fontSize: '20px', 
-        fontFamily: 'Arial, sans-serif'
-      }, 
-    },
-    {
-      headerName: "Message Content", 
-      field: "message.text", 
-      cellRenderer: (params) => {
-        const messageText = params.value;
-        if (messageText.startsWith('http')) {
-          if (messageText.endsWith('jpg') || messageText.endsWith('png')) {
-            return (
-              <div className='flex items-center gap-2 text-blue-500 cursor-pointer' onClick={() => { setOpenImgFile(true); setMsgId(params.data._id); }}>
-                <FaRegImage size="1.5rem" />
-                <p>{params.data.messageDetails?.files?.name || "Image File"}</p>
-              </div>
-            );
-          } else if (messageText.endsWith('pdf')) {
-            return (
-              <div className="flex items-center gap-2 text-blue-500 cursor-pointer" onClick={() => { setOpenPdfFile(true); setMsgId(params.data._id); }}>
-                <FaRegFilePdf size="1.5em" />
-                <p>{params.data.messageDetails?.files?.name || 'Pdf File'}</p>
-              </div>
-            );
-          }
-          else if (messageText.endsWith('webm')) {
-            return (
-              <div className="flex items-center gap-2 text-blue-500 cursor-pointer" onClick={() => { setOpenAudioRecording(true); setMsgId(params.data._id); }}>
-                <MdKeyboardVoice size="1.5em" />
-                <p>Voice Recording File</p>
-              </div>
-            );
-          }else if(messageText.endsWith('call')){
-            return (
-              <div className="hidden" >
-                <p>Voice Recording File</p>
-              </div>
-            );
-          }
-        }
-        return <p>{messageText}</p>;
-      },
-      width: 500,
-      cellStyle: {
-        fontSize: '20px', 
-        fontFamily: 'Arial, sans-serif'
-      },
-    },
-    { headerName: "Date", field: "createdAt", valueFormatter: (params) => new Date(params.value).toLocaleDateString(), sortable: true, filter: true, width: 280,  cellStyle: {
-      fontSize: '20px', 
-      fontFamily: 'Arial, sans-serif'
-    }, },
-    { headerName: "Time", field: "createdAt", valueFormatter: (params) => new Date(params.value).toLocaleTimeString(), sortable: true, filter: true, width: 280,  cellStyle: {
-      fontSize: '20px', 
-      fontFamily: 'Arial, sans-serif'
-    },},
-  ], []);
-
-  if (loading) {
-    return (
-      <div className="rq-app flex min-h-screen items-center justify-center gap-3">
-        <Spinner size={24} />
-        <span className="text-sm text-rq-muted">Loading...</span>
-      </div>
-    );
-  }
-
-  const activeRows = showGrpChatHistory ? groupChatMessages : singleChatMessages;
-
-  const renderMessageCell = (row) => {
-    const messageText = row?.message?.text || "";
-    if (messageText.startsWith("http")) {
-      if (messageText.endsWith("jpg") || messageText.endsWith("png")) {
-        return (
-          <button
-            type="button"
-            className="inline-flex items-center gap-2 text-rq-accent hover:underline"
-            onClick={() => { setOpenImgFile(true); setMsgId(row._id); }}
-          >
-            <Image size={15} />
-            <span>{row.messageDetails?.files?.name || "Image File"}</span>
-          </button>
+        setConvoError(
+          err?.response?.data?.msg || "Could not load conversations."
         );
-      }
-      if (messageText.endsWith("pdf")) {
-        return (
-          <button
-            type="button"
-            className="inline-flex items-center gap-2 text-rq-accent hover:underline"
-            onClick={() => { setOpenPdfFile(true); setMsgId(row._id); }}
-          >
-            <FileText size={15} />
-            <span>{row.messageDetails?.files?.name || "Pdf File"}</span>
-          </button>
-        );
-      }
-      if (messageText.endsWith("webm")) {
-        return (
-          <button
-            type="button"
-            className="inline-flex items-center gap-2 text-rq-accent hover:underline"
-            onClick={() => { setOpenAudioRecording(true); setMsgId(row._id); }}
-          >
-            <Mic size={15} />
-            <span>Voice Recording File</span>
-          </button>
-        );
-      }
-      if (messageText.endsWith("call")) {
-        return <span className="text-rq-faint text-xs">Call log</span>;
-      }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setConvoLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [chatType, convoPage, debouncedSearch, convoRetry, navigate]);
+
+  const fetchConversationMessages = useCallback(
+    async ({ convo, before = null, signal } = {}) => {
+      if (!convo) return null;
+      const targetId = convo.type === "group" ? convo.id : "pair";
+      const res = await axios.get(
+        `${adminChatHistoryRoute}/${convo.type}/${encodeURIComponent(targetId)}`,
+        {
+          params: {
+            limit: MSG_PAGE_SIZE,
+            ...(before ? { before } : {}),
+            ...(convo.type === "direct"
+              ? { userA: convo.userA, userB: convo.userB }
+              : {}),
+          },
+          signal,
+        }
+      );
+      return {
+        items: res.data?.data || [],
+        hasMore: Boolean(res.data?.hasMore),
+        nextCursor: res.data?.nextCursor || null,
+      };
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!selectedConvo) {
+      setMessages([]);
+      setHasMoreMsgs(false);
+      setNextCursor(null);
+      setMsgError("");
+      return;
     }
-    return <span className="text-rq-text">{messageText}</span>;
+    if (msgAbortRef.current) msgAbortRef.current.abort();
+    const controller = new AbortController();
+    msgAbortRef.current = controller;
+    setMsgLoading(true);
+    setMsgError("");
+    scrollModeRef.current = "initial";
+
+    fetchConversationMessages({ convo: selectedConvo, signal: controller.signal })
+      .then((res) => {
+        if (!res || controller.signal.aborted) return;
+        setMessages(res.items);
+        setHasMoreMsgs(res.hasMore);
+        setNextCursor(res.nextCursor);
+      })
+      .catch((err) => {
+        if (err?.name === "CanceledError" || err?.code === "ERR_CANCELED") return;
+        setMsgError(err?.response?.data?.msg || "Could not load messages.");
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setMsgLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [selectedConvo, msgRetry, fetchConversationMessages]);
+
+  const loadOlderMessages = useCallback(async () => {
+    if (
+      !selectedConvo ||
+      !hasMoreMsgs ||
+      olderInFlightRef.current ||
+      msgLoading ||
+      messages.length === 0
+    ) {
+      return;
+    }
+    const beforeCursor = nextCursor || messages[0]?.id;
+    if (!beforeCursor) return;
+    const container = msgListRef.current;
+    if (container) {
+      scrollSnapshotRef.current = {
+        height: container.scrollHeight,
+        top: container.scrollTop,
+      };
+    }
+    olderInFlightRef.current = true;
+    setMsgLoadingOlder(true);
+    scrollModeRef.current = "prepend";
+
+    try {
+      const res = await fetchConversationMessages({
+        convo: selectedConvo,
+        before: beforeCursor,
+      });
+      if (res) {
+        setMessages((prev) => {
+          const seen = new Set(prev.map((m) => String(m.id)));
+          const older = res.items.filter((m) => !seen.has(String(m.id)));
+          return [...older, ...prev];
+        });
+        setHasMoreMsgs(res.hasMore);
+        setNextCursor(res.nextCursor);
+      }
+    } catch {
+      // keep existing messages visible
+    } finally {
+      olderInFlightRef.current = false;
+      setMsgLoadingOlder(false);
+    }
+  }, [selectedConvo, hasMoreMsgs, msgLoading, messages, nextCursor, fetchConversationMessages]);
+
+  useLayoutEffect(() => {
+    const el = msgListRef.current;
+    if (!el) return;
+    if (scrollModeRef.current === "prepend" && scrollSnapshotRef.current) {
+      el.scrollTop =
+        el.scrollHeight - scrollSnapshotRef.current.height + scrollSnapshotRef.current.top;
+      scrollSnapshotRef.current = null;
+      scrollModeRef.current = "none";
+      return;
+    }
+    if (scrollModeRef.current === "initial") {
+      el.scrollTop = el.scrollHeight;
+      scrollModeRef.current = "none";
+    }
+  }, [messages]);
+
+  const handleMessageScroll = useCallback(() => {
+    const el = msgListRef.current;
+    if (!el) return;
+    if (el.scrollTop < 120 && hasMoreMsgs && !olderInFlightRef.current && !msgLoading) {
+      loadOlderMessages();
+    }
+  }, [hasMoreMsgs, msgLoading, loadOlderMessages]);
+
+  const formatDateTime = (value) => {
+    if (!value) return "";
+    const d = new Date(value);
+    return isNaN(d.getTime()) ? "" : format(d, "MMM d, h:mm a");
   };
 
   return (
-    <>
-      {role === "admin" ? (
-        <div className="rq-app h-screen overflow-y-auto rq-scroll flex flex-col">
-          <div className="h-16 px-6 border-b border-rq-line bg-rq-sidebar flex items-center justify-between shrink-0">
-            <div className="flex items-center gap-3">
-              <IconButton icon={ArrowLeft} label="Back to chat" onClick={() => navigate("/")} />
-              <h1 className="text-lg font-semibold text-rq-text">
-                {showGrpChatHistory ? "Group Chat History" : "Single Chat History"}
-              </h1>
-            </div>
-            <div className="flex items-center gap-2">
+    <div className={`flex flex-col min-h-0 flex-1 ${embedded ? "" : "rq-app h-screen"}`}>
+      {!embedded && (
+        <header className="h-14 px-5 border-b border-rq-line bg-rq-sidebar flex items-center justify-between shrink-0">
+          <div className="flex items-center gap-3">
+            <IconButton
+              icon={ArrowLeft}
+              label="Back to Admin Panel"
+              onClick={() => navigate("/admin-panel")}
+            />
+            <h1 className="text-base font-semibold text-rq-text">Chat History</h1>
+          </div>
+          <ThemeToggle />
+        </header>
+      )}
+
+      <div className="flex flex-1 min-h-0 overflow-hidden">
+        {/* Left pane: conversation list */}
+        <aside className="w-80 lg:w-96 shrink-0 border-r border-rq-line bg-rq-sidebar flex flex-col min-h-0">
+          <div className="p-3 border-b border-rq-line space-y-2.5 shrink-0">
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                className="bg-rq-accent text-white px-3 py-1.5 rounded-lg text-xs font-medium hover:opacity-90 transition"
-                onClick={() => setShowGroupChatHistory(!showGrpChatHistory)}
+                onClick={() => {
+                  setChatType("direct");
+                  setConvoPage(1);
+                  setSelectedConvo(null);
+                }}
+                className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  chatType === "direct"
+                    ? "bg-rq-accent text-white"
+                    : "bg-rq-elevated text-rq-muted hover:text-rq-text"
+                }`}
               >
-                {showGrpChatHistory ? "Show Single Chat" : "Show Group Chat"}
+                <MessageSquare size={14} />
+                <span>Direct</span>
               </button>
-              <ThemeToggle />
+              <button
+                type="button"
+                onClick={() => {
+                  setChatType("group");
+                  setConvoPage(1);
+                  setSelectedConvo(null);
+                }}
+                className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  chatType === "group"
+                    ? "bg-rq-accent text-white"
+                    : "bg-rq-elevated text-rq-muted hover:text-rq-text"
+                }`}
+              >
+                <Users size={14} />
+                <span>Group</span>
+              </button>
+            </div>
+
+            <div className="relative">
+              <Search
+                size={14}
+                className="absolute left-3 top-1/2 -translate-y-1/2 text-rq-muted pointer-events-none"
+              />
+              <input
+                type="text"
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+                placeholder={`Search ${chatType === "direct" ? "direct" : "group"} chats...`}
+                className="w-full rounded-lg border border-rq-line bg-rq-elevated pl-8 pr-3 py-1.5 text-xs text-rq-text placeholder:text-rq-muted focus:outline-none focus:border-rq-accent"
+              />
             </div>
           </div>
 
-          <div className="p-6 flex-1 min-h-0 overflow-y-auto rq-scroll">
-            {activeRows.length === 0 ? (
-              <EmptyState icon={MessageSquare} title="No chat history" />
+          <div className="flex-1 min-h-0 overflow-y-auto rq-scroll">
+            {convoLoading ? (
+              <ConversationListSkeleton />
+            ) : convoError ? (
+              <div className="flex flex-col items-center justify-center py-12 px-4 text-center gap-2.5">
+                <AlertCircle size={24} className="text-rq-danger" />
+                <p className="text-xs text-rq-text">{convoError}</p>
+                <button
+                  type="button"
+                  onClick={() => setConvoRetry((n) => n + 1)}
+                  className="rounded-lg bg-rq-accent text-white px-3 py-1 text-xs font-medium hover:opacity-90"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : conversations.length === 0 ? (
+              <div className="py-10 px-3">
+                <EmptyState
+                  icon={chatType === "direct" ? MessageSquare : Users}
+                  title={`No ${chatType} conversations`}
+                  hint="Conversations in your organization will appear here"
+                />
+              </div>
             ) : (
-              <div className="rounded-xl border border-rq-line overflow-x-auto bg-rq-panel">
-                <table className="w-full text-left text-sm">
-                  <thead className="sticky top-0 bg-rq-elevated text-xs uppercase text-rq-muted border-b border-rq-line">
-                    <tr>
-                      <th className="px-4 py-3 font-semibold">#</th>
-                      {showGrpChatHistory ? (
-                        <>
-                          <th className="px-4 py-3 font-semibold">Group Name</th>
-                          <th className="px-4 py-3 font-semibold">Sender</th>
-                        </>
-                      ) : (
-                        <>
-                          <th className="px-4 py-3 font-semibold">Sender</th>
-                          <th className="px-4 py-3 font-semibold">Receiver</th>
-                        </>
-                      )}
-                      <th className="px-4 py-3 font-semibold">Message</th>
-                      <th className="px-4 py-3 font-semibold">Date</th>
-                      <th className="px-4 py-3 font-semibold">Time</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {activeRows.map((row, idx) => (
-                      <tr key={row._id || idx} className="border-b border-rq-line hover:bg-rq-hover transition">
-                        <td className="px-4 py-3 text-rq-faint">{idx + 1}</td>
-                        {showGrpChatHistory ? (
-                          <>
-                            <td className="px-4 py-3 text-rq-text font-medium">{row.chatName}</td>
-                            <td className="px-4 py-3 text-rq-muted">{row.senderName}</td>
-                          </>
-                        ) : (
-                          <>
-                            <td className="px-4 py-3 text-rq-text font-medium">{row.users?.[0]}</td>
-                            <td className="px-4 py-3 text-rq-muted">{row.users?.[1]}</td>
-                          </>
-                        )}
-                        <td className="px-4 py-3 max-w-md truncate">{renderMessageCell(row)}</td>
-                        <td className="px-4 py-3 text-rq-muted whitespace-nowrap">
-                          {new Date(row.createdAt).toLocaleDateString()}
-                        </td>
-                        <td className="px-4 py-3 text-rq-faint whitespace-nowrap">
-                          {new Date(row.createdAt).toLocaleTimeString()}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+              <div className="p-2 space-y-1">
+                {conversations.map((c) => {
+                  const isSelected = selectedConvo?.id === c.id;
+                  return (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() => setSelectedConvo(c)}
+                      className={`w-full text-left flex items-center gap-3 rounded-xl px-3 py-2.5 transition ${
+                        isSelected
+                          ? "bg-rq-accent-soft text-rq-text"
+                          : "hover:bg-rq-hover text-rq-text"
+                      }`}
+                    >
+                      <Avatar
+                        src={c.avatars?.[0] || ""}
+                        name={c.title}
+                        size={36}
+                      />
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="text-sm font-medium truncate">{c.title}</p>
+                          {c.lastMessageAt && (
+                            <span className="text-[11px] text-rq-muted shrink-0">
+                              {format(new Date(c.lastMessageAt), "MMM d")}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-rq-muted truncate">
+                          {c.type === "group"
+                            ? `${c.memberCount || 0} members`
+                            : c.preview || `${c.messageCount || 0} messages`}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
 
-          <PreviewPdf openPdfFile={openPdfFile} ClosePreviewPdf={() => setOpenPdfFile(false)} pdfs={pdfs} msgId={msgId} />
-          <PreviewImages openImgFile={openImgFile} ClosePreviewImg={() => setOpenImgFile(false)} msgId={msgId} images={images} />
-          <PreviewVoiceRecording ClosePreviewRecording={() => setOpenAudioRecording(false)} openAudioRecording={openAudioRecording} voiceRecordings={voiceRecordings} msgId={msgId} />
-        </div>
-      ) : (
-        <ErrorRoute />
-      )}
-    </>
+          {!convoLoading && !convoError && convoTotal > 0 && (
+            <div className="px-3 py-2 border-t border-rq-line flex items-center justify-between text-xs text-rq-muted shrink-0">
+              <span>
+                {convoPage}/{convoTotalPages}
+              </span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={convoPage <= 1}
+                  onClick={() => setConvoPage((p) => Math.max(1, p - 1))}
+                  className="rounded border border-rq-line bg-rq-panel p-1 disabled:opacity-40 hover:bg-rq-hover"
+                  aria-label="Previous conversations page"
+                >
+                  <ChevronLeft size={14} />
+                </button>
+                <button
+                  type="button"
+                  disabled={convoPage >= convoTotalPages}
+                  onClick={() => setConvoPage((p) => Math.min(convoTotalPages, p + 1))}
+                  className="rounded border border-rq-line bg-rq-panel p-1 disabled:opacity-40 hover:bg-rq-hover"
+                  aria-label="Next conversations page"
+                >
+                  <ChevronRight size={14} />
+                </button>
+              </div>
+            </div>
+          )}
+        </aside>
+
+        {/* Right pane: read-only message transcript */}
+        <section className="flex-1 min-w-0 flex flex-col bg-rq-panel min-h-0">
+          {!selectedConvo ? (
+            <div className="flex-1 flex items-center justify-center p-6">
+              <EmptyState
+                icon={MessageSquare}
+                title="Select a conversation"
+                hint="Choose a direct or group conversation on the left to inspect its read-only history"
+              />
+            </div>
+          ) : (
+            <>
+              <div className="h-14 px-5 border-b border-rq-line flex items-center justify-between gap-3 shrink-0">
+                <div className="min-w-0">
+                  <h2 className="text-sm font-semibold text-rq-text truncate">
+                    {selectedConvo.title}
+                  </h2>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="inline-flex items-center gap-1 rounded-full border border-rq-line bg-rq-elevated px-2.5 py-0.5 text-[11px] text-rq-muted">
+                    <Lock size={11} />
+                    <span>Read-only</span>
+                  </span>
+                  <IconButton
+                    icon={RefreshCw}
+                    label="Refresh messages"
+                    onClick={() => setMsgRetry((n) => n + 1)}
+                    disabled={msgLoading}
+                    className={msgLoading ? "animate-spin text-rq-accent" : ""}
+                  />
+                </div>
+              </div>
+
+              <div
+                ref={msgListRef}
+                onScroll={handleMessageScroll}
+                className="flex-1 min-h-0 overflow-y-auto rq-scroll px-5 py-4 space-y-3"
+              >
+                {msgLoadingOlder && (
+                  <div className="flex items-center justify-center gap-2 py-2 text-xs text-rq-muted">
+                    <Spinner size={14} />
+                    <span>Loading older messages...</span>
+                  </div>
+                )}
+
+                {msgLoading ? (
+                  <MessagePaneSkeleton />
+                ) : msgError ? (
+                  <div className="flex flex-col items-center justify-center py-12 gap-2.5 text-center">
+                    <AlertCircle size={24} className="text-rq-danger" />
+                    <p className="text-sm text-rq-text">{msgError}</p>
+                    <button
+                      type="button"
+                      onClick={() => setMsgRetry((n) => n + 1)}
+                      className="rounded-lg bg-rq-accent text-white px-4 py-1.5 text-xs font-medium hover:opacity-90"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                ) : messages.length === 0 ? (
+                  <EmptyState
+                    icon={MessageSquare}
+                    title="No messages"
+                    hint="This conversation has no messages"
+                  />
+                ) : (
+                  messages.map((m) => (
+                    <div
+                      key={m.id}
+                      className="flex items-start gap-3 rounded-xl border border-rq-line bg-rq-elevated px-3.5 py-2.5"
+                    >
+                      <Avatar src={m.senderAvatar} name={m.senderName} size={32} />
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span className="text-xs font-semibold text-rq-text truncate">
+                            {m.senderName || "Former User"}
+                          </span>
+                          <span className="text-[11px] text-rq-muted shrink-0">
+                            {formatDateTime(m.date)}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-sm text-rq-text break-words whitespace-pre-wrap">
+                          {m.isDeleted
+                            ? "This message was deleted"
+                            : m.messageType === "call"
+                            ? `${m.call?.kind === "video" ? "Video" : "Voice"} call`
+                            : m.message || m.messageDetails?.fileName || "Attachment"}
+                        </p>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </>
+          )}
+        </section>
+      </div>
+    </div>
   );
 };
 

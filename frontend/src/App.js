@@ -1,11 +1,12 @@
-import React, { Suspense, lazy } from 'react';
-import {BrowserRouter, Routes, Route} from "react-router-dom";
+import React, { Suspense, lazy, useEffect, useState } from 'react';
+import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
+import axios from "axios";
 import { ToastContainer } from "react-toastify";
 import "react-toastify/dist/ReactToastify.css";
-import { hasActiveSession } from './utilis/authStorage';
+import { getStoredUser, hasActiveSession } from './utilis/authStorage';
+import { fetchingCurrentUserDetails } from './utilis/APIRoutes';
 import { Spinner } from './components/ui';
 
-const Register = lazy(() => import('./pages/Register'));
 const Login = lazy(() => import('./pages/Login'));
 const Chat = lazy(() => import('./pages/Chat'));
 const LandingPage = lazy(() => import('./pages/LandingPage'));
@@ -21,6 +22,57 @@ function PageFallback() {
       <Spinner size={26} />
     </div>
   );
+}
+
+function ProtectedAdminRoute({ children }) {
+  const [status, setStatus] = useState("checking");
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!hasActiveSession()) {
+      setStatus("unauthenticated");
+      return;
+    }
+    const stored = getStoredUser();
+    let userId = null;
+    try {
+      const parsed = stored ? JSON.parse(stored) : null;
+      userId = parsed?._id || parsed;
+    } catch {
+      userId = stored || null;
+    }
+    if (!userId) {
+      setStatus("unauthenticated");
+      return;
+    }
+    axios
+      .get(`${fetchingCurrentUserDetails}/${userId}`)
+      .then((res) => {
+        if (cancelled) return;
+        const u = res.data?.user;
+        const perms = Array.isArray(u?.permissions) ? u.permissions : [];
+        const allowed =
+          u?.role === "admin" ||
+          u?.appRole === "admin" ||
+          u?.appRole === "super_admin" ||
+          u?.globalRole === "super_admin" ||
+          perms.includes("*") ||
+          perms.includes("chat:users:view");
+        setStatus(allowed ? "allowed" : "forbidden");
+      })
+      .catch(() => {
+        if (!cancelled) setStatus("forbidden");
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  if (status === "checking") return <PageFallback />;
+  if (status === "unauthenticated") return <Navigate to="/login" replace />;
+  if (status === "forbidden") return <Navigate to="/" replace />;
+  return children;
 }
 
 function HomeRoute() {
@@ -45,12 +97,11 @@ function App() {
       <div className='bg-[#EDE8F5] w-[100%] h-screen fixed blur-[150px] z-[-1]'></div>
         <Suspense fallback={<PageFallback />}>
           <Routes>
-            <Route path='/register' element={<Register/>}/>
-            {/* <Route path='/create-user' element={<CreateUser/>}/> */}
-            <Route path='/get-all-users' element={<GetAllUsers/>}/>
+            <Route path='/register' element={<Navigate to="/login" replace />}/>
+            <Route path='/get-all-users' element={<ProtectedAdminRoute><GetAllUsers/></ProtectedAdminRoute>}/>
             <Route path='/login' element={<Login/>}/>
-            <Route path='/admin-panel' element={<Admin/>}/>
-            <Route path='/get-chat-history' element={<ChatHistory/>}/>
+            <Route path='/admin-panel' element={<ProtectedAdminRoute><Admin/></ProtectedAdminRoute>}/>
+            <Route path='/get-chat-history' element={<ProtectedAdminRoute><ChatHistory/></ProtectedAdminRoute>}/>
             {/* <Route path='/channel' element={<CreateChannel/>}/> */}
             <Route path='/' element={<HomeRoute/>}/>
             <Route path='*' element={<ErrorRoute/>}/>

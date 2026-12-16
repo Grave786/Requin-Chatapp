@@ -1,10 +1,12 @@
 const mongoose = require("mongoose");
 const AWS = require("aws-sdk");
-const { getChatDB } = require("../config/db");
+const { getChatDB, getHrmsDB } = require("../config/db");
 const {
   authService,
   getHrmsEmployeeModel,
   getHrmsSuperAdminModel,
+  getHrmsRoleModel,
+  getUserApplicationAccessModel,
 } = require("../../../Requin-Office-Identity");
 const {
   findHrmsUserById,
@@ -333,10 +335,21 @@ const fetchingCurrentUserDetails = async (req, res) => {
       return res.status(403).json({ status: 403, message: "Forbidden: Cross-organization access denied" });
     }
     const [enriched] = await attachStatusesToUsers([user]);
+    const isSelf = String(req.identity?.subjectId || "") === String(req.params.id || "");
+    const userPayload = isSelf
+      ? {
+          ...enriched,
+          permissions: Array.isArray(req.identity?.permissions)
+            ? req.identity.permissions
+            : [],
+          appRole: req.identity?.role || enriched.role,
+          globalRole: req.identity?.globalRole || "",
+        }
+      : enriched;
     return res.json({
       status: 200,
       message: "fetched successfully",
-      user: enriched,
+      user: userPayload,
     });
   } catch (error) {
     return res.json({
@@ -413,6 +426,153 @@ const updateUserStatus = async (req, res) => {
   }
 };
 
+const getAdminUsers = async (req, res) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.max(1, Math.min(50, parseInt(req.query.limit, 10) || 20));
+    const search = String(req.query.search || "").trim().toLowerCase();
+    const roleFilter = String(req.query.role || "").trim().toLowerCase();
+    const statusFilter = String(req.query.status || "").trim().toLowerCase();
+
+    const orgId = req.identity?.orgId ? String(req.identity.orgId) : "";
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+
+    const Employee = getHrmsEmployeeModel();
+    const SuperAdmin = getHrmsSuperAdminModel();
+    const Role = getHrmsRoleModel();
+    const UserApplicationAccess = getUserApplicationAccessModel();
+    const hrmsDB = getHrmsDB();
+
+    const empFilter = !isGlobalSuper && orgId ? { org_id: orgId } : {};
+    const allowlist = {
+      _id: 1,
+      first_name: 1,
+      last_name: 1,
+      name: 1,
+      email: 1,
+      avatar: 1,
+      designation: 1,
+      role_id: 1,
+      dept_id: 1,
+      emp_id: 1,
+      org_id: 1,
+      status: 1,
+      role: 1,
+    };
+
+    const [employees, superAdmins, accesses, depts, roles] = await Promise.all([
+      Employee.find(empFilter, allowlist).lean(),
+      isGlobalSuper ? SuperAdmin.find({}, allowlist).lean() : Promise.resolve([]),
+      UserApplicationAccess.find(
+        { appCode: "CHAT" },
+        { subjectId: 1, status: 1, roleCode: 1 }
+      ).lean(),
+      hrmsDB
+        .collection("departments")
+        .find({}, { projection: { _id: 1, dept_name: 1 } })
+        .toArray(),
+      Role.find({}, { _id: 1, role_name: 1 }).lean(),
+    ]);
+
+    const deptMap = new Map(
+      (depts || []).filter((d) => d?._id && d?.dept_name).map((d) => [String(d._id), String(d.dept_name)])
+    );
+    const roleMap = new Map(
+      (roles || []).filter((r) => r?._id && r?.role_name).map((r) => [String(r._id), String(r.role_name)])
+    );
+    const accessMap = new Map(
+      (accesses || []).map((a) => [String(a.subjectId), a])
+    );
+
+    const mapRecord = (doc, subjectType) => {
+      const idStr = String(doc._id);
+      const access = accessMap.get(idStr);
+      const fullName = `${doc.first_name || ""} ${doc.last_name || ""}`.trim();
+      const username =
+        doc.name || fullName || (doc.email ? String(doc.email).split("@")[0] : "Unknown User");
+      const hrmsRole =
+        subjectType === "SuperAdmin"
+          ? "Super Admin"
+          : (doc.role_id ? roleMap.get(String(doc.role_id)) : "") ||
+            doc.designation ||
+            "Employee";
+      const department = doc.dept_id ? deptMap.get(String(doc.dept_id)) || "" : "";
+      const status = String(doc.status || "Active");
+      const chatAccess =
+        subjectType === "SuperAdmin"
+          ? "active"
+          : access?.status || "none";
+      const chatRole =
+        subjectType === "SuperAdmin"
+          ? "super_admin"
+          : access?.roleCode || "none";
+
+      return {
+        _id: doc._id,
+        username,
+        email: doc.email ? String(doc.email).toLowerCase() : "",
+        employeeId: doc.emp_id || "",
+        profilePicture: doc.avatar || "",
+        hrmsRole,
+        department,
+        status,
+        chatAccess,
+        chatRole,
+        orgId: doc.org_id ? String(doc.org_id) : "",
+      };
+    };
+
+    const allMapped = [
+      ...(superAdmins || []).map((sa) => mapRecord(sa, "SuperAdmin")),
+      ...(employees || []).map((emp) => mapRecord(emp, "Employee")),
+    ];
+
+    const availableRoles = [...new Set(allMapped.map((u) => u.hrmsRole).filter(Boolean))].sort();
+    const availableStatuses = [...new Set(allMapped.map((u) => u.status).filter(Boolean))].sort();
+
+    const filtered = allMapped
+      .filter((u) => {
+        if (roleFilter && roleFilter !== "all" && u.hrmsRole.toLowerCase() !== roleFilter) {
+          return false;
+        }
+        if (statusFilter && statusFilter !== "all" && u.status.toLowerCase() !== statusFilter) {
+          return false;
+        }
+        if (search) {
+          const hay = `${u.username} ${u.email} ${u.employeeId} ${u.department} ${u.hrmsRole}`.toLowerCase();
+          if (!hay.includes(search)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => a.username.localeCompare(b.username));
+
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const safePage = Math.min(page, totalPages);
+    const start = (safePage - 1) * limit;
+    const users = filtered.slice(start, start + limit);
+
+    return res.status(200).json({
+      status: 200,
+      users,
+      total,
+      page: safePage,
+      limit,
+      totalPages,
+      hasMore: safePage < totalPages,
+      filters: {
+        roles: availableRoles,
+        statuses: availableStatuses,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({
+      status: 500,
+      message: error.message || "Failed to load HRMS users",
+    });
+  }
+};
+
 module.exports = {
   register,
   login,
@@ -422,4 +582,5 @@ module.exports = {
   fetchingCurrentUserDetails,
   allUsers,
   updateUserStatus,
+  getAdminUsers,
 };

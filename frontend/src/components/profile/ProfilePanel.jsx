@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useCallback } from "react";
+import { useNavigate } from "react-router-dom";
+import { Shield } from "lucide-react";
 import { ModalShell, Avatar } from "../ui";
 import ProfileDetails from "./ProfileDetails";
 import StatusEditor from "./StatusEditor";
@@ -7,6 +9,7 @@ import { loadStatus, PRESENCE_OPTIONS } from "../../utilis/userStatus";
 import { cleanValue, fullName, jobRole } from "../../utilis/format";
 
 export default function ProfilePanel({ open, onClose, user }) {
+  const navigate = useNavigate();
   const [status, setStatus] = useState(null);
   const [draft, setDraft] = useState({
     presence: "online",
@@ -52,7 +55,15 @@ export default function ProfilePanel({ open, onClose, user }) {
   const roleTitle = jobRole(user);
   const department = cleanValue(user.department);
   const employeeId = cleanValue(user.employeeId);
-  const isAdmin = user.role === "admin";
+  const perms = Array.isArray(user.permissions) ? user.permissions : [];
+  const canOpenAdminPanel =
+    user.role === "admin" ||
+    user.appRole === "admin" ||
+    user.appRole === "super_admin" ||
+    user.globalRole === "super_admin" ||
+    perms.includes("*") ||
+    perms.includes("chat:users:view");
+  const isAdmin = canOpenAdminPanel;
 
   const draftPresence =
     PRESENCE_OPTIONS.find((opt) => opt.key === draft?.presence) ||
@@ -107,6 +118,19 @@ export default function ProfilePanel({ open, onClose, user }) {
                     </span>
                   )}
                 </div>
+              )}
+              {canOpenAdminPanel && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose?.();
+                    navigate("/admin-panel");
+                  }}
+                  className="mt-4 w-full inline-flex items-center justify-center gap-2 rounded-xl bg-rq-accent text-white px-3.5 py-2 text-sm font-medium hover:opacity-90 transition"
+                >
+                  <Shield size={16} />
+                  <span>Admin panel</span>
+                </button>
               )}
             </div>
           </div>

@@ -1974,6 +1974,311 @@ const finalizeCallMessage = async (req, res) => {
   }
 };
 
+const getAdminConversations = async (req, res) => {
+  try {
+    const type = req.query.type === "group" ? "group" : "direct";
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.max(1, Math.min(50, parseInt(req.query.limit, 10) || 20));
+    const search = String(req.query.search || "").trim().toLowerCase();
+
+    const orgId = req.identity?.orgId ? String(req.identity.orgId) : "";
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+
+    const orgUsers = await listAuthorizedChatUsers({
+      excludeId: null,
+      orgId,
+      isGlobalSuper,
+    });
+    const orgUserIds = new Set((orgUsers || []).map((u) => String(u._id)));
+    const orgUsernames = (orgUsers || []).map((u) => u.username).filter(Boolean);
+    const userByUsernameLower = new Map(
+      (orgUsers || []).map((u) => [String(u.username || "").trim().toLowerCase(), u])
+    );
+
+    if (type === "group") {
+      const groupFilter = { isGroupChat: true };
+      if (search) {
+        groupFilter.chatName = {
+          $regex: search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+          $options: "i",
+        };
+      }
+      const allGroups = await Chat.find(groupFilter)
+        .select("_id chatName users updatedAt createdAt")
+        .sort({ updatedAt: -1 })
+        .lean();
+
+      const scopedGroups = allGroups.filter((g) => {
+        if (isGlobalSuper || !orgId) return true;
+        return (g.users || []).some((m) => orgUserIds.has(String(m?.userId || "")));
+      });
+
+      const total = scopedGroups.length;
+      const totalPages = Math.max(1, Math.ceil(total / limit));
+      const safePage = Math.min(page, totalPages);
+      const start = (safePage - 1) * limit;
+      const pageGroups = scopedGroups.slice(start, start + limit).map((g) => ({
+        id: String(g._id),
+        type: "group",
+        title: g.chatName || "Unnamed Group",
+        memberCount: Array.isArray(g.users) ? g.users.length : 0,
+        lastMessageAt: g.updatedAt || g.createdAt,
+      }));
+
+      return res.status(200).json({
+        success: true,
+        data: pageGroups,
+        total,
+        page: safePage,
+        limit,
+        totalPages,
+        hasMore: safePage < totalPages,
+      });
+    }
+
+    const dmMatch = {
+      parentMessageId: null,
+      $and: [
+        { $or: [{ chat: { $exists: false } }, { chat: null }] },
+        { $or: [{ channels: { $exists: false } }, { channels: null }] },
+      ],
+    };
+    if (!isGlobalSuper && orgId) {
+      if (orgUsernames.length === 0) {
+        return res.status(200).json({
+          success: true,
+          data: [],
+          total: 0,
+          page: 1,
+          limit,
+          totalPages: 1,
+          hasMore: false,
+        });
+      }
+      dmMatch.users = { $in: orgUsernames };
+    }
+
+    const rawPairs = await Messages.aggregate([
+      { $match: dmMatch },
+      {
+        $project: {
+          users: 1,
+          createdAt: 1,
+          messageText: "$message.text",
+          messageType: 1,
+        },
+      },
+      { $sort: { createdAt: -1 } },
+      {
+        $group: {
+          _id: {
+            $cond: [
+              {
+                $lte: [
+                  { $ifNull: [{ $arrayElemAt: ["$users", 0] }, ""] },
+                  { $ifNull: [{ $arrayElemAt: ["$users", 1] }, ""] },
+                ],
+              },
+              [
+                { $ifNull: [{ $arrayElemAt: ["$users", 0] }, ""] },
+                { $ifNull: [{ $arrayElemAt: ["$users", 1] }, ""] },
+              ],
+              [
+                { $ifNull: [{ $arrayElemAt: ["$users", 1] }, ""] },
+                { $ifNull: [{ $arrayElemAt: ["$users", 0] }, ""] },
+              ],
+            ],
+          },
+          lastMessageAt: { $first: "$createdAt" },
+          lastMessageText: { $first: "$messageText" },
+          lastMessageType: { $first: "$messageType" },
+          messageCount: { $sum: 1 },
+        },
+      },
+      { $sort: { lastMessageAt: -1 } },
+    ]);
+
+    const mappedPairs = rawPairs
+      .map((row) => {
+        const pair = Array.isArray(row._id) ? row._id : [];
+        const userA = String(pair[0] || "").trim();
+        const userB = String(pair[1] || "").trim();
+        if (!userA && !userB) return null;
+        const resolvedA = userByUsernameLower.get(userA.toLowerCase());
+        const resolvedB = userByUsernameLower.get(userB.toLowerCase());
+        const labelA = resolvedA?.username || userA || "Former User";
+        const labelB = resolvedB?.username || userB || "Former User";
+        return {
+          id: `${userA}::${userB}`,
+          type: "direct",
+          userA,
+          userB,
+          title: `${labelA} ↔ ${labelB}`,
+          avatars: [resolvedA?.profilePicture || "", resolvedB?.profilePicture || ""],
+          messageCount: row.messageCount || 0,
+          lastMessageAt: row.lastMessageAt,
+          preview:
+            row.lastMessageType === "call"
+              ? "Call"
+              : String(row.lastMessageText || "").startsWith("http")
+              ? "Attachment"
+              : String(row.lastMessageText || "").slice(0, 60),
+        };
+      })
+      .filter((item) => {
+        if (!item) return false;
+        if (!search) return true;
+        return item.title.toLowerCase().includes(search);
+      });
+
+    const total = mappedPairs.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const safePage = Math.min(page, totalPages);
+    const start = (safePage - 1) * limit;
+
+    return res.status(200).json({
+      success: true,
+      data: mappedPairs.slice(start, start + limit),
+      total,
+      page: safePage,
+      limit,
+      totalPages,
+      hasMore: safePage < totalPages,
+    });
+  } catch (error) {
+    console.error("getAdminConversations error:", error.message);
+    return res.status(500).json({ success: false, msg: "Failed to load conversations" });
+  }
+};
+
+const getAdminConversationMessages = async (req, res) => {
+  try {
+    const { type, conversationId } = req.params;
+    const safeLimit = Math.max(1, Math.min(100, parseInt(req.query.limit, 10) || 30));
+    const rawBefore = req.query.before;
+
+    const orgId = req.identity?.orgId ? String(req.identity.orgId) : "";
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+
+    const orgUsers = await listAuthorizedChatUsers({
+      excludeId: null,
+      orgId,
+      isGlobalSuper,
+    });
+    const orgUserIds = new Set((orgUsers || []).map((u) => String(u._id)));
+    const userByUsernameLower = new Map(
+      (orgUsers || []).map((u) => [String(u.username || "").trim().toLowerCase(), u])
+    );
+
+    let condition;
+    if (type === "group") {
+      if (!mongoose.isValidObjectId(conversationId)) {
+        return res.status(400).json({ success: false, msg: "Invalid group id" });
+      }
+      const chat = await Chat.findById(conversationId)
+        .select("_id isGroupChat chatName users")
+        .lean();
+      if (!chat || !chat.isGroupChat) {
+        return res.status(404).json({ success: false, msg: "Group not found" });
+      }
+      if (
+        !isGlobalSuper &&
+        orgId &&
+        !(chat.users || []).some((m) => orgUserIds.has(String(m?.userId || "")))
+      ) {
+        return res.status(403).json({ success: false, msg: "Forbidden: Cross-organization access denied" });
+      }
+      condition = { chat: conversationId, parentMessageId: null };
+    } else if (type === "direct") {
+      const userA = String(req.query.userA || "").trim();
+      const userB = String(req.query.userB || "").trim();
+      if (!userA || !userB) {
+        return res.status(400).json({ success: false, msg: "Participants are required" });
+      }
+      if (!isGlobalSuper && orgId) {
+        const aInOrg = userByUsernameLower.has(userA.toLowerCase());
+        const bInOrg = userByUsernameLower.has(userB.toLowerCase());
+        if (!aInOrg && !bInOrg) {
+          return res.status(403).json({ success: false, msg: "Forbidden: Cross-organization access denied" });
+        }
+      }
+      condition = {
+        users: { $all: [userA, userB] },
+        parentMessageId: null,
+        $and: [
+          { $or: [{ chat: { $exists: false } }, { chat: null }] },
+          { $or: [{ channels: { $exists: false } }, { channels: null }] },
+        ],
+      };
+    } else {
+      return res.status(400).json({ success: false, msg: "Invalid conversation type" });
+    }
+
+    if (rawBefore && mongoose.isValidObjectId(rawBefore)) {
+      condition._id = { $lt: rawBefore };
+    }
+
+    const docs = await Messages.find(condition)
+      .sort({ _id: -1 })
+      .limit(safeLimit + 1)
+      .select({
+        message: 1,
+        messageDetails: 1,
+        sender: 1,
+        senderName: 1,
+        createdAt: 1,
+        messageType: 1,
+        call: 1,
+        isDeleted: 1,
+        editedAt: 1,
+      })
+      .lean();
+
+    const hasMore = docs.length > safeLimit;
+    const pageDocs = docs.slice(0, safeLimit).reverse();
+    const hydrated = await hydrateDocsWithHrmsUsers(pageDocs, ["sender"]);
+
+    const projected = await Promise.all(
+      hydrated.map(async (msg) => {
+        let senderName = "Former User";
+        let senderAvatar = "";
+        if (msg.sender && typeof msg.sender === "object" && msg.sender.username) {
+          senderName = msg.sender.username;
+          senderAvatar = msg.sender.profilePicture || "";
+        } else if (typeof msg.sender === "string") {
+          const matched = userByUsernameLower.get(msg.sender.trim().toLowerCase());
+          senderName = matched?.username || "Former User";
+          senderAvatar = matched?.profilePicture || "";
+        }
+        return {
+          id: msg._id,
+          senderName,
+          senderAvatar,
+          message: await signSpacesUrl(msg.message?.text || ""),
+          messageDetails: msg.messageDetails || null,
+          messageType: msg.messageType || "text",
+          call: msg.call || null,
+          date: msg.createdAt,
+          isDeleted: Boolean(msg.isDeleted),
+          editedAt: msg.editedAt || null,
+        };
+      })
+    );
+
+    const nextCursor = projected.length > 0 ? projected[0].id : null;
+
+    return res.status(200).json({
+      success: true,
+      data: projected,
+      hasMore,
+      nextCursor,
+    });
+  } catch (error) {
+    console.error("getAdminConversationMessages error:", error.message);
+    return res.status(500).json({ success: false, msg: "Failed to load conversation messages" });
+  }
+};
+
 module.exports = {
   addMessage,
   getallMessage,
@@ -1982,6 +2287,8 @@ module.exports = {
   markMessagesRead,
   finalizeCallMessage,
   getMsgHistory,
+  getAdminConversations,
+  getAdminConversationMessages,
   getUploadFile,
   getUploadFileUrl,
   sendMessageToGroup,

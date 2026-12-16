@@ -44,6 +44,7 @@ import {
 const Notes = lazy(() => import('../components/Notes'));
 const ThreadsView = lazy(() => import('../components/ThreadsView'));
 const SavedItemsView = lazy(() => import('../components/SavedItemsView'));
+const AdminPanel = lazy(() => import('./AdminLandingpage'));
 const VoiceCallModal = lazy(() =>
   import('../components/VoiceCall').then((m) => ({ default: m.VoiceCallModal }))
 );
@@ -1612,6 +1613,12 @@ function Chat() {
               }}
             />
           </Suspense>
+        ) : extraView === "admin" ? (
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            <Suspense fallback={<div className="flex-1 flex items-center justify-center bg-rq-panel"><Spinner size={24} /></div>}>
+              <AdminPanel />
+            </Suspense>
+          </div>
         ) : currentChat === undefined ? (
           <div className="relative flex flex-1 flex-col items-center justify-center p-8 text-center rq-fade-in">
             <IconButton

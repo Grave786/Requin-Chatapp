@@ -103,16 +103,10 @@ function Login() {
             remember: rememberMe,
           });
           
-          // Fetch user role immediately after logging in
+          // Fetch user details immediately after logging in; every role lands on chat
           const response = await axios.get(`${fetchingCurrentUserDetails}/${data.data._id}`);
-          setUserRole(response.data.user.role);
-
-          // Navigate based on user role
-          if (response.data.user.role === "user") {
-            navigate("/");
-          } else if (response.data.user.role === "admin") {
-            navigate("/admin-panel");
-          }
+          setUserRole(response.data?.user?.role || "user");
+          navigate("/");
         }
       } catch (error) {
         const msg =
