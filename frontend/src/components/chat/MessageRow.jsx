@@ -167,7 +167,7 @@ function MessageRowInner({
           aria-label={statusTooltip || "Read"}
           className="inline-flex items-center shrink-0 focus:outline-none"
         >
-          <CheckCheck size={14} style={{ color: "#3B82F6" }} />
+          <CheckCheck size={14} className="text-[#2563EB] dark:text-[#3B82F6]" />
         </button>
       );
     }
@@ -257,7 +257,7 @@ function MessageRowInner({
           <div className="flex items-baseline gap-2 mb-0.5">
             <span
               className={`text-sm font-semibold ${
-                message?.fromSelf ? "text-rq-accent" : "text-rq-text"
+                message?.fromSelf ? "text-rq-text dark:text-rq-accent" : "text-rq-text"
               }`}
             >
               {senderName}
@@ -300,7 +300,7 @@ function MessageRowInner({
               {replyCount} {replyCount === 1 ? "reply" : "replies"}
             </span>
             {message?.lastReplySenderName && (
-              <span className="text-rq-faint truncate max-w-[160px]">
+              <span className="text-rq-muted truncate max-w-[160px]">
                 · {message.lastReplySenderName}
               </span>
             )}

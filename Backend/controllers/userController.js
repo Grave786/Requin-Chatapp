@@ -1,4 +1,6 @@
+const mongoose = require("mongoose");
 const AWS = require("aws-sdk");
+const { getChatDB } = require("../config/db");
 const {
   authService,
   getHrmsEmployeeModel,
@@ -11,6 +13,67 @@ const {
   invalidateHrmsUserCache,
 } = require("../utils/hrmsIdentityResolver");
 require("dotenv").config();
+
+const UserStatusSchema = new mongoose.Schema(
+  {
+    userId: { type: String, required: true, unique: true, index: true },
+    presence: {
+      type: String,
+      enum: ["online", "away", "busy", "meeting", "leave", "offline"],
+      default: "online",
+    },
+    customStatus: {
+      emoji: { type: String, default: "💬" },
+      text: { type: String, default: "" },
+      clearAfter: { type: String, default: "never" },
+      clearAt: { type: Date, default: null },
+    },
+  },
+  { timestamps: true }
+);
+
+const chatDB = getChatDB();
+const UserStatus =
+  chatDB.models.UserStatus || chatDB.model("UserStatus", UserStatusSchema);
+
+function normalizeUserStatusDoc(doc) {
+  if (!doc) {
+    return {
+      presence: "online",
+      customStatus: { emoji: "💬", text: "", clearAfter: "never", clearAt: null },
+    };
+  }
+  const cs = doc.customStatus || {};
+  const clearAtMs = cs.clearAt ? new Date(cs.clearAt).getTime() : null;
+  const expired = Boolean(clearAtMs && Number.isFinite(clearAtMs) && Date.now() >= clearAtMs);
+  return {
+    presence: doc.presence || "online",
+    customStatus: expired
+      ? { emoji: "💬", text: "", clearAfter: "never", clearAt: null }
+      : {
+          emoji: cs.emoji || "💬",
+          text: cs.text || "",
+          clearAfter: cs.clearAfter || "never",
+          clearAt: cs.clearAt || null,
+        },
+  };
+}
+
+async function attachStatusesToUsers(users) {
+  if (!Array.isArray(users) || users.length === 0) return users;
+  const ids = users.map((u) => String(u?._id || "")).filter(Boolean);
+  if (ids.length === 0) return users;
+  const docs = await UserStatus.find({ userId: { $in: ids } }).lean();
+  const statusMap = new Map(docs.map((d) => [String(d.userId), normalizeUserStatusDoc(d)]));
+  return users.map((u) => {
+    const st = statusMap.get(String(u._id)) || normalizeUserStatusDoc(null);
+    return {
+      ...u,
+      presence: st.presence,
+      customStatus: st.customStatus,
+    };
+  });
+}
 
 const s3 = new AWS.S3({
   endpoint: "https://nyc3.digitaloceanspaces.com",
@@ -84,9 +147,10 @@ const getAllUsers = async (req, res) => {
     });
 
     if (hasPagination) {
+      const enrichedUsers = await attachStatusesToUsers(result.users);
       return res.json({
         status: 200,
-        users: result.users,
+        users: enrichedUsers,
         total: result.total,
         page: result.page,
         limit: result.limit,
@@ -94,9 +158,10 @@ const getAllUsers = async (req, res) => {
       });
     }
 
+    const enrichedUsers = await attachStatusesToUsers(result);
     return res.json({
       status: 200,
-      users: result,
+      users: enrichedUsers,
     });
   } catch (error) {
     return res.status(400).json({
@@ -263,10 +328,11 @@ const fetchingCurrentUserDetails = async (req, res) => {
     if (!isGlobalSuper && req.identity?.orgId && user.orgId && user.orgId !== req.identity.orgId) {
       return res.status(403).json({ status: 403, message: "Forbidden: Cross-organization access denied" });
     }
+    const [enriched] = await attachStatusesToUsers([user]);
     return res.json({
       status: 200,
       message: "fetched successfully",
-      user,
+      user: enriched,
     });
   } catch (error) {
     return res.json({
@@ -284,9 +350,62 @@ const allUsers = async (req, res) => {
       orgId: req.identity?.orgId || "",
       isGlobalSuper: req.identity?.globalRole === "super_admin",
     });
-    res.status(200).json(users);
+    const enriched = await attachStatusesToUsers(users);
+    res.status(200).json(enriched);
   } catch (error) {
     res.status(500).json({ message: "Server Error", error: error.message });
+  }
+};
+
+const updateUserStatus = async (req, res) => {
+  try {
+    const targetId = String(req.params.userId || req.identity?.subjectId || "");
+    const isSelf = String(req.identity?.subjectId || "") === targetId;
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+    if (!targetId || (!isSelf && !isGlobalSuper)) {
+      return res.status(403).json({ status: false, msg: "Forbidden" });
+    }
+
+    const allowedPresence = ["online", "away", "busy", "meeting", "leave", "offline"];
+    const rawPresence = String(req.body?.presence || "online").toLowerCase();
+    const presence = allowedPresence.includes(rawPresence) ? rawPresence : "online";
+
+    const rawCs = req.body?.customStatus || {};
+    const clearAfter = String(rawCs.clearAfter || "never");
+    const clearAtVal = rawCs.clearAt ? new Date(rawCs.clearAt) : null;
+    const customStatus = {
+      emoji: String(rawCs.emoji || "💬").slice(0, 16),
+      text: String(rawCs.text || "").trim().slice(0, 80),
+      clearAfter,
+      clearAt: clearAtVal && !isNaN(clearAtVal.getTime()) ? clearAtVal : null,
+    };
+
+    const updated = await UserStatus.findOneAndUpdate(
+      { userId: targetId },
+      { $set: { userId: targetId, presence, customStatus } },
+      { upsert: true, new: true }
+    ).lean();
+
+    const normalized = normalizeUserStatusDoc(updated);
+    const io = req.app?.get("io");
+    const orgId = req.identity?.orgId || "";
+    const payload = {
+      userId: targetId,
+      presence: normalized.presence,
+      customStatus: normalized.customStatus,
+    };
+    if (io) {
+      if (orgId) {
+        io.to(`org:${orgId}`).emit("user-status-updated", payload);
+      } else {
+        io.emit("user-status-updated", payload);
+      }
+    }
+
+    return res.status(200).json({ status: true, ...payload });
+  } catch (error) {
+    console.error("updateUserStatus error:", error.message);
+    return res.status(500).json({ status: false, msg: "Failed to update status" });
   }
 };
 
@@ -298,4 +417,5 @@ module.exports = {
   updateUserDetails,
   fetchingCurrentUserDetails,
   allUsers,
+  updateUserStatus,
 };

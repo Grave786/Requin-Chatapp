@@ -82,7 +82,7 @@ export function CallMessageCard({
   const DirectionIcon = fromSelf ? ArrowUpRight : ArrowDownLeft;
 
   return (
-    <div className="mt-0.5 w-[280px] max-w-full rounded-2xl border border-rq-line bg-rq-elevated px-3.5 py-2.5 flex items-center gap-3">
+    <div className="mt-0.5 w-[280px] max-w-full rounded-[14px] border border-rq-line bg-rq-elevated px-3.5 py-2.5 flex items-center gap-3">
       <div
         className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${iconBadgeClass}`}
       >
@@ -134,7 +134,7 @@ export function CallMessageCard({
         <button
           type="button"
           onClick={() => onCallAgain(kind)}
-          className="text-xs font-medium text-rq-accent hover:underline shrink-0"
+          className="text-xs font-medium text-rq-accent hover:text-[#115E59] hover:underline shrink-0"
         >
           Call again
         </button>

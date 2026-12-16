@@ -1,4 +1,5 @@
-// Temporary: status is stored in this browser only; it will move to the backend later.
+import axios from "axios";
+import { userStatusRoute } from "./APIRoutes";
 
 export const PRESENCE_OPTIONS = [
   { key: "online", label: "Online", color: "#22C55E" },
@@ -57,6 +58,63 @@ function getStatusKey(userId) {
   return `rq-status-${userId}`;
 }
 
+export function getPresenceMeta(presenceKey) {
+  const key = String(presenceKey || "online").toLowerCase();
+  return (
+    PRESENCE_OPTIONS.find((opt) => opt.key === key) || PRESENCE_OPTIONS[0]
+  );
+}
+
+export function formatCustomStatusText(source) {
+  if (!source) return "";
+  const cs = source.customStatus || source;
+  const clearAt = cs?.clearAt ? new Date(cs.clearAt).getTime() : null;
+  if (clearAt && Number.isFinite(clearAt) && Date.now() >= clearAt) {
+    return "";
+  }
+  const txt = String(cs?.text || "").trim();
+  if (!txt) return "";
+  const emoji = String(cs?.emoji || "").trim();
+  return emoji ? `${emoji} ${txt}` : txt;
+}
+
+export function inferClearKey(clearAt) {
+  if (!clearAt) return "never";
+  const ts = new Date(clearAt).getTime();
+  if (!Number.isFinite(ts) || ts <= Date.now()) return "never";
+  const diffMin = (ts - Date.now()) / 60000;
+  if (diffMin <= 35) return "30m";
+  if (diffMin <= 70) return "1h";
+  if (diffMin <= 250) return "4h";
+  if (diffMin <= 24 * 60) return "today";
+  return "week";
+}
+
+export function formatClearAt(clearAt) {
+  if (!clearAt) return "";
+  const d = new Date(clearAt);
+  if (isNaN(d.getTime()) || d.getTime() <= Date.now()) return "";
+  const now = new Date();
+  const sameDay =
+    d.getDate() === now.getDate() &&
+    d.getMonth() === now.getMonth() &&
+    d.getFullYear() === now.getFullYear();
+  if (sameDay) {
+    return `Clears at ${d.toLocaleTimeString("en-US", {
+      hour: "numeric",
+      minute: "2-digit",
+      hour12: true,
+    })}`;
+  }
+  return `Clears ${d.toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  })}`;
+}
+
 export function loadStatus(userId) {
   if (!userId) return null;
   try {
@@ -80,7 +138,9 @@ export function saveStatus(userId, status) {
   } catch (e) {
     // Ignore storage errors
   }
-  window.dispatchEvent(new Event("rq-status-changed"));
+  window.dispatchEvent(
+    new CustomEvent("rq-status-changed", { detail: { userId, status } })
+  );
 }
 
 export function clearStatus(userId) {
@@ -90,5 +150,33 @@ export function clearStatus(userId) {
   } catch (e) {
     // Ignore storage errors
   }
-  window.dispatchEvent(new Event("rq-status-changed"));
+  window.dispatchEvent(
+    new CustomEvent("rq-status-changed", { detail: { userId, status: null } })
+  );
+}
+
+export async function syncStatusToServer(userId, statusOrNull, socket) {
+  if (!userId) return null;
+  const presence = statusOrNull?.presence || "online";
+  const customStatus = statusOrNull
+    ? {
+        emoji: statusOrNull.emoji || "💬",
+        text: String(statusOrNull.text || "").trim(),
+        clearAfter: statusOrNull.clearAfter || "never",
+        clearAt: statusOrNull.clearAt || null,
+      }
+    : { emoji: "💬", text: "", clearAfter: "never", clearAt: null };
+
+  try {
+    await axios.put(`${userStatusRoute}/${userId}`, {
+      presence,
+      customStatus,
+    });
+  } catch {
+    // non-blocking
+  }
+  if (socket?.current) {
+    socket.current.emit("status-change", { presence, customStatus });
+  }
+  return { presence, customStatus };
 }

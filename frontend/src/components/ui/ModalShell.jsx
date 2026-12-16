@@ -38,7 +38,7 @@ export function ModalShell({
         aria-modal="true"
         aria-label={title}
         onClick={(e) => e.stopPropagation()}
-        className={`w-full ${width} max-h-[90vh] flex flex-col bg-rq-panel text-rq-text border border-rq-line rounded-2xl shadow-xl rq-fade-in overflow-hidden`}
+        className={`w-full ${width} max-h-[90vh] flex flex-col bg-rq-elevated dark:bg-rq-panel text-rq-text border border-rq-line rounded-2xl shadow-xl rq-fade-in overflow-hidden`}
       >
         <div className="shrink-0 flex items-center justify-between border-b border-rq-line px-5 py-3.5">
           <h2 className="text-base font-semibold text-rq-text truncate">

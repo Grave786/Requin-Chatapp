@@ -6,6 +6,18 @@ function getStorageKey(userId) {
   return `rq-recent-${String(userId)}`;
 }
 
+function normalizeRecentId(raw) {
+  if (!raw || typeof raw !== "object") return String(raw || "").trim();
+  return String(
+    raw.otherUser?._id || raw.userId || raw._id || raw.id || ""
+  ).trim();
+}
+
+function normalizeNameKey(type, name) {
+  const cleanName = String(name || "").trim().toLowerCase();
+  return cleanName ? `${String(type)}:name:${cleanName}` : "";
+}
+
 export function loadRecent(userId) {
   if (!userId) return [];
   try {
@@ -15,48 +27,70 @@ export function loadRecent(userId) {
     if (!Array.isArray(parsed)) return [];
 
     const cutoff = Date.now() - RECENT_TTL_MS;
-    const deduped = new Map();
+    const byId = new Map();
+    const seenNames = new Map();
 
-    for (const item of parsed) {
-      if (!item || !item.type || !item.id) continue;
+    // Process newest first so canonical/latest entry wins on duplicate name+type
+    const sorted = [...parsed].sort(
+      (a, b) => (Number(b?.ts) || 0) - (Number(a?.ts) || 0)
+    );
+
+    for (const item of sorted) {
+      if (!item || !item.type) continue;
+      const id = normalizeRecentId(item);
+      if (!id) continue;
       const ts = Number(item.ts) || 0;
       if (ts < cutoff) continue;
-      const key = `${item.type}:${String(item.id)}`;
-      const existing = deduped.get(key);
-      if (!existing || ts > existing.ts) {
-        deduped.set(key, {
-          type: String(item.type),
-          id: String(item.id),
-          ts,
-          name: item.name ? String(item.name) : "",
-          avatar: item.avatar ? String(item.avatar) : "",
-        });
-      }
+
+      const type = String(item.type);
+      const name = item.name ? String(item.name) : "";
+      const avatar = item.avatar ? String(item.avatar) : "";
+      const idKey = `${type}:${id}`;
+      const nameKey = normalizeNameKey(type, name);
+
+      if (byId.has(idKey)) continue;
+      if (nameKey && seenNames.has(nameKey)) continue;
+
+      const normalized = { type, id, ts, name, avatar };
+      byId.set(idKey, normalized);
+      if (nameKey) seenNames.set(nameKey, idKey);
     }
 
-    return Array.from(deduped.values()).sort((a, b) => b.ts - a.ts);
+    return Array.from(byId.values()).sort((a, b) => b.ts - a.ts);
   } catch (e) {
     return [];
   }
 }
 
 export function touchRecent(userId, { type, id, name = "", avatar = "" } = {}) {
-  if (!userId || !type || !id) return;
+  const cleanId = normalizeRecentId(id);
+  if (!userId || !type || !cleanId) return;
   try {
     const now = Date.now();
+    const cleanType = String(type);
+    const cleanName = String(name || "").trim();
+    const nameKey = normalizeNameKey(cleanType, cleanName);
+
     const prevList = loadRecent(userId);
-    const prevEntry = prevList.find(
-      (item) => item.type === String(type) && item.id === String(id)
-    );
-    const existing = prevList.filter(
-      (item) => !(item.type === String(type) && item.id === String(id))
-    );
+    const prevEntry = prevList.find((item) => {
+      if (item.type !== cleanType) return false;
+      if (item.id === cleanId) return true;
+      return Boolean(nameKey && normalizeNameKey(item.type, item.name) === nameKey);
+    });
+
+    const existing = prevList.filter((item) => {
+      if (item.type !== cleanType) return true;
+      if (item.id === cleanId) return false;
+      if (nameKey && normalizeNameKey(item.type, item.name) === nameKey) return false;
+      return true;
+    });
+
     const updated = [
       {
-        type: String(type),
-        id: String(id),
+        type: cleanType,
+        id: cleanId,
         ts: now,
-        name: name || prevEntry?.name || "",
+        name: cleanName || prevEntry?.name || "",
         avatar: avatar || prevEntry?.avatar || "",
       },
       ...existing,

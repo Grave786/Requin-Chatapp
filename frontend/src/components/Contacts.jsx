@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo, useRef } from "react"
 import { Users, MessageSquare } from "lucide-react";
 import { allGroupRoute } from "../utilis/APIRoutes";
 import { UnreadNotificationFunc } from "../utilis/UnreadNotification";
+import { getPresenceMeta, formatCustomStatusText } from "../utilis/userStatus";
 import axios from "axios";
 import GroupChatModal from "./GroupChatModal";
 import { SidebarSection, SidebarItem, Avatar, EmptyState, SidebarListSkeleton, Spinner } from "./ui";
@@ -221,6 +222,8 @@ const Contacts = ({
               const isOnline = onlineUsers?.some(
                 (user) => user?.userId === contact.username
               );
+              const presenceMeta = getPresenceMeta(contact?.presence);
+              const customText = formatCustomStatusText(contact);
 
               return (
                 <SidebarItem
@@ -231,9 +234,17 @@ const Contacts = ({
                       name={contact.username}
                       size={28}
                       online={Boolean(isOnline)}
+                      dotColor={isOnline ? presenceMeta.color : undefined}
                     />
                   }
                   label={contact.username}
+                  trailing={
+                    !thisUserNotifications?.length && customText ? (
+                      <span className="text-[11px] text-rq-muted truncate max-w-[88px]">
+                        {customText}
+                      </span>
+                    ) : null
+                  }
                   badge={thisUserNotifications?.length || 0}
                   active={currentChat?._id === contact._id || index === currentSelected}
                   onClick={() => {

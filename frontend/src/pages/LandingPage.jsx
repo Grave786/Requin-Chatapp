@@ -28,7 +28,7 @@ export default function LandingPage() {
         <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between gap-4">
           <a
             href="#top"
-            className="inline-flex items-center rounded-xl bg-white px-3 py-1.5 shadow-sm border border-rq-line"
+            className="inline-flex items-center rounded-xl bg-rq-elevated px-3 py-1.5 shadow-sm border border-rq-line"
           >
             <img src={logo_copy2} alt="Requin Chat" className="h-9 w-auto" />
           </a>

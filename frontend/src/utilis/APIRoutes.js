@@ -54,3 +54,4 @@ export const finalizeCallRoute = `${host}/api/messages/call`
 export const threadsRoute = `${host}/api/messages/threads`
 export const savedItemsRoute = `${host}/api/saved`
 export const savedItemIdsRoute = `${host}/api/saved/ids`
+export const userStatusRoute = `${host}/api/auth/status`

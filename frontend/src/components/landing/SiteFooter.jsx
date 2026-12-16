@@ -9,7 +9,7 @@ export default function SiteFooter() {
     <footer className="border-t border-rq-line">
       <div className="max-w-7xl mx-auto px-6 py-10 flex flex-col sm:flex-row sm:items-center justify-between gap-6">
         <div className="space-y-2.5">
-          <div className="inline-flex items-center rounded-xl bg-white px-3 py-1.5 shadow-sm border border-rq-line">
+          <div className="inline-flex items-center rounded-xl bg-rq-elevated px-3 py-1.5 shadow-sm border border-rq-line">
             <img src={logo_copy2} alt="Requin Chat" className="h-8 w-auto" />
           </div>
           <p className="text-sm text-rq-muted">

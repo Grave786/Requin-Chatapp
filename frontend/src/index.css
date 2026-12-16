@@ -316,17 +316,17 @@ body {
 }
 
 :root {
-  --rq-app: #E9EEF5;
-  --rq-sidebar: #F4F7FB;
-  --rq-panel: #FAFBFD;
-  --rq-elevated: #EAF0F7;
-  --rq-line: #D5DEE9;
-  --rq-text: #14202E;
-  --rq-muted: #4A5B70;
-  --rq-faint: #8392A6;
-  --rq-accent: #0B8F85;
-  --rq-accent-soft: #D3F1EC;
-  --rq-hover: #E1E9F2;
+  --rq-app: #F4F3EE;
+  --rq-sidebar: #EAE8E1;
+  --rq-panel: #F4F3EE;
+  --rq-elevated: #FAF9F5;
+  --rq-line: #DCD9D0;
+  --rq-text: #1C1917;
+  --rq-muted: #57534E;
+  --rq-faint: #78716C;
+  --rq-accent: #0F766E;
+  --rq-accent-soft: rgba(15, 118, 110, 0.12);
+  --rq-hover: #E0DDD4;
   --rq-danger: #D92D20;
   --rq-online: #22C55E;
 }

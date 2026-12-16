@@ -4,6 +4,7 @@ import { Users } from "lucide-react";
 import { recentChatsRoute } from "../utilis/APIRoutes";
 import { UnreadNotificationFunc } from "../utilis/UnreadNotification";
 import { loadRecent, RECENT_TTL_MS } from "../utilis/recentChats";
+import { getPresenceMeta, formatCustomStatusText } from "../utilis/userStatus";
 import { SidebarSection, SidebarItem, Avatar } from "./ui";
 
 const MAX_RECENT_ITEMS = 5;
@@ -91,21 +92,45 @@ export default function RecentSection({
 
     const cutoff = Date.now() - RECENT_TTL_MS;
     const merged = new Map();
+    const seenNameKeys = new Map();
+
+    const getCanonicalId = (type, item) =>
+      String(
+        type === "dm"
+          ? item?.otherUser?._id || item?.userId || item?._id || item?.id || ""
+          : item?._id || item?.id || ""
+      ).trim();
 
     const addEntry = (type, item, ts) => {
-      if (!item?._id || !Number.isFinite(ts) || ts < cutoff) return;
-      const key = `${type}:${String(item._id)}`;
-      const prev = merged.get(key);
+      const canonicalId = getCanonicalId(type, item);
+      if (!canonicalId || !Number.isFinite(ts) || ts < cutoff) return;
+
+      const label =
+        type === "group"
+          ? String(item?.chatName || "").trim().toLowerCase()
+          : String(item?.username || item?.name || "").trim().toLowerCase();
+      const nameKey = label ? `${type}:name:${label}` : "";
+      const idKey = `${type}:${canonicalId}`;
+
+      const existingKeyByName = nameKey ? seenNameKeys.get(nameKey) : null;
+      const targetKey = existingKeyByName || idKey;
+      const prev = merged.get(targetKey);
+
       if (!prev || ts > prev.ts) {
-        merged.set(key, { type, item, ts });
+        merged.set(targetKey, { type, item: { ...item, _id: canonicalId }, ts });
+      }
+      if (nameKey && !seenNameKeys.has(nameKey)) {
+        seenNameKeys.set(nameKey, targetKey);
       }
     };
 
     // (a) Local browser recent entries (DMs and groups)
     for (const entry of localEntries) {
       if (entry.type === "dm") {
+        const entryNameKey = String(entry.name || "").trim().toLowerCase();
         const contact =
           dmById.get(String(entry.id)) ||
+          (entryNameKey ? dmByUsername.get(entryNameKey) : null) ||
           (entry.name
             ? {
                 _id: String(entry.id),
@@ -192,6 +217,8 @@ export default function RecentSection({
             const isOnline = onlineUsers?.some(
               (user) => user?.userId === item.username
             );
+            const presenceMeta = getPresenceMeta(item?.presence);
+            const customText = formatCustomStatusText(item);
 
             return (
               <SidebarItem
@@ -202,9 +229,17 @@ export default function RecentSection({
                     name={item.username}
                     size={28}
                     online={Boolean(isOnline)}
+                    dotColor={isOnline ? presenceMeta.color : undefined}
                   />
                 }
                 label={item.username}
+                trailing={
+                  !unreadCount && customText ? (
+                    <span className="text-[11px] text-rq-muted truncate max-w-[88px]">
+                      {customText}
+                    </span>
+                  ) : null
+                }
                 badge={unreadCount}
                 active={currentChat?._id === item._id}
                 onClick={() => changeChat?.(item)}

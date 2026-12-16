@@ -25,7 +25,7 @@ export function SidebarItem({
       onKeyDown={handleKeyDown}
       className={`h-9 px-3 rounded-lg flex items-center gap-3 cursor-pointer transition duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rq-accent ${
         active
-          ? "bg-rq-accent-soft text-rq-text font-medium"
+          ? "bg-rq-accent text-white font-medium shadow-soft dark:bg-rq-accent-soft dark:text-rq-text dark:shadow-none"
           : "text-rq-muted hover:bg-rq-hover hover:text-rq-text"
       }`}
     >

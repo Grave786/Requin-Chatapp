@@ -2,7 +2,7 @@ import React from "react";
 import { Spinner } from "./Spinner";
 
 const VARIANT_CLASSES = {
-  primary: "bg-rq-accent text-white hover:brightness-110 active:scale-[0.99]",
+  primary: "bg-rq-accent text-white hover:bg-[#115E59] dark:hover:bg-rq-accent dark:hover:brightness-110 active:scale-[0.99]",
   secondary: "bg-rq-elevated text-rq-text hover:bg-rq-hover",
   ghost: "text-rq-muted hover:bg-rq-hover",
   danger: "bg-red-600 hover:bg-red-700 text-white",

@@ -32,7 +32,7 @@ export default function AuthShell({
           <div className="flex flex-1 items-center justify-center py-8">
             <div className="w-full max-w-md">
               <div className="rq-auth-mobile-brand flex flex-col items-center gap-2.5 mb-6">
-                <div className="inline-flex items-center rounded-xl bg-white px-3 py-1.5 shadow-sm border border-rq-line">
+                <div className="inline-flex items-center rounded-xl bg-rq-elevated px-3 py-1.5 shadow-sm border border-rq-line">
                   <img
                     src={logo_copy2}
                     alt="Requin Chat"

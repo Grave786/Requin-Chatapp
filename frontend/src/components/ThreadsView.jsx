@@ -107,7 +107,7 @@ export default function ThreadsView({ onOpenThread, onOpenSidebar }) {
                   type="button"
                   key={pid}
                   onClick={() => onOpenThread?.({ parent, conversation })}
-                  className="w-full text-left rounded-xl border border-rq-line bg-rq-sidebar hover:bg-rq-hover p-4 transition"
+                  className="w-full text-left rounded-xl border border-rq-line bg-rq-elevated hover:bg-rq-hover p-4 transition"
                 >
                   <div className="flex items-center justify-between gap-2 mb-2">
                     <span className="inline-flex items-center gap-1.5 text-xs font-medium text-rq-accent">

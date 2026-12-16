@@ -6,6 +6,8 @@ import {
   CLEAR_OPTIONS,
   QUICK_PRESETS,
   computeClearAt,
+  inferClearKey,
+  formatClearAt,
   saveStatus,
   clearStatus,
 } from "../../utilis/userStatus";
@@ -17,10 +19,13 @@ export default function StatusEditor({
   onCancel,
   onDraftChange,
 }) {
+  const resolveInitialClearKey = (src) =>
+    src?.clearAfter || inferClearKey(src?.clearAt) || "never";
+
   const [presence, setPresence] = useState(initial?.presence || "online");
   const [emoji, setEmoji] = useState(initial?.emoji || "💬");
   const [text, setText] = useState(initial?.text || "");
-  const [clearKey, setClearKey] = useState("never");
+  const [clearKey, setClearKey] = useState(() => resolveInitialClearKey(initial));
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const pickerRef = useRef(null);
@@ -30,7 +35,7 @@ export default function StatusEditor({
     setPresence(initial?.presence || "online");
     setEmoji(initial?.emoji || "💬");
     setText(initial?.text || "");
-    setClearKey("never");
+    setClearKey(resolveInitialClearKey(initial));
     setShowEmojiPicker(false);
   }, [initial]);
 
@@ -62,11 +67,13 @@ export default function StatusEditor({
     document.documentElement.classList.contains("dark");
 
   const handleSave = () => {
+    const clearAt = computeClearAt(clearKey);
     const status = {
       presence,
       emoji,
       text: text.trim(),
-      clearAt: computeClearAt(clearKey),
+      clearAfter: clearKey,
+      clearAt,
     };
     saveStatus(userId, status);
     setSavedNotice(true);
@@ -77,6 +84,10 @@ export default function StatusEditor({
 
   const handleClear = () => {
     clearStatus(userId);
+    setClearKey("never");
+    setText("");
+    setEmoji("💬");
+    setPresence("online");
     setSavedNotice(false);
     onSaved?.(null);
   };
@@ -169,6 +180,20 @@ export default function StatusEditor({
             </option>
           ))}
         </select>
+        {(() => {
+          const previewClearAt =
+            clearKey === "never"
+              ? null
+              : initial?.clearAfter === clearKey &&
+                initial?.clearAt &&
+                new Date(initial.clearAt).getTime() > Date.now()
+              ? initial.clearAt
+              : computeClearAt(clearKey);
+          const hint = formatClearAt(previewClearAt);
+          return hint ? (
+            <p className="mt-1.5 text-xs text-rq-muted">{hint}</p>
+          ) : null;
+        })()}
       </div>
 
       <div>

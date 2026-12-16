@@ -161,6 +161,27 @@ io.on("connection", (socket) => {
     }
   });
 
+  socket.on("status-change", (data = {}) => {
+    const uid = socket.identity?.subjectId;
+    if (!uid) return;
+    const orgId = socket.identity?.orgId || "";
+    const payload = {
+      userId: String(uid),
+      presence: data.presence || "online",
+      customStatus: data.customStatus || {
+        emoji: "💬",
+        text: "",
+        clearAfter: "never",
+        clearAt: null,
+      },
+    };
+    if (orgId) {
+      io.to(`org:${orgId}`).emit("user-status-updated", payload);
+    } else {
+      io.emit("user-status-updated", payload);
+    }
+  });
+
   // Join chat room
   socket.on("join chat", (chatId, userId) => {
     socket.join(chatId);

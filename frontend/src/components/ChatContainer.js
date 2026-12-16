@@ -19,6 +19,7 @@ import {
   threadsRoute,
 } from "../utilis/APIRoutes";
 import ThreadPanel from "./chat/ThreadPanel";
+import { getPresenceMeta, formatCustomStatusText } from "../utilis/userStatus";
 import { toast } from "react-toastify";
 import "@react-pdf-viewer/core/lib/styles/index.css";
 import "@react-pdf-viewer/thumbnail/lib/styles/index.css";
@@ -1332,6 +1333,11 @@ export default function ChatContainer({ currentChat, currentUser, userDetails, s
                     name={currentChat?.username || ""}
                     size={36}
                     online={Boolean(isOnline)}
+                    dotColor={
+                      isOnline
+                        ? getPresenceMeta(currentChat?.presence).color
+                        : undefined
+                    }
                   />
                 </button>
               )}
@@ -1352,9 +1358,12 @@ export default function ChatContainer({ currentChat, currentUser, userDetails, s
                       `${currentChat.privacy || "channel"} · ${
                         currentChat.participants?.length || 0
                       } participants`
-                    : isOnline
-                    ? "Online"
-                    : "Offline"}
+                    : (() => {
+                        const presenceMeta = getPresenceMeta(currentChat?.presence);
+                        const customText = formatCustomStatusText(currentChat);
+                        const label = isOnline ? presenceMeta.label : "Offline";
+                        return customText ? `${label} · ${customText}` : label;
+                      })()}
                 </p>
               </div>
             </div>

@@ -15,14 +15,23 @@ export default function ProfilePanel({ open, onClose, user }) {
   });
 
   const refreshStatus = useCallback(() => {
-    const loaded = loadStatus(user?._id);
+    const local = loadStatus(user?._id);
+    const loaded = local || (user?.presence || user?.customStatus?.text
+      ? {
+          presence: user.presence || "online",
+          emoji: user.customStatus?.emoji || "💬",
+          text: user.customStatus?.text || "",
+          clearAfter: user.customStatus?.clearAfter || "never",
+          clearAt: user.customStatus?.clearAt || null,
+        }
+      : null);
     setStatus(loaded);
     setDraft({
       presence: loaded?.presence || "online",
       emoji: loaded?.emoji || "💬",
       text: loaded?.text || "",
     });
-  }, [user?._id]);
+  }, [user?._id, user?.presence, user?.customStatus]);
 
   useEffect(() => {
     if (open) {

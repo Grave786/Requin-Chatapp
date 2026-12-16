@@ -1,5 +1,5 @@
-import React, { useState, useMemo } from 'react';
-import { Bell, BellRing, BellOff, Volume2, VolumeX } from "lucide-react";
+import React, { useState, useMemo, useEffect } from 'react';
+import { Bell, BellRing, BellOff, Volume2, VolumeX, Trash2, X } from "lucide-react";
 import moment from "moment";
 import { Avatar, EmptyState, ModalShell, Spinner } from './ui';
 import {
@@ -19,12 +19,96 @@ const Notification = ({
   notifications = [],
   markAllNotificationsAsRead,
   onSelectNotification,
+  currentUser,
 }) => {
   const [modal, setModal] = useState(false);
   const [permStatus, setPermStatus] = useState(() => getPermissionStatus());
   const [pushEnabled, setPushEnabled] = useState(() => isPushUserEnabled());
   const [soundOn, setSoundOn] = useState(() => isSoundEnabled());
   const [togglingPush, setTogglingPush] = useState(false);
+
+  const storageSuffix = currentUser ? String(currentUser) : "default";
+  const clearedAtKey = `rq-notif-cleared-at-${storageSuffix}`;
+  const clearedIdsKey = `rq-notif-cleared-ids-${storageSuffix}`;
+
+  const [clearedAt, setClearedAt] = useState(() => {
+    try {
+      return Number(localStorage.getItem(clearedAtKey)) || 0;
+    } catch {
+      return 0;
+    }
+  });
+  const [clearedIds, setClearedIds] = useState(() => {
+    try {
+      const raw = localStorage.getItem(clearedIdsKey);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr.map(String) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  useEffect(() => {
+    try {
+      setClearedAt(Number(localStorage.getItem(clearedAtKey)) || 0);
+      const raw = localStorage.getItem(clearedIdsKey);
+      const arr = raw ? JSON.parse(raw) : [];
+      setClearedIds(Array.isArray(arr) ? arr.map(String) : []);
+    } catch {
+      setClearedAt(0);
+      setClearedIds([]);
+    }
+  }, [clearedAtKey, clearedIdsKey]);
+
+  const clearedIdSet = useMemo(() => new Set(clearedIds), [clearedIds]);
+
+  const visibleNotifications = useMemo(() => {
+    return notifications.filter((n) => {
+      const nid = String(n._id || "");
+      if (nid && clearedIdSet.has(nid)) return false;
+      const ts = new Date(n.createdAt || n.date || 0).getTime();
+      if (clearedAt && Number.isFinite(ts) && ts > 0 && ts <= clearedAt) {
+        return false;
+      }
+      return true;
+    });
+  }, [notifications, clearedAt, clearedIdSet]);
+
+  const handleClearAll = () => {
+    const now = Date.now();
+    const ids = notifications.map((n) => String(n._id || "")).filter(Boolean);
+    setClearedAt(now);
+    setClearedIds((prev) => {
+      const merged = Array.from(new Set([...prev, ...ids])).slice(-200);
+      try {
+        localStorage.setItem(clearedIdsKey, JSON.stringify(merged));
+      } catch {
+        // ignore storage errors
+      }
+      return merged;
+    });
+    try {
+      localStorage.setItem(clearedAtKey, String(now));
+    } catch {
+      // ignore storage errors
+    }
+    markAllNotificationsAsRead?.(visibleNotifications);
+  };
+
+  const handleDismissOne = (e, notifId) => {
+    e.stopPropagation();
+    const idStr = String(notifId || "");
+    if (!idStr) return;
+    setClearedIds((prev) => {
+      const next = Array.from(new Set([...prev, idStr])).slice(-200);
+      try {
+        localStorage.setItem(clearedIdsKey, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
 
   const handleToggleSound = () => {
     const next = !soundOn;
@@ -36,8 +120,8 @@ const Notification = ({
   };
 
   const unreadCount = useMemo(
-    () => notifications.filter((n) => !n.isRead).length,
-    [notifications]
+    () => visibleNotifications.filter((n) => !n.isRead).length,
+    [visibleNotifications]
   );
 
   const handleTogglePush = async () => {
@@ -142,7 +226,7 @@ const Notification = ({
               <button
                 type="button"
                 className="text-xs font-medium text-rq-accent hover:underline cursor-pointer"
-                onClick={() => markAllNotificationsAsRead?.(notifications)}
+                onClick={() => markAllNotificationsAsRead?.(visibleNotifications)}
               >
                 Mark all as read
               </button>
@@ -150,65 +234,98 @@ const Notification = ({
           </div>
         }
       >
-        {notifications.length === 0 ? (
+        {visibleNotifications.length === 0 ? (
           <EmptyState
             icon={Bell}
             title="You're all caught up"
-            hint="No notifications yet"
+            hint="No new notifications"
           />
         ) : (
-          <div className="flex flex-col gap-1.5">
-            {notifications.map((n, i) => {
-              const preview =
-                n.preview || (n.msg === "undefined" ? "File received" : n.msg) || "New notification";
-              const timestamp = n.createdAt || n.date;
-              const contextLabel =
-                n.type === "group" ||
-                n.type === "group_voice_call" ||
-                n.type === "group_video_call"
-                  ? `in ${n.conversationName || "group"}`
-                  : n.type === "channel"
-                  ? `in #${n.conversationName || "channel"}`
-                  : "";
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between px-1 pb-1 border-b border-rq-line">
+              <span className="text-xs text-rq-muted">
+                {visibleNotifications.length}{" "}
+                {visibleNotifications.length === 1 ? "notification" : "notifications"}
+              </span>
+              <button
+                type="button"
+                onClick={handleClearAll}
+                className="inline-flex items-center gap-1 text-xs font-medium text-rq-muted hover:text-rq-danger transition cursor-pointer"
+              >
+                <Trash2 size={12} />
+                <span>Clear all</span>
+              </button>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              {visibleNotifications.map((n, i) => {
+                const preview =
+                  n.preview || (n.msg === "undefined" ? "File received" : n.msg) || "New notification";
+                const timestamp = n.createdAt || n.date;
+                const contextLabel =
+                  n.type === "group" ||
+                  n.type === "group_voice_call" ||
+                  n.type === "group_video_call"
+                    ? `in ${n.conversationName || "group"}`
+                    : n.type === "channel"
+                    ? `in #${n.conversationName || "channel"}`
+                    : "";
 
-              return (
-                <button
-                  type="button"
-                  key={n._id || i}
-                  onClick={() => handleNotificationClick(n)}
-                  className={`w-full text-left rounded-lg p-2.5 hover:bg-rq-hover flex items-start gap-3 transition ${
-                    !n.isRead ? "bg-rq-elevated" : ""
-                  }`}
-                >
-                  <Avatar
-                    src={n.senderAvatar}
-                    name={n.senderName || ""}
-                    size={32}
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs text-rq-text leading-snug">
-                      <span className="font-semibold">{n.senderName}</span>
-                      {contextLabel && (
-                        <span className="text-rq-muted"> {contextLabel}</span>
+                return (
+                  <div
+                    key={n._id || i}
+                    className={`group w-full rounded-lg p-2.5 hover:bg-rq-hover flex items-start gap-3 transition ${
+                      !n.isRead ? "bg-rq-elevated" : ""
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleNotificationClick(n)}
+                      className="flex items-start gap-3 min-w-0 flex-1 text-left"
+                    >
+                      <Avatar
+                        src={n.senderAvatar}
+                        name={n.senderName || ""}
+                        size={32}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs text-rq-text leading-snug">
+                          <span className="font-semibold">{n.senderName}</span>
+                          {contextLabel && (
+                            <span className="text-rq-muted"> {contextLabel}</span>
+                          )}
+                          {": "}
+                          <span className={n.isRead ? "text-rq-muted" : "text-rq-text"}>
+                            {preview}
+                          </span>
+                        </div>
+                        <span className="text-[11px] text-rq-faint">
+                          {timestamp ? moment(timestamp).calendar() : ""}
+                        </span>
+                      </div>
+                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0 pt-0.5">
+                      {!n.isRead && (
+                        <span
+                          className="h-2 w-2 rounded-full bg-rq-accent"
+                          aria-label="Unread"
+                        />
                       )}
-                      {": "}
-                      <span className={n.isRead ? "text-rq-muted" : "text-rq-text"}>
-                        {preview}
-                      </span>
+                      {n._id && (
+                        <button
+                          type="button"
+                          onClick={(e) => handleDismissOne(e, n._id)}
+                          aria-label="Dismiss notification"
+                          title="Dismiss"
+                          className="opacity-0 group-hover:opacity-100 p-1 rounded text-rq-faint hover:text-rq-text hover:bg-rq-elevated transition"
+                        >
+                          <X size={12} />
+                        </button>
+                      )}
                     </div>
-                    <span className="text-[11px] text-rq-faint">
-                      {timestamp ? moment(timestamp).calendar() : ""}
-                    </span>
                   </div>
-                  {!n.isRead && (
-                    <span
-                      className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-rq-accent"
-                      aria-label="Unread"
-                    />
-                  )}
-                </button>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
         )}
       </ModalShell>

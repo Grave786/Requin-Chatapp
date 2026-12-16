@@ -147,7 +147,7 @@ setModal(false);
     : `Message ${currentChat?.username || ""}`;
 
   return (
-    <div className="mx-5 mb-5 rounded-2xl border border-rq-line bg-rq-elevated focus-within:border-rq-accent transition relative">
+    <div className="mx-5 mb-5 rounded-2xl border border-rq-line bg-rq-elevated focus-within:border-rq-accent focus-within:ring-2 focus-within:ring-[#0F766E]/15 dark:focus-within:ring-0 transition relative">
       {showEmojiPicker && (
         <div className="absolute bottom-full left-0 mb-2 z-50 shadow-xl rounded-xl overflow-hidden">
           <EmojiPicker
@@ -193,7 +193,7 @@ setModal(false);
             type="submit"
             disabled={msg.length === 0 || isSending}
             aria-label="Send message"
-            className="inline-flex items-center justify-center bg-rq-accent text-white rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-40 disabled:cursor-not-allowed transition"
+            className="inline-flex items-center justify-center bg-rq-accent hover:bg-[#115E59] text-white rounded-lg px-3 py-1.5 text-xs font-medium disabled:bg-rq-line disabled:text-rq-faint dark:disabled:bg-rq-accent dark:disabled:text-white dark:disabled:opacity-40 disabled:cursor-not-allowed transition"
           >
             {isSending ? <Spinner size={15} /> : <Send size={15} />}
           </button>

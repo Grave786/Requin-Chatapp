@@ -246,7 +246,7 @@ export default function SavedItemsView({
               return (
                 <div
                   key={item._id}
-                  className="rounded-xl border border-rq-line bg-rq-sidebar p-4 space-y-2.5"
+                  className="rounded-xl border border-rq-line bg-rq-elevated p-4 space-y-2.5"
                 >
                   <div className="flex items-center justify-between gap-2 text-xs text-rq-muted">
                     <span className="inline-flex items-center gap-1.5 font-medium text-rq-accent">

@@ -13,6 +13,11 @@ import {
   initNotificationAudioUnlock,
   playNotificationSound,
 } from '../utilis/notificationSound';
+import {
+  loadStatus,
+  clearStatus,
+  syncStatusToServer,
+} from '../utilis/userStatus';
 import { io } from 'socket.io-client';
 import Peer from 'peerjs';
 import Contacts from '../components/Contacts';
@@ -110,6 +115,47 @@ function Chat() {
   useEffect(() => {
     return initNotificationAudioUnlock();
   }, []);
+
+  // Sync local status updates to Backend + Socket.IO and auto-clear expired custom status
+  useEffect(() => {
+    const uid = userDetails?._id;
+    if (!uid) return;
+
+    const handleStatusChanged = (e) => {
+      const detail = e?.detail;
+      if (!detail || (detail.userId && String(detail.userId) !== String(uid))) return;
+      const nextStatus = detail.status;
+      const nextPresence = nextStatus?.presence || "online";
+      const nextCustom = nextStatus
+        ? {
+            emoji: nextStatus.emoji || "💬",
+            text: nextStatus.text || "",
+            clearAfter: nextStatus.clearAfter || "never",
+            clearAt: nextStatus.clearAt || null,
+          }
+        : { emoji: "💬", text: "", clearAfter: "never", clearAt: null };
+
+      setUserDetails((prev) =>
+        prev ? { ...prev, presence: nextPresence, customStatus: nextCustom } : prev
+      );
+      syncStatusToServer(uid, nextStatus, socket);
+    };
+
+    window.addEventListener("rq-status-changed", handleStatusChanged);
+
+    const interval = setInterval(() => {
+      const local = loadStatus(uid);
+      const clearAt = local?.clearAt || userDetails?.customStatus?.clearAt;
+      if (clearAt && Date.now() >= new Date(clearAt).getTime()) {
+        clearStatus(uid);
+      }
+    }, 15000);
+
+    return () => {
+      window.removeEventListener("rq-status-changed", handleStatusChanged);
+      clearInterval(interval);
+    };
+  }, [userDetails?._id, userDetails?.customStatus?.clearAt]);
 
   useEffect(() => {
     callStateRef.current = callState;
@@ -246,6 +292,30 @@ function Chat() {
       setOnlineUsers(res);
     };
 
+    const handleUserStatusUpdated = ({ userId: uid, presence, customStatus }) => {
+      if (!uid) return;
+      const targetUid = String(uid);
+      setContacts((prev) => {
+        if (!Array.isArray(prev?.users)) return prev;
+        return {
+          ...prev,
+          users: prev.users.map((u) =>
+            String(u._id) === targetUid ? { ...u, presence, customStatus } : u
+          ),
+        };
+      });
+      setCurrentChat((prev) =>
+        prev && String(prev._id) === targetUid
+          ? { ...prev, presence, customStatus }
+          : prev
+      );
+      setUserDetails((prev) =>
+        prev && String(prev._id) === targetUid
+          ? { ...prev, presence, customStatus }
+          : prev
+      );
+    };
+
     const touchSenderRecent = (payload) => {
       if (payload?.id && payload?.sender) {
         sock.emit("dm:ack-delivered", {
@@ -331,6 +401,7 @@ function Chat() {
     sock.io.on("reconnect_attempt", handleReconnectAttempt);
     sock.on("connect_error", handleConnectError);
     sock.on("getOnlineUsers", handleOnlineUsers);
+    sock.on("user-status-updated", handleUserStatusUpdated);
     sock.on("msg-recieve", touchSenderRecent);
     sock.on("file-upload", touchSenderRecent);
     sock.on("group-msg-receive", touchGroupRecent);
@@ -352,6 +423,7 @@ function Chat() {
       sock.io.off("reconnect_attempt", handleReconnectAttempt);
       sock.off("connect_error", handleConnectError);
       sock.off("getOnlineUsers", handleOnlineUsers);
+      sock.off("user-status-updated", handleUserStatusUpdated);
       sock.off("msg-recieve", touchSenderRecent);
       sock.off("file-upload", touchSenderRecent);
       sock.off("group-msg-receive", touchGroupRecent);

@@ -2,6 +2,7 @@ import React from "react";
 import { Briefcase, Building2, IdCard, Mail } from "lucide-react";
 import { ModalShell, Avatar } from "./ui";
 import { cleanValue, fullName, jobRole } from "../utilis/format";
+import { getPresenceMeta, formatCustomStatusText } from "../utilis/userStatus";
 
 const ContactChatDetails = ({
   OpenContactDetails,
@@ -11,6 +12,8 @@ const ContactChatDetails = ({
   const displayName = fullName(currentChat) || "Unknown User";
   const email = cleanValue(currentChat?.email);
   const about = cleanValue(currentChat?.about);
+  const presenceMeta = getPresenceMeta(currentChat?.presence);
+  const customStatusText = formatCustomStatusText(currentChat);
 
   const detailRows = [
     {
@@ -65,6 +68,20 @@ const ContactChatDetails = ({
         {email && (
           <p className="mt-1 text-sm text-rq-muted break-all">{email}</p>
         )}
+        <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-rq-line bg-rq-elevated px-2.5 py-1 text-xs font-medium text-rq-text">
+            <span
+              className="h-2 w-2 rounded-full shrink-0"
+              style={{ backgroundColor: presenceMeta.color }}
+            />
+            <span>{presenceMeta.label}</span>
+          </span>
+          {customStatusText && (
+            <span className="text-xs text-rq-muted break-words">
+              {customStatusText}
+            </span>
+          )}
+        </div>
       </div>
 
       {detailRows.length > 0 && (

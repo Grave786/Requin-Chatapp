@@ -43,7 +43,7 @@ export function Avatar({ src, name = "", size = 36, online, dotColor, className 
           src={resolvedSrc}
           alt={name || "Avatar"}
           onError={() => setImgError(true)}
-          className="h-full w-full rounded-full object-cover"
+          className="h-full w-full rounded-full object-cover ring-1 ring-rq-line dark:ring-0"
         />
       ) : (
         <span
