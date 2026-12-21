@@ -6,7 +6,7 @@ const {
   getHrmsRoleModel,
   getUserApplicationAccessModel,
   tokenService,
-} = require("../../../Requin-Office-Identity");
+} = require("../Identity");
 
 const LOOKUP_TTL_MS = 10 * 60 * 1000;
 const USER_PROFILE_TTL_MS = 60 * 1000;

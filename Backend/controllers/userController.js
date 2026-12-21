@@ -7,7 +7,7 @@ const {
   getHrmsSuperAdminModel,
   getHrmsRoleModel,
   getUserApplicationAccessModel,
-} = require("../../../Requin-Office-Identity");
+} = require("../Identity");
 const {
   findHrmsUserById,
   listAuthorizedChatUsers,

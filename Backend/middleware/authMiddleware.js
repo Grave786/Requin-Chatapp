@@ -1,5 +1,5 @@
 const jwt = require("jsonwebtoken");
-const { centralAuth, tokenService } = require("../../../Requin-Office-Identity");
+const { centralAuth, tokenService } = require("../Identity");
 
 const verifyToken = async (req, res, next) => {
   const token = centralAuth.extractToken(req);
