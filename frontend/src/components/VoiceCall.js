@@ -25,13 +25,16 @@ export function VoiceCallModal({
 }) {
   if (!open) return null;
 
-  const isRinging = callState === "outgoing" || callState === "incoming";
+  const isRinging =
+    callState === "outgoing" || callState === "ringing" || callState === "incoming";
   const isConnected = callState === "connected";
   const isError = callState === "error";
 
   const statusText =
     callState === "outgoing"
       ? "Calling..."
+      : callState === "ringing"
+      ? "Ringing..."
       : callState === "incoming"
       ? "Incoming voice call"
       : callState === "connecting"
@@ -155,8 +158,8 @@ export function VoiceCallModal({
                 <button
                   type="button"
                   onClick={onEnd}
-                  aria-label={callState === "outgoing" ? "Cancel call" : "End call"}
-                  title={callState === "outgoing" ? "Cancel" : "End call"}
+                  aria-label={callState === "outgoing" || callState === "ringing" ? "Cancel call" : "End call"}
+                  title={callState === "outgoing" || callState === "ringing" ? "Cancel" : "End call"}
                   style={{ color: "#ffffff" }}
                   className="h-14 w-14 rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center shadow-lg transition active:scale-95"
                 >

@@ -35,6 +35,7 @@ export function VideoCallModal({
   onToggleMute,
   onToggleCamera,
   onRetry,
+  onFallbackVoice,
   onCloseError,
   onMinimize,
 }) {
@@ -44,12 +45,18 @@ export function VideoCallModal({
   useEffect(() => {
     if (localVideoRef.current) {
       localVideoRef.current.srcObject = localStream || null;
+      if (localStream) {
+        localVideoRef.current.play().catch(() => {});
+      }
     }
   }, [localStream, isCameraOff, open]);
 
   useEffect(() => {
     if (remoteVideoRef.current) {
       remoteVideoRef.current.srcObject = remoteStream || null;
+      if (remoteStream) {
+        remoteVideoRef.current.play().catch(() => {});
+      }
     }
   }, [remoteStream, open]);
 
@@ -64,6 +71,8 @@ export function VideoCallModal({
   const statusText =
     callState === "outgoing"
       ? "Calling..."
+      : callState === "ringing"
+      ? "Ringing..."
       : callState === "incoming"
       ? "Incoming video call"
       : callState === "connecting"
@@ -125,7 +134,7 @@ export function VideoCallModal({
           ) : (
             <div className="flex flex-col items-center gap-3 text-center px-4">
               <div className="relative flex items-center justify-center">
-                {(callState === "outgoing" || callState === "incoming") && (
+                {(callState === "outgoing" || callState === "ringing" || callState === "incoming") && (
                   <span
                     aria-hidden="true"
                     className="absolute inset-0 -m-3 rounded-full bg-rq-accent-soft animate-ping"
@@ -172,7 +181,7 @@ export function VideoCallModal({
                 <AlertCircle size={18} className="shrink-0 mt-0.5" />
                 <span>{mediaError}</span>
               </div>
-              <div className="flex justify-end gap-2">
+              <div className="flex flex-wrap justify-end gap-2">
                 <button
                   type="button"
                   onClick={onCloseError}
@@ -180,6 +189,16 @@ export function VideoCallModal({
                 >
                   Close
                 </button>
+                {onFallbackVoice && (
+                  <button
+                    type="button"
+                    onClick={onFallbackVoice}
+                    className="px-3.5 py-2 rounded-lg text-xs font-medium bg-rq-elevated border border-rq-line text-rq-text hover:bg-rq-hover transition inline-flex items-center gap-1.5"
+                  >
+                    <Phone size={13} />
+                    <span>Voice call</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={onRetry}

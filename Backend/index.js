@@ -116,6 +116,29 @@ app.get("/readyz", (req, res) => {
   const ready = getSharedConnection().readyState === 1;
   res.status(ready ? 200 : 503).json({ ready, dbConnected: ready });
 });
+const { verifyToken } = require("./middleware/authMiddleware");
+app.get("/api/calls/ice-servers", verifyToken, (req, res) => {
+  const iceServers = [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" },
+  ];
+  const rawTurnUrls = String(process.env.TURN_URLS || "").trim();
+  const turnUsername = String(process.env.TURN_USERNAME || "").trim();
+  const turnCredential = String(process.env.TURN_CREDENTIAL || "").trim();
+  if (rawTurnUrls) {
+    const urls = rawTurnUrls
+      .split(",")
+      .map((u) => u.trim())
+      .filter(Boolean);
+    if (urls.length > 0) {
+      const turnEntry = { urls };
+      if (turnUsername) turnEntry.username = turnUsername;
+      if (turnCredential) turnEntry.credential = turnCredential;
+      iceServers.push(turnEntry);
+    }
+  }
+  return res.status(200).json({ status: true, iceServers });
+});
 app.use("/api/", apiRateLimiter);
 app.use("/api/chat", chatRoute);
 app.use("/api/auth", userRoutes);
@@ -600,20 +623,31 @@ io.on("connection", (socket) => {
     }
   });
 
-  //voice calling (enforce org isolation & verified sender)
-  socket.on("outgoing-voice-call", (data = {}) => {
+  //voice calling (enforce org isolation, verified sender & delivery ack)
+  socket.on("outgoing-voice-call", (data = {}, ack) => {
     const verifiedFrom = socket.identity?.username;
-    if (!verifiedFrom || !data.to) return;
-    for (const sid of getTargetSocketIds(data.to)) {
-      if (isSameOrgTarget(socket, sid)) {
-        socket.to(sid).emit("incoming-voice-call", {
-          from: verifiedFrom,
-          to: data.to,
-          message: data.message,
-          profilePicture: data.profilePicture,
-        });
-      }
+    if (!verifiedFrom || !data.to) {
+      if (typeof ack === "function") ack({ ok: false, offline: true, delivered: false });
+      return;
     }
+    const targetSockets = getTargetSocketIds(data.to).filter((sid) =>
+      isSameOrgTarget(socket, sid)
+    );
+    if (targetSockets.length === 0) {
+      if (typeof ack === "function") ack({ ok: false, offline: true, delivered: false });
+      return;
+    }
+    for (const sid of targetSockets) {
+      socket.to(sid).emit("incoming-voice-call", {
+        from: verifiedFrom,
+        callerId: socket.identity?.subjectId || "",
+        to: data.to,
+        message: data.message,
+        profilePicture: data.profilePicture,
+        callMessageId: data.callMessageId || null,
+      });
+    }
+    if (typeof ack === "function") ack({ ok: true, delivered: true });
   });
 
   socket.on("reject-voice-call", (data = {}) => {
@@ -625,12 +659,27 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("accept-incoming-call", ({ id } = {}) => {
-    if (!id) return;
-    for (const sid of getTargetSocketIds(id)) {
+  socket.on("call-busy", (data = {}) => {
+    const verifiedFrom = socket.identity?.username;
+    if (!data.to || !verifiedFrom) return;
+    for (const sid of getTargetSocketIds(data.to)) {
       if (isSameOrgTarget(socket, sid)) {
-        socket.to(sid).emit("voice-call-accepted");
-        socket.to(sid).emit("accept-video-call");
+        socket.to(sid).emit("call-busy", { from: verifiedFrom });
+      }
+    }
+  });
+
+  socket.on("accept-incoming-call", (data = {}) => {
+    const target = data.to || data.id;
+    const verifiedFrom = socket.identity?.username;
+    if (!target) return;
+    for (const sid of getTargetSocketIds(target)) {
+      if (isSameOrgTarget(socket, sid)) {
+        if (data.callType === "video") {
+          socket.to(sid).emit("accept-video-call", { from: verifiedFrom, peerId: data.peerId });
+        } else {
+          socket.to(sid).emit("voice-call-accepted", { from: verifiedFrom, peerId: data.peerId });
+        }
       }
     }
   });
@@ -646,18 +695,30 @@ io.on("connection", (socket) => {
   });
 
   //video call
-  socket.on("outgoing-video-call", (data = {}) => {
+  socket.on("outgoing-video-call", (data = {}, ack) => {
     const verifiedFrom = socket.identity?.username;
-    if (!verifiedFrom || !data.to) return;
-    for (const sid of getTargetSocketIds(data.to)) {
-      if (isSameOrgTarget(socket, sid)) {
-        socket.to(sid).emit("incoming-video-call", {
-          from: verifiedFrom,
-          to: data.to,
-          message: data.message,
-        });
-      }
+    if (!verifiedFrom || !data.to) {
+      if (typeof ack === "function") ack({ ok: false, offline: true, delivered: false });
+      return;
     }
+    const targetSockets = getTargetSocketIds(data.to).filter((sid) =>
+      isSameOrgTarget(socket, sid)
+    );
+    if (targetSockets.length === 0) {
+      if (typeof ack === "function") ack({ ok: false, offline: true, delivered: false });
+      return;
+    }
+    for (const sid of targetSockets) {
+      socket.to(sid).emit("incoming-video-call", {
+        from: verifiedFrom,
+        callerId: socket.identity?.subjectId || "",
+        to: data.to,
+        message: data.message,
+        profilePicture: data.profilePicture,
+        callMessageId: data.callMessageId || null,
+      });
+    }
+    if (typeof ack === "function") ack({ ok: true, delivered: true });
   });
 
   socket.on("reject-video-call", (data = {}) => {

@@ -15,6 +15,15 @@ import {
   playNotificationSound,
 } from '../utilis/notificationSound';
 import {
+  initCallAudioUnlock,
+  startRingtone,
+  startRingback,
+  stopCallSounds,
+  playEndCallTone,
+  showIncomingCallAlert,
+  stopIncomingCallAlert,
+} from '../utilis/callSounds';
+import {
   loadStatus,
   clearStatus,
   syncStatusToServer,
@@ -40,6 +49,7 @@ import {
   finalizeCallRoute,
   savedItemsRoute,
   savedItemIdsRoute,
+  iceServersRoute,
 } from '../utilis/APIRoutes';
 
 const Notes = lazyWithRetry(() => import('../components/Notes'));
@@ -107,9 +117,15 @@ function Chat() {
   const incomingMediaCallRef = useRef(null);
   const localStreamRef = useRef(null);
   const remoteAudioRef = useRef(null);
-  const ringtoneRef = useRef(null);
   const noAnswerTimerRef = useRef(null);
+  const inviteAckTimerRef = useRef(null);
+  const connectionTimerRef = useRef(null);
   const durationTimerRef = useRef(null);
+  const pendingAcceptRef = useRef(false);
+  const iceServersRef = useRef([
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" },
+  ]);
   const callStateRef = useRef("idle");
   const callTypeRef = useRef("voice");
   const callPeerRef = useRef(null);
@@ -118,10 +134,27 @@ function Chat() {
   const callConnectedAtRef = useRef(null);
   const seenNotificationKeysRef = useRef(new Set());
   const pendingNotificationNavRef = useRef(null);
+  const lastNotifSoundRef = useRef(0);
+  const baseTitleRef = useRef(
+    typeof document !== "undefined" ? document.title || "Requin Chat" : "Requin Chat"
+  );
 
   useEffect(() => {
+    initCallAudioUnlock();
     return initNotificationAudioUnlock();
   }, []);
+
+  useEffect(() => {
+    if (!currentUser) return;
+    axios
+      .get(iceServersRoute)
+      .then((res) => {
+        if (Array.isArray(res.data?.iceServers) && res.data.iceServers.length > 0) {
+          iceServersRef.current = res.data.iceServers;
+        }
+      })
+      .catch(() => {});
+  }, [currentUser]);
 
   // Sync local status updates to Backend + Socket.IO and auto-clear expired custom status
   useEffect(() => {
@@ -359,10 +392,7 @@ function Chat() {
       const fromName = payload?.from;
       if (!fromName) return;
       if (callStateRef.current !== "idle") {
-        sock.emit(
-          type === "voice" ? "reject-voice-call" : "reject-video-call",
-          { to: fromName, from: username }
-        );
+        sock.emit("call-busy", { to: fromName, from: username });
         return;
       }
       const matched = contactsRef.current.find(
@@ -373,22 +403,36 @@ function Chat() {
       setCallType(type);
       setCallPeer(
         matched || {
+          _id: payload?.callerId || "",
           username: fromName,
           profilePicture: payload?.profilePicture || "",
         }
       );
       setMediaError("");
       setCallState("incoming");
-      if (!ringtoneRef.current) {
-        ringtoneRef.current = new Audio("/ringtone.mp3");
-        ringtoneRef.current.loop = true;
+      startRingtone();
+      showIncomingCallAlert({ callerName: fromName, callType: type });
+    };
+
+    const onVoiceInvite = handleIncomingSocketCall("voice");
+    const onVideoInvite = handleIncomingSocketCall("video");
+
+    const handleCallBusy = () => {
+      if (callStateRef.current === "outgoing" || callStateRef.current === "ringing") {
+        finalizeCallRecord("missed");
+        toast.info("User is busy on another call", { toastId: "call-busy-remote" });
+        cleanupCallState();
       }
-      ringtoneRef.current.play().catch(() => {});
     };
 
     const handleRemoteCallRejected = () => {
-      if (callStateRef.current === "outgoing" || callStateRef.current === "connecting") {
+      if (
+        callStateRef.current === "outgoing" ||
+        callStateRef.current === "ringing" ||
+        callStateRef.current === "connecting"
+      ) {
         finalizeCallRecord("declined");
+        playEndCallTone();
         toast.info("Call declined", { toastId: "call-declined" });
         cleanupCallState();
       }
@@ -398,8 +442,64 @@ function Chat() {
       if (callStateRef.current !== "idle") {
         const finalStatus = callConnectedAtRef.current ? "completed" : "missed";
         finalizeCallRecord(finalStatus);
+        playEndCallTone();
         toast.info("Call ended", { toastId: "call-ended" });
         cleanupCallState();
+      }
+    };
+
+    const handleRemoteCallAccepted = ({ from } = {}) => {
+      if (callStateRef.current !== "outgoing" && callStateRef.current !== "ringing") {
+        return;
+      }
+      stopCallSounds();
+      if (inviteAckTimerRef.current) {
+        clearTimeout(inviteAckTimerRef.current);
+        inviteAckTimerRef.current = null;
+      }
+      if (noAnswerTimerRef.current) {
+        clearTimeout(noAnswerTimerRef.current);
+        noAnswerTimerRef.current = null;
+      }
+      setCallState("connecting");
+
+      if (!connectionTimerRef.current) {
+        connectionTimerRef.current = setTimeout(() => {
+          if (callStateRef.current !== "connected" && callStateRef.current !== "idle") {
+            const p = callPeerRef.current;
+            const t = callTypeRef.current;
+            finalizeCallRecord("failed");
+            if (p?.username) {
+              sock.emit(t === "voice" ? "end-voice-call" : "end-video-call", {
+                from: username,
+                to: p.username,
+              });
+            }
+            toast.error("Connection failed", { toastId: "call-conn-failed" });
+            cleanupCallState();
+          }
+        }, 20000);
+      }
+
+      const targetPeer = callPeerRef.current;
+      const type = callTypeRef.current;
+      if (
+        !activeMediaCallRef.current &&
+        peerRef.current &&
+        targetPeer?._id &&
+        localStreamRef.current
+      ) {
+        const mediaCall = peerRef.current.call(`rq-${targetPeer._id}`, localStreamRef.current, {
+          metadata: {
+            callType: type,
+            callerId: userDetails?._id || "",
+            callerName: username || "",
+            callerAvatar: userDetails?.profilePicture || "",
+          },
+        });
+        if (mediaCall) {
+          attachMediaCallEvents(mediaCall, type);
+        }
       }
     };
 
@@ -413,8 +513,11 @@ function Chat() {
     sock.on("file-upload", touchSenderRecent);
     sock.on("group-msg-receive", touchGroupRecent);
     sock.on("group-file-receive", touchGroupRecent);
-    sock.on("incoming-voice-call", handleIncomingSocketCall("voice"));
-    sock.on("incoming-video-call", handleIncomingSocketCall("video"));
+    sock.on("incoming-voice-call", onVoiceInvite);
+    sock.on("incoming-video-call", onVideoInvite);
+    sock.on("voice-call-accepted", handleRemoteCallAccepted);
+    sock.on("accept-video-call", handleRemoteCallAccepted);
+    sock.on("call-busy", handleCallBusy);
     sock.on("voice-call-rejected", handleRemoteCallRejected);
     sock.on("video-call-rejected", handleRemoteCallRejected);
     sock.on("voice-call-ended", handleRemoteCallEnded);
@@ -435,8 +538,11 @@ function Chat() {
       sock.off("file-upload", touchSenderRecent);
       sock.off("group-msg-receive", touchGroupRecent);
       sock.off("group-file-receive", touchGroupRecent);
-      sock.off("incoming-voice-call", handleIncomingSocketCall("voice"));
-      sock.off("incoming-video-call", handleIncomingSocketCall("video"));
+      sock.off("incoming-voice-call", onVoiceInvite);
+      sock.off("incoming-video-call", onVideoInvite);
+      sock.off("voice-call-accepted", handleRemoteCallAccepted);
+      sock.off("accept-video-call", handleRemoteCallAccepted);
+      sock.off("call-busy", handleCallBusy);
       sock.off("voice-call-rejected", handleRemoteCallRejected);
       sock.off("video-call-rejected", handleRemoteCallRejected);
       sock.off("voice-call-ended", handleRemoteCallEnded);
@@ -448,10 +554,8 @@ function Chat() {
   }, [currentUser, userDetails?.username]);
 
   const stopRingtone = useCallback(() => {
-    if (ringtoneRef.current) {
-      ringtoneRef.current.pause();
-      ringtoneRef.current.currentTime = 0;
-    }
+    stopCallSounds();
+    stopIncomingCallAlert();
   }, []);
 
   const stopAllMediaTracks = useCallback(() => {
@@ -540,13 +644,72 @@ function Chat() {
     setCallState("idle");
   }, [stopRingtone, stopAllMediaTracks]);
 
+  const cleanupCallState = useCallback(() => {
+    stopRingtone();
+    pendingAcceptRef.current = false;
+    if (noAnswerTimerRef.current) {
+      clearTimeout(noAnswerTimerRef.current);
+      noAnswerTimerRef.current = null;
+    }
+    if (inviteAckTimerRef.current) {
+      clearTimeout(inviteAckTimerRef.current);
+      inviteAckTimerRef.current = null;
+    }
+    if (connectionTimerRef.current) {
+      clearTimeout(connectionTimerRef.current);
+      connectionTimerRef.current = null;
+    }
+    if (durationTimerRef.current) {
+      clearInterval(durationTimerRef.current);
+      durationTimerRef.current = null;
+    }
+    if (activeMediaCallRef.current) {
+      try {
+        activeMediaCallRef.current.close();
+      } catch {
+        // ignore
+      }
+      activeMediaCallRef.current = null;
+    }
+    if (incomingMediaCallRef.current) {
+      try {
+        incomingMediaCallRef.current.close();
+      } catch {
+        // ignore
+      }
+      incomingMediaCallRef.current = null;
+    }
+    stopAllMediaTracks();
+    setCallDuration(0);
+    setIsMuted(false);
+    setIsCameraOff(false);
+    setMediaError("");
+    setCallPeer(null);
+    setIsCallMinimized(false);
+    setCallState("idle");
+  }, [stopRingtone, stopAllMediaTracks]);
+
   const attachMediaCallEvents = useCallback(
     (mediaCall, type) => {
       activeMediaCallRef.current = mediaCall;
+      const pc = mediaCall.peerConnection;
+      if (pc && typeof pc.addEventListener === "function") {
+        pc.addEventListener("iceconnectionstatechange", () => {
+          console.debug("[WebRTC ICE]", pc.iceConnectionState);
+        });
+      }
       mediaCall.on("stream", (stream) => {
         if (noAnswerTimerRef.current) {
           clearTimeout(noAnswerTimerRef.current);
           noAnswerTimerRef.current = null;
+        }
+        if (inviteAckTimerRef.current) {
+          clearTimeout(inviteAckTimerRef.current);
+          inviteAckTimerRef.current = null;
+        }
+        if (connectionTimerRef.current) {
+          clearTimeout(connectionTimerRef.current);
+          connectionTimerRef.current = null;
         }
         stopRingtone();
         setRemoteStream(stream);
@@ -575,62 +738,159 @@ function Chat() {
         cleanupCallState();
       });
     },
-    [stopRingtone, cleanupCallState]
+    [stopRingtone, cleanupCallState, finalizeCallRecord]
   );
 
-  // Single PeerJS instance per authenticated session
+  // Single PeerJS instance per authenticated session (configured for Render/production)
   useEffect(() => {
     if (!userDetails?._id) return;
-    const peer = new Peer(`rq-${userDetails._id}`);
-    peerRef.current = peer;
+    let cancelled = false;
+    let reconnectAttempt = 0;
+    let reconnectTimer = null;
 
-    peer.on("call", (incomingCall) => {
-      if (callStateRef.current !== "idle" && callStateRef.current !== "incoming") {
+    let defaultPeerHost = "";
+    let defaultPeerPort = 443;
+    let defaultPeerSecure = true;
+    try {
+      const apiUrl = new URL(host);
+      defaultPeerHost = apiUrl.hostname;
+      defaultPeerSecure = apiUrl.protocol === "https:";
+      defaultPeerPort = apiUrl.port
+        ? Number(apiUrl.port)
+        : defaultPeerSecure
+        ? 443
+        : 80;
+    } catch {
+      defaultPeerHost = typeof window !== "undefined" ? window.location.hostname : "";
+      defaultPeerSecure =
+        typeof window !== "undefined" && window.location.protocol === "https:";
+      defaultPeerPort = defaultPeerSecure ? 443 : 80;
+    }
+
+    const peerHost = (process.env.REACT_APP_PEER_HOST || defaultPeerHost).trim();
+    const peerPort = Number(process.env.REACT_APP_PEER_PORT || defaultPeerPort);
+    const peerPath = (process.env.REACT_APP_PEER_PATH || "/peerjs/myapp").trim();
+    const peerSecure =
+      process.env.REACT_APP_PEER_SECURE !== undefined
+        ? process.env.REACT_APP_PEER_SECURE === "true"
+        : defaultPeerSecure;
+
+    const createPeer = () => {
+      if (cancelled) return;
+      const peer = new Peer(`rq-${userDetails._id}`, {
+        ...(peerHost ? { host: peerHost } : {}),
+        ...(peerPort ? { port: peerPort } : {}),
+        path: peerPath,
+        secure: peerSecure,
+        config: { iceServers: iceServersRef.current },
+      });
+      peerRef.current = peer;
+
+      peer.on("open", () => {
+        reconnectAttempt = 0;
+      });
+
+      peer.on("call", (incomingCall) => {
+        if (
+          callStateRef.current !== "idle" &&
+          callStateRef.current !== "incoming" &&
+          callStateRef.current !== "connecting"
+        ) {
+          try {
+            incomingCall.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+
+        const meta = incomingCall.metadata || {};
+        const type = meta.callType === "video" ? "video" : "voice";
+
+        if (
+          (callStateRef.current === "connecting" || pendingAcceptRef.current) &&
+          localStreamRef.current
+        ) {
+          pendingAcceptRef.current = false;
+          incomingCall.answer(localStreamRef.current);
+          attachMediaCallEvents(incomingCall, type);
+          return;
+        }
+
+        incomingMediaCallRef.current = incomingCall;
+        if (callStateRef.current === "idle") {
+          setCallType(type);
+          setCallPeer({
+            _id: meta.callerId || "",
+            username: meta.callerName || "Incoming caller",
+            profilePicture: meta.callerAvatar || "",
+          });
+          setMediaError("");
+          setCallState("incoming");
+          startRingtone();
+          showIncomingCallAlert({
+            callerName: meta.callerName || "Incoming caller",
+            callType: type,
+          });
+        }
+      });
+
+      const scheduleReconnect = () => {
+        if (cancelled || reconnectTimer) return;
+        const delay = Math.min(1000 * Math.pow(2, reconnectAttempt), 15000);
+        reconnectAttempt += 1;
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          if (cancelled) return;
+          try {
+            peer.destroy();
+          } catch {
+            // ignore
+          }
+          createPeer();
+        }, delay);
+      };
+
+      peer.on("disconnected", scheduleReconnect);
+      peer.on("error", () => {
+        if (peer.destroyed) scheduleReconnect();
+      });
+    };
+
+    createPeer();
+
+    return () => {
+      cancelled = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      cleanupCallState();
+      if (peerRef.current) {
         try {
-          incomingCall.close();
+          peerRef.current.destroy();
         } catch {
           // ignore
         }
-        return;
+        peerRef.current = null;
       }
-
-      const meta = incomingCall.metadata || {};
-      const type = meta.callType === "video" ? "video" : "voice";
-
-      if (callStateRef.current === "connecting" && localStreamRef.current) {
-        incomingCall.answer(localStreamRef.current);
-        attachMediaCallEvents(incomingCall, type);
-        return;
-      }
-
-      incomingMediaCallRef.current = incomingCall;
-      if (callStateRef.current === "idle") {
-        setCallType(type);
-        setCallPeer({
-          _id: meta.callerId || "",
-          username: meta.callerName || "Incoming caller",
-          profilePicture: meta.callerAvatar || "",
-        });
-        setMediaError("");
-        setCallState("incoming");
-        if (!ringtoneRef.current) {
-          ringtoneRef.current = new Audio("/ringtone.mp3");
-          ringtoneRef.current.loop = true;
-        }
-        ringtoneRef.current.play().catch(() => {});
-      }
-    });
-
-    return () => {
-      cleanupCallState();
-      try {
-        peer.destroy();
-      } catch {
-        // ignore
-      }
-      peerRef.current = null;
     };
   }, [userDetails?._id, attachMediaCallEvents, cleanupCallState]);
+
+  useEffect(() => {
+    const onBeforeUnload = () => {
+      if (callStateRef.current !== "idle") {
+        const peer = callPeerRef.current;
+        const type = callTypeRef.current;
+        if (peer?.username && socket.current) {
+          socket.current.emit(type === "voice" ? "end-voice-call" : "end-video-call", {
+            from: userDetails?.username,
+            to: peer.username,
+          });
+        }
+        stopAllMediaTracks();
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [userDetails?.username, stopAllMediaTracks]);
 
   const getMediaErrorMessage = (err) => {
     const name = err?.name || "";
@@ -651,16 +911,6 @@ function Chat() {
       if (!target?._id || !userDetails?._id) return;
       if (callStateRef.current !== "idle") {
         toast.info("You are already in a call", { toastId: "call-busy" });
-        return;
-      }
-
-      const targetOnline = onlineUsersRef.current.some(
-        (u) =>
-          String(u?.userId || "").trim().toLowerCase() ===
-          String(target.username || "").trim().toLowerCase()
-      );
-      if (!targetOnline) {
-        toast.info(`${target.username} is offline`, { toastId: "call-offline" });
         return;
       }
 
@@ -692,12 +942,42 @@ function Chat() {
           }
         }
 
+        const eventName =
+          type === "voice" ? "outgoing-voice-call" : "outgoing-video-call";
+        let acked = false;
+        inviteAckTimerRef.current = setTimeout(() => {
+          if (!acked && callStateRef.current === "outgoing") {
+            finalizeCallRecord("failed");
+            toast.error("Could not reach user", { toastId: "call-unreachable" });
+            cleanupCallState();
+          }
+        }, 5000);
+
         socket.current?.emit(
-          type === "voice" ? "outgoing-voice-call" : "outgoing-video-call",
+          eventName,
           {
             from: userDetails.username,
             to: target.username,
             profilePicture: userDetails.profilePicture || "",
+          },
+          (ack) => {
+            acked = true;
+            if (inviteAckTimerRef.current) {
+              clearTimeout(inviteAckTimerRef.current);
+              inviteAckTimerRef.current = null;
+            }
+            if (!ack?.ok || ack?.offline || !ack?.delivered) {
+              finalizeCallRecord("missed");
+              toast.info(`${target.username} is offline / unavailable`, {
+                toastId: "call-offline",
+              });
+              cleanupCallState();
+              return;
+            }
+            if (callStateRef.current === "outgoing") {
+              setCallState("ringing");
+              startRingback();
+            }
           }
         );
 
@@ -720,12 +1000,13 @@ function Chat() {
           .catch(() => {});
 
         noAnswerTimerRef.current = setTimeout(() => {
-          if (callStateRef.current === "outgoing") {
+          if (callStateRef.current === "outgoing" || callStateRef.current === "ringing") {
             finalizeCallRecord("missed");
             socket.current?.emit(
               type === "voice" ? "end-voice-call" : "end-video-call",
               { from: userDetails.username, to: target.username }
             );
+            playEndCallTone();
             toast.info("No answer", { toastId: "call-no-answer" });
             cleanupCallState();
           }
@@ -739,7 +1020,7 @@ function Chat() {
         setCallState("error");
       }
     },
-    [userDetails, attachMediaCallEvents, cleanupCallState, stopAllMediaTracks]
+    [userDetails, attachMediaCallEvents, cleanupCallState, stopAllMediaTracks, finalizeCallRecord]
   );
 
   const handleAcceptCall = useCallback(async () => {
@@ -749,6 +1030,24 @@ function Chat() {
     setMediaError("");
     setCallState("connecting");
 
+    if (!connectionTimerRef.current) {
+      connectionTimerRef.current = setTimeout(() => {
+        if (callStateRef.current !== "connected" && callStateRef.current !== "idle") {
+          const p = callPeerRef.current;
+          const t = callTypeRef.current;
+          finalizeCallRecord("failed");
+          if (p?.username) {
+            socket.current?.emit(t === "voice" ? "end-voice-call" : "end-video-call", {
+              from: userDetails?.username,
+              to: p.username,
+            });
+          }
+          toast.error("Connection failed", { toastId: "call-conn-failed" });
+          cleanupCallState();
+        }
+      }, 20000);
+    }
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: true,
@@ -757,10 +1056,20 @@ function Chat() {
       localStreamRef.current = stream;
       setLocalStream(stream);
 
+      if (peer?.username) {
+        socket.current?.emit("accept-incoming-call", {
+          to: peer.username,
+          callType: type,
+          peerId: userDetails?._id ? `rq-${userDetails._id}` : "",
+        });
+      }
+
       if (incomingMediaCallRef.current) {
         incomingMediaCallRef.current.answer(stream);
         attachMediaCallEvents(incomingMediaCallRef.current, type);
         incomingMediaCallRef.current = null;
+      } else {
+        pendingAcceptRef.current = true;
       }
     } catch (err) {
       stopAllMediaTracks();
@@ -773,7 +1082,15 @@ function Chat() {
       setMediaError(getMediaErrorMessage(err));
       setCallState("error");
     }
-  }, [stopRingtone, attachMediaCallEvents, stopAllMediaTracks, userDetails?.username]);
+  }, [
+    stopRingtone,
+    attachMediaCallEvents,
+    stopAllMediaTracks,
+    userDetails?.username,
+    userDetails?._id,
+    finalizeCallRecord,
+    cleanupCallState,
+  ]);
 
   const handleRejectCall = useCallback(() => {
     const type = callTypeRef.current;
@@ -828,6 +1145,14 @@ function Chat() {
     cleanupCallState();
     if (peer) {
       handleStartCall(peer, type);
+    }
+  }, [cleanupCallState, handleStartCall]);
+
+  const handleFallbackVoice = useCallback(() => {
+    const peer = callPeerRef.current;
+    cleanupCallState();
+    if (peer) {
+      handleStartCall(peer, "voice");
     }
   }, [cleanupCallState, handleStartCall]);
 
@@ -1356,8 +1681,12 @@ function Chat() {
           notif.type === "group_voice_call" ||
           notif.type === "group_video_call";
 
-        if (!isCallNotif && document.visibilityState === "visible") {
-          playNotificationSound().catch(() => {});
+        if (!isCallNotif) {
+          const now = Date.now();
+          if (now - lastNotifSoundRef.current >= 1500) {
+            lastNotifSoundRef.current = now;
+            playNotificationSound().catch(() => {});
+          }
         }
 
         const title =
@@ -1402,6 +1731,34 @@ function Chat() {
     showNote,
     extraView,
   ]);
+
+  useEffect(() => {
+    const syncDocTitle = () => {
+      if (typeof document === "undefined") return;
+      const isHiddenOrUnfocused =
+        document.visibilityState === "hidden" || !document.hasFocus();
+      const unreadCount = notifications.filter((n) => !n.isRead).length;
+      if (isHiddenOrUnfocused && unreadCount > 0) {
+        document.title = `(${unreadCount}) new ${
+          unreadCount === 1 ? "message" : "messages"
+        }`;
+      } else {
+        document.title = baseTitleRef.current;
+      }
+    };
+    syncDocTitle();
+    window.addEventListener("focus", syncDocTitle);
+    window.addEventListener("blur", syncDocTitle);
+    document.addEventListener("visibilitychange", syncDocTitle);
+    return () => {
+      window.removeEventListener("focus", syncDocTitle);
+      window.removeEventListener("blur", syncDocTitle);
+      document.removeEventListener("visibilitychange", syncDocTitle);
+      if (typeof document !== "undefined") {
+        document.title = baseTitleRef.current;
+      }
+    };
+  }, [notifications]);
 
   // handleShowChat function to toggle visibility of the channel
   const handleShowChat = () => {
@@ -1726,6 +2083,7 @@ function Chat() {
             onToggleMute={handleToggleMute}
             onToggleCamera={handleToggleCamera}
             onRetry={handleRetryMedia}
+            onFallbackVoice={handleFallbackVoice}
             onCloseError={cleanupCallState}
             onMinimize={() => setIsCallMinimized(true)}
           />

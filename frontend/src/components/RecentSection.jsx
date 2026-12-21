@@ -78,11 +78,14 @@ export default function RecentSection({
         .filter((g) => g?._id || g?.id)
         .map((g) => [String(g._id || g.id).trim(), g])
     );
-    const chById = new Map(
-      chList
-        .filter((ch) => ch?._id || ch?.id)
-        .map((ch) => [String(ch._id || ch.id).trim(), ch])
-    );
+    const chById = new Map();
+    for (const ch of chList) {
+      if (!ch) continue;
+      for (const candidate of [ch._id, ch.id, ch.channelId]) {
+        const s = candidate !== undefined && candidate !== null ? String(candidate).trim() : "";
+        if (s && !chById.has(s)) chById.set(s, ch);
+      }
+    }
 
     const resolved = [];
     for (const entry of stored) {
@@ -117,7 +120,7 @@ export default function RecentSection({
           type: "channel",
           item: ch || {
             _id: entry.id,
-            name: entry.name || "Channel",
+            name: entry.name || "",
             isChannel: true,
           },
           ts: entry.ts,
@@ -128,6 +131,15 @@ export default function RecentSection({
     return resolved.slice(0, RECENT_LIMIT);
   }, [recentKey, userObj, orgId, dmList, grpList, chList, contactsLoading, localTick]);
 
+  const activeType = currentChat
+    ? currentChat.isGroupChat
+      ? "group"
+      : currentChat.isChannel
+      ? "channel"
+      : "dm"
+    : null;
+  const activeId = currentChat?._id ? String(currentChat._id).trim() : null;
+
   return (
     <div className="px-2 pt-1 pb-0.5">
       <SidebarSection
@@ -137,13 +149,18 @@ export default function RecentSection({
       >
         {recentItems.length > 0 ? (
           recentItems.map(({ type, item }) => {
+            const itemId = item?._id ? String(item._id).trim() : null;
+            const isActive = Boolean(
+              activeId && itemId && activeType === type && activeId === itemId
+            );
+
             if (type === "group") {
               return (
                 <SidebarItem
                   key={`group-${item._id}`}
                   icon={Users}
                   label={item.chatName}
-                  active={String(currentChat?._id || "") === String(item._id)}
+                  active={isActive}
                   onClick={() => changeChat?.(item)}
                 />
               );
@@ -154,8 +171,8 @@ export default function RecentSection({
                 <SidebarItem
                   key={`channel-${item._id}`}
                   icon={Hash}
-                  label={item.name}
-                  active={String(currentChat?._id || "") === String(item._id)}
+                  label={item.name || "Unnamed channel"}
+                  active={isActive}
                   onClick={() => (changeChannel ? changeChannel(item) : changeChat?.(item))}
                 />
               );
@@ -186,13 +203,17 @@ export default function RecentSection({
                 label={item.username}
                 trailing={
                   !unreadCount && customText ? (
-                    <span className="text-[11px] text-rq-muted truncate max-w-[88px]">
+                    <span
+                      className={`text-[11px] truncate max-w-[80px] min-w-0 ${
+                        isActive ? "text-rq-text font-medium" : "text-rq-muted"
+                      }`}
+                    >
                       {customText}
                     </span>
                   ) : null
                 }
                 badge={unreadCount}
-                active={String(currentChat?._id || "") === String(item._id)}
+                active={isActive}
                 onClick={() => changeChat?.(item)}
               />
             );
