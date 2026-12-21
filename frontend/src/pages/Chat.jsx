@@ -1,4 +1,5 @@
-import React, { useEffect, useState, useRef, useCallback, lazy, Suspense } from 'react';
+import React, { useEffect, useState, useRef, useCallback, Suspense } from 'react';
+import lazyWithRetry from '../utilis/lazyWithRetry';
 import { useNavigate } from 'react-router-dom';
 import { Menu, MessageSquareText, Bookmark, RefreshCw } from 'lucide-react';
 import axios from 'axios';
@@ -41,19 +42,19 @@ import {
   savedItemIdsRoute,
 } from '../utilis/APIRoutes';
 
-const Notes = lazy(() => import('../components/Notes'));
-const ThreadsView = lazy(() => import('../components/ThreadsView'));
-const SavedItemsView = lazy(() => import('../components/SavedItemsView'));
-const AdminPanel = lazy(() => import('./AdminLandingpage'));
-const VoiceCallModal = lazy(() =>
+const Notes = lazyWithRetry(() => import('../components/Notes'));
+const ThreadsView = lazyWithRetry(() => import('../components/ThreadsView'));
+const SavedItemsView = lazyWithRetry(() => import('../components/SavedItemsView'));
+const AdminPanel = lazyWithRetry(() => import('./AdminLandingpage'));
+const VoiceCallModal = lazyWithRetry(() =>
   import('../components/VoiceCall').then((m) => ({ default: m.VoiceCallModal }))
 );
-const VideoCallModal = lazy(() =>
+const VideoCallModal = lazyWithRetry(() =>
   import('../components/VideoCall').then((m) => ({ default: m.VideoCallModal }))
 );
-const MinimizedCallBar = lazy(() => import('../components/MinimizedCallBar'));
+const MinimizedCallBar = lazyWithRetry(() => import('../components/MinimizedCallBar'));
 
-const ChatContainer = React.lazy(() => import('../components/ChatContainer'))
+const ChatContainer = lazyWithRetry(() => import('../components/ChatContainer'))
 function Chat() {
   const theme = useTheme();
   const socket = useRef();

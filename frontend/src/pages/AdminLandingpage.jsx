@@ -1,4 +1,5 @@
-import React, { useState, useEffect, lazy, Suspense } from "react";
+import React, { useState, useEffect, Suspense } from "react";
+import lazyWithRetry from "../utilis/lazyWithRetry";
 import axios from "axios";
 import { useNavigate } from "react-router-dom";
 import { ArrowLeft, Users, History, LogOut, Building2 } from "lucide-react";
@@ -6,8 +7,8 @@ import { logoutRoute, fetchingCurrentUserDetails } from "../utilis/APIRoutes";
 import { getStoredUser, clearAuthSession, hasActiveSession } from "../utilis/authStorage";
 import { IconButton, Spinner, ThemeToggle } from "../components/ui";
 
-const GetAllUsers = lazy(() => import("../pages/GetAllUsers"));
-const ChatHistory = lazy(() => import("./ChatHistory"));
+const GetAllUsers = lazyWithRetry(() => import("../pages/GetAllUsers"));
+const ChatHistory = lazyWithRetry(() => import("./ChatHistory"));
 
 function TabFallback() {
   return (

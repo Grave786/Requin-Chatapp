@@ -1,4 +1,5 @@
-import React, { useEffect, useState, Suspense, lazy } from 'react';
+import React, { useEffect, useState, Suspense } from 'react';
+import lazyWithRetry from '../utilis/lazyWithRetry';
 import { MessageSquareText, Bookmark, StickyNote, FolderOpen, Shield } from "lucide-react";
 import Logout from './Logout';
 import { useNavigate } from 'react-router-dom';
@@ -6,8 +7,8 @@ import { Avatar, SidebarItem } from './ui';
 import { loadStatus, PRESENCE_OPTIONS } from '../utilis/userStatus';
 import { cleanValue, prettyRole, fullName, jobRole } from '../utilis/format';
 
-const SharedFiles = lazy(() => import('./SharedFiles'));
-const ProfilePanel = lazy(() => import('./profile/ProfilePanel'));
+const SharedFiles = lazyWithRetry(() => import('./SharedFiles'));
+const ProfilePanel = lazyWithRetry(() => import('./profile/ProfilePanel'));
 
 const Sidebar = ({ showChannel, setShowChat, setShowChannel, showChat, showNote, setShowNote, extraView, setExtraView, currentUser, contacts, userDetails, handleCloseChatContainer, groupChats, handleCloseChannelContainer, handleCloseNoteContainer, handleShowNote }) => {
 

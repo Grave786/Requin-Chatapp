@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, lazy, Suspense } from "react";
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, Suspense } from "react";
+import lazyWithRetry from "../utilis/lazyWithRetry";
 import format from "date-fns/format";
 import axios from "axios";
 import ChatInput from "./ChatInput";
@@ -30,9 +31,9 @@ import { MessageRow } from "./chat/MessageRow";
 import { DateDivider } from "./chat/DateDivider";
 import { touchRecent } from "../utilis/recentChats";
 
-const ThreadPanel = lazy(() => import("./chat/ThreadPanel"));
-const ContactChatDetails = lazy(() => import("./ContactChatDetails"));
-const UpdateGroupDetails = lazy(() => import("./UpdateGroupDetails"));
+const ThreadPanel = lazyWithRetry(() => import("./chat/ThreadPanel"));
+const ContactChatDetails = lazyWithRetry(() => import("./ContactChatDetails"));
+const UpdateGroupDetails = lazyWithRetry(() => import("./UpdateGroupDetails"));
 
 const MESSAGE_PAGE_SIZE = 30;
 

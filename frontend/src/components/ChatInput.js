@@ -1,11 +1,12 @@
-import React, { useState, useEffect, useRef, Suspense, lazy } from "react";
+import React, { useState, useEffect, useRef, Suspense } from "react";
+import lazyWithRetry from "../utilis/lazyWithRetry";
 import { Paperclip, Smile, Mic, Send, FileText, Image } from "lucide-react";
 import { toast } from "react-toastify";
 import ReadableBytes from "../utilis/ReadableBytes";
 import { IconButton, Spinner } from "./ui";
 
-const EmojiPicker = lazy(() => import("emoji-picker-react"));
-const VoiceRecorder = lazy(() => import("./VoiceRecorder"));
+const EmojiPicker = lazyWithRetry(() => import("emoji-picker-react"));
+const VoiceRecorder = lazyWithRetry(() => import("./VoiceRecorder"));
 
 const ChatInput = ({
   currentChat,
