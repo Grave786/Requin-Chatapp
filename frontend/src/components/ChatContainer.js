@@ -18,6 +18,7 @@ import {
   sendChannelAudioRoute,
   markReadRoute,
   threadsRoute,
+  messageReactRoute,
 } from "../utilis/APIRoutes";
 import { getPresenceMeta, formatCustomStatusText } from "../utilis/userStatus";
 import { toast } from "react-toastify";
@@ -105,6 +106,8 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
   const [activeThreadParent, setActiveThreadParent] = useState(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState(null);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+  const [replyingTo, setReplyingTo] = useState(null);
+  const [activePopoverId, setActivePopoverId] = useState(null);
 
   const messagesContainerRef = useRef(null);
   const topSentinelRef = useRef(null);
@@ -383,6 +386,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
   // sending messages to one to one chat and group chat 
   const handleSendMsg = async (msg) => {
     setIsSending(true);
+    const activeReply = replyingTo;
     try {
       let response;
 
@@ -393,11 +397,12 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
           chatName: currentChat.chatName,
           senderName: userDetails.username,
           messageContent: msg,
+          ...(activeReply?.messageId ? { replyToMessageId: activeReply.messageId } : {}),
         });
 
         if (response.status === 200) {
           try {
-            touchRecent(userDetails?._id, {
+            touchRecent(userDetails, {
               type: "group",
               id: currentChat?._id,
               name: currentChat?.chatName || "",
@@ -405,12 +410,14 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
           } catch (e) {}
           const persistedId = response.data?._id;
           const persistedDate = response.data?.createdAt || new Date();
+          const persistedReplyTo = response.data?.replyTo || activeReply || null;
           emitWithAck("send-group-msg", {
             id: persistedId,
             chatId: currentChat._id,
             from: userDetails?.username,
             chatName: currentChat.chatName,
             message: msg,
+            replyTo: persistedReplyTo,
             date: persistedDate,
           });
 
@@ -418,11 +425,13 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
             id: persistedId,
             fromSelf: true,
             message: msg,
+            replyTo: persistedReplyTo,
             date: persistedDate,
             sender: userDetails,
           };
           scrollModeRef.current = "append";
           setMessages((prevMessages) => mergeUniqueMessages(prevMessages, [newMessage]));
+          if (activeReply) setReplyingTo(null);
         } else {
           console.error("send group message unexpected status", response.status, response.data);
           toast.error("Message could not be sent", { toastId: "send-message-error" });
@@ -448,19 +457,28 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
             from: userDetails?.username,
             to: currentChat.username,
             message: msg,
+            ...(activeReply?.messageId ? { replyToMessageId: activeReply.messageId } : {}),
           });
 
           if (response.status === 200) {
             try {
-              touchRecent(userDetails?._id, {
+              touchRecent(userDetails, {
                 type: "dm",
-                id: currentChat?._id,
+                id: currentChat?._id || currentChat?.id || currentChat?.hrmsId,
                 name: currentChat?.username || "",
                 avatar: currentChat?.profilePicture || "",
               });
             } catch (e) {}
-            const persistedId = response.data?.data?._id;
+            try {
+          touchRecent(userDetails, {
+            type: "channel",
+            id: currentChat?._id,
+            name: currentChat?.name || "",
+          });
+        } catch (e) {}
+        const persistedId = response.data?.data?._id;
             const persistedDate = response.data?.data?.createdAt || nowDate;
+            const persistedReplyTo = response.data?.data?.replyTo || activeReply || null;
             const bufferedStatus = persistedId
               ? pendingStatusUpdatesRef.current.get(String(persistedId))
               : null;
@@ -472,6 +490,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
               to: currentChat.username,
               from: userDetails?.username,
               message: msg,
+              replyTo: persistedReplyTo,
               date: persistedDate,
             });
 
@@ -483,6 +502,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
                       fromSelf: true,
                       message: msg,
                       messageType: "text",
+                      replyTo: persistedReplyTo,
                       date: persistedDate,
                       status: "sent",
                       deliveredAt: bufferedStatus?.deliveredAt || null,
@@ -491,6 +511,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
                   : m
               )
             );
+            if (activeReply) setReplyingTo(null);
           } else {
             setMessages((prev) =>
               prev.map((m) =>
@@ -523,22 +544,33 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
   // Sending messages to channels
   const handleChannelMsg = async (msg) => {
     setIsSending(true);
+    const activeReply = replyingTo;
     try {
       const response = await axios.post(sendMessageToChannel, {
         senderId: userDetails?._id,
         senderName: userDetails.username,
         channelId: currentChat._id,
         messageContent: msg,
+        ...(activeReply?.messageId ? { replyToMessageId: activeReply.messageId } : {}),
       });
 
       if (response.status === 201) {
+        try {
+          touchRecent(userDetails, {
+            type: "channel",
+            id: currentChat?._id,
+            name: currentChat?.name || "",
+          });
+        } catch (e) {}
         const persistedId = response.data?.data?._id;
         const persistedDate = response.data?.data?.createdAt || new Date();
+        const persistedReplyTo = response.data?.data?.replyTo || activeReply || null;
         emitWithAck("send-channel-msg", {
           id: persistedId,
           channelId: currentChat._id,
           from: userDetails?.username,
           message: msg,
+          replyTo: persistedReplyTo,
           date: persistedDate,
         });
 
@@ -546,11 +578,13 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
           id: persistedId,
           fromSelf: true,
           message: msg,
+          replyTo: persistedReplyTo,
           date: persistedDate,
           sender: userDetails,
         };
         scrollModeRef.current = "append";
         setMessages((prevMessages) => mergeUniqueMessages(prevMessages, [newMessage]));
+        if (activeReply) setReplyingTo(null);
       } else {
         console.error("send channel message unexpected status", response.status, response.data);
         toast.error("Message could not be sent", { toastId: "send-message-error" });
@@ -600,12 +634,10 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
 
       if (response.status === 200) {
         try {
-          touchRecent(userDetails?._id, {
+          touchRecent(userDetails, {
             type: currentChat.isGroupChat ? "group" : "dm",
-            id: currentChat?._id,
-            name: currentChat.isGroupChat
-              ? currentChat.chatName
-              : currentChat.username,
+            id: currentChat?._id || currentChat?.id || currentChat?.hrmsId,
+            name: currentChat.isGroupChat ? currentChat.chatName : currentChat.username,
             avatar: currentChat?.profilePicture || "",
           });
         } catch (e) {}
@@ -732,12 +764,10 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
 
       if (response.status === 200) {
         try {
-          touchRecent(userDetails?._id, {
+          touchRecent(userDetails, {
             type: currentChat.isGroupChat ? "group" : "dm",
-            id: currentChat?._id,
-            name: currentChat.isGroupChat
-              ? currentChat.chatName
-              : currentChat.username,
+            id: currentChat?._id || currentChat?.id || currentChat?.hrmsId,
+            name: currentChat.isGroupChat ? currentChat.chatName : currentChat.username,
             avatar: currentChat?.profilePicture || "",
           });
         } catch (e) {}
@@ -804,7 +834,12 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
           { fromSelf: true, message: Url, sender: userDetails, date: new Date() },
         ]);
         if (!currentChat.isGroupChat) {
-          touchRecent(userDetails?._id, { type: "dm", id: currentChat?._id });
+          touchRecent(userDetails, {
+            type: "dm",
+            id: currentChat?._id || currentChat?.id || currentChat?.hrmsId,
+            name: currentChat?.username || "",
+            avatar: currentChat?.profilePicture || "",
+          });
         }
         return true;
       }
@@ -840,9 +875,15 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       }
     };
     //handle receiving message
-    const handleMessage = ({ id, message, sender, date }) => {
+    const handleMessage = ({ id, message, sender, replyTo, date }) => {
       if (currentChat && currentChat.username === sender) {
-        setArrivalMessage({ id, fromSelf: false, message, date: date || new Date() });
+        setArrivalMessage({
+          id,
+          fromSelf: false,
+          message,
+          replyTo: replyTo || null,
+          date: date || new Date(),
+        });
 
         if (typeof Notification !== "undefined" && Notification.permission === "granted") {
           new Notification(`New message from ${sender}`, {
@@ -900,7 +941,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       }
     };
 
-    const handleMessageToGroup = ({ id, message, sender, chatId, chatName, date }) => {
+    const handleMessageToGroup = ({ id, message, sender, chatId, chatName, replyTo, date }) => {
       if (currentChat?._id === chatId) {
         const userInChat = users.find(
           (user) => String(user.userId?._id || user.userId) === String(userDetails._id)
@@ -910,6 +951,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
             id,
             fromSelf: false,
             message,
+            replyTo: replyTo || null,
             sender: { username: sender },
             date: date || new Date(),
           });
@@ -923,12 +965,13 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       }
     };
 
-    const handleMessageToChannel = ({ id, message, sender, channelId, date }) => {
+    const handleMessageToChannel = ({ id, message, sender, channelId, replyTo, date }) => {
       if (currentChat && currentChat._id === channelId) {
         setArrivalMessage({
           id,
           fromSelf: false,
           message,
+          replyTo: replyTo || null,
           sender: { username: sender },
           date: date || new Date(),
         });
@@ -1026,9 +1069,25 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       );
     };
 
+    const handleReactionUpdated = ({ messageId, reactions }) => {
+      const targetId = String(messageId || "");
+      if (!targetId) return;
+      setMessages((prev) =>
+        prev.map((m) => {
+          const mid = String(m.id || m.Id || m._id || "");
+          if (mid !== targetId) return m;
+          return {
+            ...m,
+            reactions: Array.isArray(reactions) ? reactions : [],
+          };
+        })
+      );
+    };
+
     socket.current?.on("messages:status", handleMessagesStatus);
     socket.current?.on("messages:call-updated", handleCallUpdated);
     socket.current?.on("thread-reply-count-updated", handleThreadCountUpdated);
+    socket.current?.on("message-reaction-updated", handleReactionUpdated);
 
     return () => {
       if (socket.current) {
@@ -1041,6 +1100,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
         socket.current.off("messages:status", handleMessagesStatus);
         socket.current.off("messages:call-updated", handleCallUpdated);
         socket.current.off("thread-reply-count-updated", handleThreadCountUpdated);
+        socket.current.off("message-reaction-updated", handleReactionUpdated);
       }
     };
   }, [socket, socketStatus, socketReconnectKey, currentChat, users, userDetails?._id]);
@@ -1259,10 +1319,17 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
   // function for format date
   const formatDate = (date) => {
     const parsedDate = Date.parse(date);
-    if (!isNaN(parsedDate)) {
-      return format(new Date(parsedDate), "EEEE, MMMM d");
-    }
-    return "Invalid Date";
+    if (isNaN(parsedDate)) return "Invalid Date";
+    const d = new Date(parsedDate);
+    const now = new Date();
+    const todayKey = format(now, "yyyy-MM-dd");
+    const yesterday = new Date(now);
+    yesterday.setDate(now.getDate() - 1);
+    const yesterdayKey = format(yesterday, "yyyy-MM-dd");
+    const targetKey = format(d, "yyyy-MM-dd");
+    if (targetKey === todayKey) return "Today";
+    if (targetKey === yesterdayKey) return "Yesterday";
+    return format(d, "EEEE, MMMM d");
   };
 
   const isDifferentDay = (currentMessageDate, previousMessageDate) => {
@@ -1373,6 +1440,80 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
   const isOnline = onlineUsers?.some(
     (user) => user?.userId === currentChat?.username
   );
+
+  const handleReplyQuote = useCallback((message, senderName) => {
+    const mid = String(message?.id || message?.Id || message?._id || "");
+    if (!mid) return;
+    const rawText = String(message?.message || "");
+    const isCall = message?.messageType === "call" || Boolean(message?.call?.kind);
+    let type = "text";
+    let snippet = rawText.slice(0, 120);
+    let thumbnailUrl = "";
+    if (message?.isDeleted) {
+      type = "deleted";
+      snippet = "Message deleted";
+    } else if (isCall) {
+      type = "call";
+      snippet = message?.call?.kind === "video" ? "Video Call" : "Voice Call";
+    } else if (/^https?:\/\//i.test(rawText)) {
+      const cleanPath = rawText.split("?")[0].split("#")[0].toLowerCase();
+      if (/\.(jpe?g|png|webp|gif)$/i.test(cleanPath)) {
+        type = "image";
+        snippet = "Photo";
+        thumbnailUrl = rawText;
+      } else if (/\.(webm|weba|ogg|opus|mp3|wav|m4a|aac)$/i.test(cleanPath)) {
+        type = "audio";
+        snippet = "Voice message";
+      } else {
+        type = "file";
+        snippet = message?.messageDetails?.fileName || "File";
+      }
+    }
+    setReplyingTo({
+      messageId: mid,
+      senderName: senderName || "User",
+      snippet,
+      type,
+      thumbnailUrl,
+    });
+  }, []);
+
+  const handleJumpToReply = useCallback((targetId) => {
+    const idStr = String(targetId || "");
+    if (!idStr) return;
+    const el = document.getElementById(`msg-${idStr}`);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      setHighlightedMessageId(idStr);
+      setTimeout(() => setHighlightedMessageId(null), 2400);
+    } else {
+      toast.info("Original message not available in loaded history", {
+        toastId: "reply-original-missing",
+      });
+    }
+  }, []);
+
+  const handleToggleReaction = useCallback(async (message, emoji) => {
+    const mid = String(message?.id || message?.Id || message?._id || "");
+    if (!mid || !emoji) return;
+    try {
+      const res = await axios.post(messageReactRoute(mid), { emoji });
+      if (res.data?.status) {
+        const nextReactions = Array.isArray(res.data.reactions)
+          ? res.data.reactions
+          : [];
+        setMessages((prev) =>
+          prev.map((m) =>
+            String(m.id || m.Id || m._id || "") === mid
+              ? { ...m, reactions: nextReactions }
+              : m
+          )
+        );
+      }
+    } catch {
+      toast.error("Could not update reaction", { toastId: "reaction-error" });
+    }
+  }, []);
 
   const handleOpenDetails = () => {
     if (currentChat?.isGroupChat) {
@@ -1571,6 +1712,29 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
                   currentSenderKey !== prevSenderKey ||
                   !withinFiveMinutes;
 
+                const nextMessage = messages[index + 1];
+                const nextSenderKey = nextMessage
+                  ? nextMessage.fromSelf
+                    ? userDetails?.username || "self"
+                    : nextMessage?.sender?.username ||
+                      (typeof nextMessage?.sender === "string"
+                        ? nextMessage.sender
+                        : currentChat?.username || "other")
+                  : null;
+                const nextIsDifferentDay =
+                  !nextMessage || isDifferentDay(nextMessage.date, message.date);
+                const nextWithinFiveMinutes =
+                  nextMessage &&
+                  Math.abs(
+                    new Date(nextMessage.date).getTime() -
+                      new Date(message.date).getTime()
+                  ) <=
+                    5 * 60 * 1000;
+                const isLastInCluster =
+                  nextIsDifferentDay ||
+                  currentSenderKey !== nextSenderKey ||
+                  !nextWithinFiveMinutes;
+
                 const senderName = message.fromSelf
                   ? userDetails?.username || "You"
                   : message?.sender?.username ||
@@ -1596,6 +1760,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
                     <MessageRow
                       message={message}
                       showHeader={showHeader}
+                      isLastInCluster={isLastInCluster}
                       senderName={senderName}
                       senderAvatar={senderAvatar}
                       formattedTime={dateAndTime(message.date)}
@@ -1614,6 +1779,12 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
                           highlightedMessageId ===
                             String(message.id || message.Id || message._id || "")
                       )}
+                      currentUserId={userDetails?._id}
+                      activePopoverId={activePopoverId}
+                      onTogglePopover={setActivePopoverId}
+                      onReplyQuote={handleReplyQuote}
+                      onJumpToReply={handleJumpToReply}
+                      onReact={handleToggleReaction}
                       onOpenThread={(m) => setActiveThreadParent(m)}
                       onToggleSave={onToggleSave}
                       onRetrySend={(failedMsg) => {
@@ -1639,34 +1810,38 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
             <div ref={bottomRef} />
           </div>
 
-          {showJumpToLatest && (
-            <button
-              type="button"
-              onClick={() => {
-                bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-                setShowJumpToLatest(false);
-              }}
-              aria-label="Jump to latest"
-              style={{ color: "#fff" }}
-              className="absolute bottom-24 right-6 z-20 h-10 w-10 rounded-full bg-rq-accent text-white shadow-xl flex items-center justify-center rq-fade-in transition"
-            >
-              <ArrowDown size={18} />
-            </button>
-          )}
+          <div className="relative shrink-0">
+            {showJumpToLatest && (
+              <button
+                type="button"
+                onClick={() => {
+                  bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+                  setShowJumpToLatest(false);
+                }}
+                aria-label="Jump to latest"
+                style={{ color: "#fff" }}
+                className="absolute bottom-full left-1/2 -translate-x-1/2 mb-3 z-20 h-10 w-10 rounded-full bg-rq-accent text-white shadow-xl flex items-center justify-center rq-fade-in hover:opacity-90 transition"
+              >
+                <ArrowDown size={18} />
+              </button>
+            )}
 
-          <ChatInput
-            handleSendMsg={handleSendMsg}
-            handleSendFile={handleSendFile}
-            handleChannelMsg={handleChannelMsg}
-            handleChannelAudio={handleChannelAudio}
-            currentChat={currentChat}
-            currentUser={currentUser}
-            userDetails={userDetails}
-            handleAudioFile={handleAudioFile}
-            handleChannelFile={handleChannelFile}
-            isSending={isSending}
-            isUploadingFile={isUploadingFile}
-          />
+            <ChatInput
+              handleSendMsg={handleSendMsg}
+              handleSendFile={handleSendFile}
+              handleChannelMsg={handleChannelMsg}
+              handleChannelAudio={handleChannelAudio}
+              currentChat={currentChat}
+              currentUser={currentUser}
+              userDetails={userDetails}
+              handleAudioFile={handleAudioFile}
+              handleChannelFile={handleChannelFile}
+              isSending={isSending}
+              isUploadingFile={isUploadingFile}
+              replyingTo={replyingTo}
+              onCancelReply={() => setReplyingTo(null)}
+            />
+          </div>
         </div>
         {activeThreadParent && (
           <Suspense fallback={null}>

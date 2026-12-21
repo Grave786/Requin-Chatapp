@@ -6,6 +6,7 @@ import "react-toastify/dist/ReactToastify.css";
 import { getStoredUser, hasActiveSession } from './utilis/authStorage';
 import { fetchingCurrentUserDetails } from './utilis/APIRoutes';
 import lazyWithRetry from './utilis/lazyWithRetry';
+import { isSuperAdmin } from './utilis/format';
 import { Spinner } from './components/ui';
 
 const Login = lazyWithRetry(() => import('./pages/Login'));
@@ -95,16 +96,7 @@ function ProtectedAdminRoute({ children }) {
       .get(`${fetchingCurrentUserDetails}/${userId}`)
       .then((res) => {
         if (cancelled) return;
-        const u = res.data?.user;
-        const perms = Array.isArray(u?.permissions) ? u.permissions : [];
-        const allowed =
-          u?.role === "admin" ||
-          u?.appRole === "admin" ||
-          u?.appRole === "super_admin" ||
-          u?.globalRole === "super_admin" ||
-          perms.includes("*") ||
-          perms.includes("chat:users:view");
-        setStatus(allowed ? "allowed" : "forbidden");
+        setStatus(isSuperAdmin(res.data?.user) ? "allowed" : "forbidden");
       })
       .catch(() => {
         if (!cancelled) setStatus("forbidden");

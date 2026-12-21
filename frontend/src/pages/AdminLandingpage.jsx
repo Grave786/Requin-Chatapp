@@ -5,6 +5,7 @@ import { useNavigate } from "react-router-dom";
 import { ArrowLeft, Users, History, LogOut, Building2 } from "lucide-react";
 import { logoutRoute, fetchingCurrentUserDetails } from "../utilis/APIRoutes";
 import { getStoredUser, clearAuthSession, hasActiveSession } from "../utilis/authStorage";
+import { isSuperAdmin } from "../utilis/format";
 import { IconButton, Spinner, ThemeToggle } from "../components/ui";
 
 const GetAllUsers = lazyWithRetry(() => import("../pages/GetAllUsers"));
@@ -36,7 +37,7 @@ const Admin = () => {
       const parsed = storedUser ? JSON.parse(storedUser) : null;
       userId = parsed?._id || parsed;
     } catch {
-      userId = null;
+      userId = storedUser || null;
     }
     if (!userId) {
       navigate("/login", { replace: true });
@@ -47,16 +48,7 @@ const Admin = () => {
       .get(`${fetchingCurrentUserDetails}/${userId}`)
       .then((response) => {
         if (cancelled) return;
-        const u = response.data?.user;
-        const perms = Array.isArray(u?.permissions) ? u.permissions : [];
-        const allowed =
-          u?.role === "admin" ||
-          u?.appRole === "admin" ||
-          u?.appRole === "super_admin" ||
-          u?.globalRole === "super_admin" ||
-          perms.includes("*") ||
-          perms.includes("chat:users:view");
-        if (!allowed) {
+        if (!isSuperAdmin(response.data?.user)) {
           navigate("/", { replace: true });
           return;
         }

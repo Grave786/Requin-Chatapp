@@ -11,6 +11,120 @@ const {
   signSpacesUrl,
 } = require("../utils/fileUploadGuard");
 const { authorizeMessageConversation } = require("../utils/conversationAuth");
+
+async function buildReplySnapshot(replyToMessageId, { chatId = null, channelId = null, from = null, peerUsername = null } = {}) {
+  if (!replyToMessageId || !mongoose.isValidObjectId(replyToMessageId)) {
+    return null;
+  }
+  const orig = await Messages.findById(replyToMessageId).lean();
+  if (!orig) return null;
+
+  if (chatId) {
+    if (String(orig.chat || "") !== String(chatId)) return null;
+  } else if (channelId) {
+    if (String(orig.channels || "") !== String(channelId)) return null;
+  } else if (from && peerUsername) {
+    if (orig.chat || orig.channels) return null;
+    const users = Array.isArray(orig.users) ? orig.users.map(String) : [];
+    if (!users.includes(String(from)) || !users.includes(String(peerUsername))) {
+      return null;
+    }
+  } else {
+    return null;
+  }
+
+  let senderName = orig.senderName || "";
+  const senderId = orig.sender ? String(orig.sender) : "";
+  if (senderId && mongoose.isValidObjectId(senderId)) {
+    const hrmsSender = await findHrmsUserById(senderId);
+    if (hrmsSender?.username) senderName = hrmsSender.username;
+  } else if (!senderName && senderId) {
+    senderName = senderId;
+  }
+  if (!senderName) senderName = "Former User";
+
+  if (orig.isDeleted) {
+    return {
+      messageId: orig._id,
+      senderId,
+      senderName,
+      snippet: "Message deleted",
+      type: "deleted",
+      thumbnailUrl: "",
+    };
+  }
+
+  const rawText = String(orig.message?.text || "");
+  if (orig.messageType === "call" || orig.call?.kind) {
+    return {
+      messageId: orig._id,
+      senderId,
+      senderName,
+      snippet: orig.call?.kind === "video" ? "Video Call" : "Voice Call",
+      type: "call",
+      thumbnailUrl: "",
+    };
+  }
+
+  if (/^https?:\/\//i.test(rawText)) {
+    let pathname = "";
+    try {
+      pathname = new URL(rawText).pathname.toLowerCase();
+    } catch {
+      pathname = rawText.split("?")[0].split("#")[0].toLowerCase();
+    }
+    if (/\.(jpe?g|png|webp|gif)$/i.test(pathname)) {
+      return {
+        messageId: orig._id,
+        senderId,
+        senderName,
+        snippet: "Photo",
+        type: "image",
+        thumbnailUrl: rawText,
+      };
+    }
+    if (/\.(webm|weba|ogg|opus|mp3|wav|m4a|aac)$/i.test(pathname)) {
+      return {
+        messageId: orig._id,
+        senderId,
+        senderName,
+        snippet: "Voice message",
+        type: "audio",
+        thumbnailUrl: "",
+      };
+    }
+    return {
+      messageId: orig._id,
+      senderId,
+      senderName,
+      snippet: orig.messageDetails?.fileName || orig.messageDetails?.files?.name || "File",
+      type: "file",
+      thumbnailUrl: "",
+    };
+  }
+
+  return {
+    messageId: orig._id,
+    senderId,
+    senderName,
+    snippet: rawText.slice(0, 120),
+    type: "text",
+    thumbnailUrl: "",
+  };
+}
+
+async function formatReplyToForResponse(replyTo) {
+  if (!replyTo || !replyTo.messageId) return null;
+  const thumb = replyTo.thumbnailUrl ? await signSpacesUrl(replyTo.thumbnailUrl) : "";
+  return {
+    messageId: replyTo.messageId,
+    senderId: replyTo.senderId || "",
+    senderName: replyTo.senderName || "Former User",
+    snippet: replyTo.snippet || "",
+    type: replyTo.type || "text",
+    thumbnailUrl: thumb,
+  };
+}
 const AWS = require("aws-sdk");
 const path = require("path"); // Import path module
 require("dotenv").config();
@@ -124,7 +238,7 @@ const s3 = new AWS.S3({
 const addMessage = async (req, res, next) => {
   try {
     const senderId = String(req.identity?.subjectId || "");
-    const { to, message } = req.body || {};
+    const { to, message, replyToMessageId } = req.body || {};
     if (!senderId || !to || !String(message || "").trim()) {
       return res.status(400).json({
         status: 400,
@@ -160,10 +274,17 @@ const addMessage = async (req, res, next) => {
     }
 
     const from = senderUser.username;
+    const replyTo = replyToMessageId
+      ? await buildReplySnapshot(replyToMessageId, {
+          from,
+          peerUsername: recipient.username,
+        })
+      : null;
     const data = await Messages.create({
       message: { text: message },
       users: [from, recipient.username],
       sender: from,
+      ...(replyTo ? { replyTo } : {}),
     });
 
     dispatchDmNotification({
@@ -264,7 +385,7 @@ const getallMessage = async (req, res) => {
       const docs = await Messages.find(query)
         .sort({ _id: -1 })
         .limit(safeLimit + 1)
-        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1 })
+        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1, replyTo: 1, reactions: 1 })
         .lean();
 
       const hasMore = docs.length > safeLimit;
@@ -284,6 +405,8 @@ const getallMessage = async (req, res) => {
           lastReplySenderName: msg.lastReplySenderName || "",
           isDeleted: Boolean(msg.isDeleted),
           editedAt: msg.editedAt || null,
+          replyTo: await formatReplyToForResponse(msg.replyTo),
+          reactions: Array.isArray(msg.reactions) ? msg.reactions : [],
           Id: msg._id,
           id: msg._id,
         }))
@@ -300,7 +423,7 @@ const getallMessage = async (req, res) => {
 
     const messages = await Messages.find(query)
       .sort({ createdAt: 1 })
-      .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1 })
+      .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1, replyTo: 1, reactions: 1 })
       .lean();
 
     const projectedMessages = await Promise.all(
@@ -318,6 +441,8 @@ const getallMessage = async (req, res) => {
         lastReplySenderName: msg.lastReplySenderName || "",
         isDeleted: Boolean(msg.isDeleted),
         editedAt: msg.editedAt || null,
+        replyTo: await formatReplyToForResponse(msg.replyTo),
+        reactions: Array.isArray(msg.reactions) ? msg.reactions : [],
         Id: msg._id,
         id: msg._id,
       }))
@@ -785,6 +910,7 @@ const sendMessageToGroup = async (req, res) => {
     chatName,
     messageContent,
     messageDetails,
+    replyToMessageId,
   } = req.body;
 
   const senderId = String(req.identity?.subjectId || "");
@@ -814,6 +940,9 @@ const sendMessageToGroup = async (req, res) => {
         .status(403)
         .json({ error: "You have left the group and cannot send messages." });
     }
+    const replyTo = replyToMessageId
+      ? await buildReplySnapshot(replyToMessageId, { chatId })
+      : null;
     const newMessage = new Messages({
       message: { text: messageContent },
       chatName: chatName,
@@ -822,6 +951,7 @@ const sendMessageToGroup = async (req, res) => {
       users: chat.users,
       sender: senderId,
       senderName: senderName,
+      ...(replyTo ? { replyTo } : {}),
     });
     const savedMessage = await newMessage.save();
 
@@ -902,37 +1032,41 @@ const getGroupMessages = async (req, res) => {
       const docs = await Messages.find(condition)
         .sort({ _id: -1 })
         .limit(safeLimit + 1)
-        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1 })
+        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1, replyTo: 1, reactions: 1 })
         .lean();
       hasMore = docs.length > safeLimit;
       rawMessages = docs.slice(0, safeLimit).reverse();
     } else {
       rawMessages = await Messages.find(condition)
         .sort({ createdAt: 1 })
-        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1 })
+        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1, replyTo: 1, reactions: 1 })
         .lean();
     }
 
     const messages = await hydrateDocsWithHrmsUsers(rawMessages, ["sender"]);
 
-    const projectedMessages = messages.map((msg) => ({
-      message: msg.message?.text || "",
-      messageDetails: msg.messageDetails,
-      date: msg.createdAt,
-      id: msg._id,
-      replyCount: Number(msg.replyCount || 0),
-      lastReplyAt: msg.lastReplyAt || null,
-      lastReplySenderName: msg.lastReplySenderName || "",
-      isDeleted: Boolean(msg.isDeleted),
-      editedAt: msg.editedAt || null,
-      fromSelf: msg.sender?._id?.toString() === userId,
-      sender: {
-        id: msg.sender?._id,
-        username: msg.sender?.username,
-        profilePicture: msg.sender?.profilePicture,
-        email: msg.sender?.email,
-      },
-    }));
+    const projectedMessages = await Promise.all(
+      messages.map(async (msg) => ({
+        message: msg.message?.text || "",
+        messageDetails: msg.messageDetails,
+        date: msg.createdAt,
+        id: msg._id,
+        replyCount: Number(msg.replyCount || 0),
+        lastReplyAt: msg.lastReplyAt || null,
+        lastReplySenderName: msg.lastReplySenderName || "",
+        isDeleted: Boolean(msg.isDeleted),
+        editedAt: msg.editedAt || null,
+        replyTo: await formatReplyToForResponse(msg.replyTo),
+        reactions: Array.isArray(msg.reactions) ? msg.reactions : [],
+        fromSelf: msg.sender?._id?.toString() === userId,
+        sender: {
+          id: msg.sender?._id,
+          username: msg.sender?.username,
+          profilePicture: msg.sender?.profilePicture,
+          email: msg.sender?.email,
+        },
+      }))
+    );
 
     const nextCursor = projectedMessages.length > 0 ? projectedMessages[0].id : null;
 
@@ -1326,7 +1460,7 @@ const startGroupVideoCall = async (req, res) => {
 
 const sendMessageToChannel = async (req,res)=>{
 try {
-  const {channelId, messageContent, messageDetails} = req.body;
+  const {channelId, messageContent, messageDetails, replyToMessageId} = req.body;
   const senderId = String(req.identity?.subjectId || "");
   const actor = await findHrmsUserById(senderId);
   const senderName = actor?.username || "Unknown";
@@ -1344,6 +1478,10 @@ try {
     return res.status(403).json({ message: "Forbidden: Not a channel member" });
   }
 
+  const replyTo = replyToMessageId
+    ? await buildReplySnapshot(replyToMessageId, { channelId })
+    : null;
+
   //Create a new Message
   const newMessage = new Messages({
     message:{text:messageContent},
@@ -1353,6 +1491,7 @@ try {
     users: channel.participants.map(participant => participant.user.toString()),
     channels:channelId,
     messageDetails:messageDetails || {},
+    ...(replyTo ? { replyTo } : {}),
   })
 
 //  console.log("new Message",newMessage);
@@ -1424,38 +1563,42 @@ const getChannelMessages = async (req, res) => {
       const docs = await Messages.find(condition)
         .sort({ _id: -1 })
         .limit(safeLimit + 1)
-        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1 })
+        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1, replyTo: 1, reactions: 1 })
         .lean();
       hasMore = docs.length > safeLimit;
       rawMessages = docs.slice(0, safeLimit).reverse();
     } else {
       rawMessages = await Messages.find(condition)
         .sort({ createdAt: 1 })
-        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1 })
+        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1, replyTo: 1, reactions: 1 })
         .lean();
     }
 
     const messages = await hydrateDocsWithHrmsUsers(rawMessages, ["sender"]);
 
     // Project the messages to match the desired response structure
-    const projectedChannelMessages = messages.map((msg) => ({
-      message: msg.message?.text || "",
-      messageDetails: msg.messageDetails,
-      date: msg.createdAt,
-      id: msg._id,
-      replyCount: Number(msg.replyCount || 0),
-      lastReplyAt: msg.lastReplyAt || null,
-      lastReplySenderName: msg.lastReplySenderName || "",
-      isDeleted: Boolean(msg.isDeleted),
-      editedAt: msg.editedAt || null,
-      fromSelf: msg.sender?._id?.toString() === userId,
-      sender: {
-        id: msg.sender?._id,
-        username: msg.sender?.username,
-        profilePicture: msg.sender?.profilePicture,
-        email: msg.sender?.email,
-      },
-    }));
+    const projectedChannelMessages = await Promise.all(
+      messages.map(async (msg) => ({
+        message: msg.message?.text || "",
+        messageDetails: msg.messageDetails,
+        date: msg.createdAt,
+        id: msg._id,
+        replyCount: Number(msg.replyCount || 0),
+        lastReplyAt: msg.lastReplyAt || null,
+        lastReplySenderName: msg.lastReplySenderName || "",
+        isDeleted: Boolean(msg.isDeleted),
+        editedAt: msg.editedAt || null,
+        replyTo: await formatReplyToForResponse(msg.replyTo),
+        reactions: Array.isArray(msg.reactions) ? msg.reactions : [],
+        fromSelf: msg.sender?._id?.toString() === userId,
+        sender: {
+          id: msg.sender?._id,
+          username: msg.sender?.username,
+          profilePicture: msg.sender?.profilePicture,
+          email: msg.sender?.email,
+        },
+      }))
+    );
 
     const nextCursor =
       projectedChannelMessages.length > 0 ? projectedChannelMessages[0].id : null;
@@ -2236,24 +2379,100 @@ const getAdminConversationMessages = async (req, res) => {
 
     const hasMore = docs.length > safeLimit;
     const pageDocs = docs.slice(0, safeLimit).reverse();
-    const hydrated = await hydrateDocsWithHrmsUsers(pageDocs, ["sender"]);
+
+    const {
+      getHrmsEmployeeModel,
+      getHrmsSuperAdminModel,
+      getHrmsRoleModel,
+    } = require("../Identity");
+    const Employee = getHrmsEmployeeModel();
+    const SuperAdmin = getHrmsSuperAdminModel();
+    const Role = getHrmsRoleModel();
+
+    const senderObjectIds = [
+      ...new Set(
+        pageDocs
+          .map((d) => (d.sender && mongoose.isValidObjectId(d.sender) ? String(d.sender) : null))
+          .filter(Boolean)
+      ),
+    ].map((id) => new mongoose.Types.ObjectId(id));
+
+    const allowlist = {
+      _id: 1,
+      first_name: 1,
+      last_name: 1,
+      name: 1,
+      email: 1,
+      avatar: 1,
+      designation: 1,
+      role_id: 1,
+      role: 1,
+    };
+
+    const [empById, saAll, rolesAll] = await Promise.all([
+      senderObjectIds.length > 0
+        ? Employee.find({ _id: { $in: senderObjectIds } }, allowlist).lean()
+        : Promise.resolve([]),
+      SuperAdmin.find({}, allowlist).lean(),
+      Role.find({}, { _id: 1, role_name: 1 }).lean(),
+    ]);
+
+    const roleNameById = new Map(
+      (rolesAll || [])
+        .filter((r) => r?._id && r?.role_name)
+        .map((r) => [String(r._id), String(r.role_name)])
+    );
+
+    const senderById = new Map();
+    const senderByName = new Map();
+
+    const registerUser = (u, isSuper = false) => {
+      if (!u) return;
+      const name =
+        u.username ||
+        u.name ||
+        `${u.first_name || ""} ${u.last_name || ""}`.trim() ||
+        (u.email ? String(u.email).split("@")[0] : "");
+      if (!name) return;
+      const role = isSuper
+        ? u.role || "Super Admin"
+        : (u.role_id ? roleNameById.get(String(u.role_id)) : "") ||
+          u.roleName ||
+          u.designation ||
+          "Employee";
+      const entry = {
+        name,
+        avatar: u.profilePicture || u.avatar || "",
+        role,
+      };
+      if (u._id) senderById.set(String(u._id), entry);
+      senderByName.set(name.trim().toLowerCase(), entry);
+      if (u.email) senderByName.set(String(u.email).trim().toLowerCase(), entry);
+    };
+
+    for (const u of orgUsers || []) registerUser(u, u.subjectType === "SuperAdmin");
+    for (const emp of empById || []) registerUser(emp, false);
+    for (const sa of saAll || []) registerUser(sa, true);
 
     const projected = await Promise.all(
-      hydrated.map(async (msg) => {
-        let senderName = "Former User";
-        let senderAvatar = "";
-        if (msg.sender && typeof msg.sender === "object" && msg.sender.username) {
-          senderName = msg.sender.username;
-          senderAvatar = msg.sender.profilePicture || "";
-        } else if (typeof msg.sender === "string") {
-          const matched = userByUsernameLower.get(msg.sender.trim().toLowerCase());
-          senderName = matched?.username || "Former User";
-          senderAvatar = matched?.profilePicture || "";
-        }
+      pageDocs.map(async (msg) => {
+        const rawSender = msg.sender ? String(msg.sender).trim() : "";
+        const rawSenderName = msg.senderName ? String(msg.senderName).trim() : "";
+        const resolved =
+          (rawSender && senderById.get(rawSender)) ||
+          (rawSender && senderByName.get(rawSender.toLowerCase())) ||
+          (rawSenderName && senderByName.get(rawSenderName.toLowerCase())) ||
+          null;
+
+        const senderName = resolved?.name || "Former User";
+        const senderAvatar = resolved?.avatar || "";
+        const senderRole = resolved?.role || "";
+
         return {
           id: msg._id,
           senderName,
           senderAvatar,
+          senderRole,
           message: await signSpacesUrl(msg.message?.text || ""),
           messageDetails: msg.messageDetails || null,
           messageType: msg.messageType || "text",
@@ -2279,6 +2498,100 @@ const getAdminConversationMessages = async (req, res) => {
   }
 };
 
+const toggleMessageReaction = async (req, res) => {
+  try {
+    const { messageId } = req.params;
+    const emoji = String(req.body?.emoji || "").trim().slice(0, 16);
+    const userId = String(req.identity?.subjectId || "");
+
+    if (!userId || !mongoose.isValidObjectId(messageId) || !emoji) {
+      return res.status(400).json({ status: false, msg: "Valid messageId and emoji are required" });
+    }
+
+    const msg = await Messages.findById(messageId).lean();
+    if (!msg) {
+      return res.status(404).json({ status: false, msg: "Message not found" });
+    }
+
+    const auth = await authorizeMessageConversation(msg, req.identity);
+    if (!auth.allowed) {
+      return res.status(auth.status || 403).json({ status: false, msg: auth.msg || "Forbidden" });
+    }
+
+    const existing = (msg.reactions || []).find((r) => String(r.userId) === userId);
+    const isRemoving = existing && existing.emoji === emoji;
+
+    await Messages.updateOne(
+      { _id: messageId },
+      { $pull: { reactions: { userId } } }
+    );
+
+    let updated;
+    if (!isRemoving) {
+      const actor = await findHrmsUserById(userId);
+      updated = await Messages.findByIdAndUpdate(
+        messageId,
+        {
+          $push: {
+            reactions: {
+              emoji,
+              userId,
+              userName: actor?.username || req.identity?.name || "User",
+              reactedAt: new Date(),
+            },
+          },
+        },
+        { new: true }
+      )
+        .select("_id reactions chat channels users")
+        .lean();
+    } else {
+      updated = await Messages.findById(messageId)
+        .select("_id reactions chat channels users")
+        .lean();
+    }
+
+    const reactions = Array.isArray(updated?.reactions) ? updated.reactions : [];
+    const payload = {
+      messageId: String(messageId),
+      reactions,
+    };
+
+    const io = req.app?.get("io");
+    if (io) {
+      if (updated?.chat) {
+        io.to(String(updated.chat)).emit("message-reaction-updated", payload);
+      } else if (updated?.channels) {
+        io.to(String(updated.channels)).emit("message-reaction-updated", payload);
+      } else if (Array.isArray(updated?.users)) {
+        const orgId = req.identity?.orgId || "";
+        const isGlobalSuper = req.identity?.globalRole === "super_admin";
+        const orgUsers = await listAuthorizedChatUsers({
+          excludeId: null,
+          orgId,
+          isGlobalSuper,
+        });
+        const byName = new Map(
+          (orgUsers || []).map((u) => [String(u.username || "").trim().toLowerCase(), String(u._id)])
+        );
+        for (const uname of updated.users) {
+          const uid = byName.get(String(uname || "").trim().toLowerCase());
+          if (uid) {
+            io.to(`user:${uid}`).emit("message-reaction-updated", payload);
+          } else if (global.onlineUsers?.get(uname)) {
+            io.to(global.onlineUsers.get(uname)).emit("message-reaction-updated", payload);
+          }
+        }
+      }
+    }
+
+    return res.status(200).json({ status: true, ...payload });
+  } catch (error) {
+    console.error("toggleMessageReaction error:", error.message);
+    return res.status(500).json({ status: false, msg: "Failed to update reaction" });
+  }
+};
+
 module.exports = {
   addMessage,
   getallMessage,
@@ -2289,6 +2602,7 @@ module.exports = {
   getMsgHistory,
   getAdminConversations,
   getAdminConversationMessages,
+  toggleMessageReaction,
   getUploadFile,
   getUploadFileUrl,
   sendMessageToGroup,

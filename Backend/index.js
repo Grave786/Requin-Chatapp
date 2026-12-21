@@ -430,6 +430,7 @@ io.on("connection", (socket) => {
         id: data.id,
         message: data.message,
         sender: verifiedFrom,
+        replyTo: data.replyTo || null,
         date: data.date || new Date(),
       });
       socket.to(sid).emit("getNotification", {
@@ -519,6 +520,7 @@ io.on("connection", (socket) => {
       chatName,
       sender: verifiedSubjectId,
       chatId: room,
+      replyTo: data?.replyTo || null,
       date: date || new Date(),
     });
 
@@ -810,6 +812,7 @@ io.on("connection", (socket) => {
       senderName: verifiedUsername,
       sender: verifiedSubjectId,
       channelId: room,
+      replyTo: data?.replyTo || null,
       date: date || new Date(),
     });
     socket.to(room).emit("getChannelNotification", {

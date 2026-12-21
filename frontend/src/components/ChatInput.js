@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, Suspense } from "react";
 import lazyWithRetry from "../utilis/lazyWithRetry";
-import { Paperclip, Smile, Mic, Send, FileText, Image } from "lucide-react";
+import { Paperclip, Smile, Mic, Send, FileText, Image, X } from "lucide-react";
 import { toast } from "react-toastify";
 import ReadableBytes from "../utilis/ReadableBytes";
 import { IconButton, Spinner } from "./ui";
@@ -18,6 +18,8 @@ const ChatInput = ({
   handleChannelAudio,
   isSending = false,
   isUploadingFile = false,
+  replyingTo = null,
+  onCancelReply,
 }) => {
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [msg, setMsg] = useState("");
@@ -26,26 +28,76 @@ const ChatInput = ({
   const [handleMic, setHandleMic] = useState(false);
   const [audioUrl, setAudioUrl] = useState(null);
   const [grpMsgs, setGrpMsgs] = useState("");
+  const inputRef = useRef(null);
   const modalRef = useRef(null);
-
-  const allowedTypes = ["image/jpeg","image/png", "image/jpg","application/pdf","video/mp4","audio/mpeg","audio/wav"];
-  
-  const handleClickOutside = (event) => {
-    if (modalRef.current && !modalRef.current.contains(event.target)) {
-      setModal(false);
-    }
-  };
+  const attachButtonRef = useRef(null);
+  const emojiPickerRef = useRef(null);
+  const emojiButtonRef = useRef(null);
 
   useEffect(() => {
-    if (modal) {
-      document.addEventListener("mousedown", handleClickOutside);
-    } else {
-      document.removeEventListener("mousedown", handleClickOutside);
+    if (replyingTo) {
+      inputRef.current?.focus();
     }
+  }, [replyingTo]);
+
+  useEffect(() => {
+    if (!replyingTo) return;
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") onCancelReply?.();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [replyingTo, onCancelReply]);
+
+  const allowedTypes = ["image/jpeg","image/png", "image/jpg","application/pdf","video/mp4","audio/mpeg","audio/wav"];
+
+  useEffect(() => {
+    if (!modal) return;
+    const handleOutside = (event) => {
+      if (
+        modalRef.current?.contains(event.target) ||
+        attachButtonRef.current?.contains(event.target)
+      ) {
+        return;
+      }
+      setModal(false);
+    };
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") setModal(false);
+    };
+    document.addEventListener("mousedown", handleOutside);
+    document.addEventListener("touchstart", handleOutside);
+    document.addEventListener("keydown", handleKeyDown);
     return () => {
-      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("touchstart", handleOutside);
+      document.removeEventListener("keydown", handleKeyDown);
     };
   }, [modal]);
+
+  useEffect(() => {
+    if (!showEmojiPicker) return;
+    const handleOutside = (event) => {
+      if (
+        emojiPickerRef.current?.contains(event.target) ||
+        emojiButtonRef.current?.contains(event.target)
+      ) {
+        return;
+      }
+      setShowEmojiPicker(false);
+    };
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") setShowEmojiPicker(false);
+    };
+    document.addEventListener("mousedown", handleOutside);
+    document.addEventListener("touchstart", handleOutside);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("touchstart", handleOutside);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [showEmojiPicker]);
 
   const handleFileChange = (event) => {
     event.preventDefault();
@@ -60,7 +112,11 @@ const ChatInput = ({
   };
 
   const handleEmojiPickerHideShow = () => {
-    setShowEmojiPicker(!showEmojiPicker);
+    setShowEmojiPicker((prev) => {
+      const next = !prev;
+      if (next) setModal(false);
+      return next;
+    });
   };
 
   const handleEmojiClick = (event, emoji) => {
@@ -83,6 +139,7 @@ const sendChat = (event) => {
       handleSendMsg(msg);
     }
     setMsg(""); // Clear the input field
+    setShowEmojiPicker(false);
   }
 };
 
@@ -151,7 +208,10 @@ setModal(false);
   return (
     <div className="mx-5 mb-5 rounded-2xl border border-rq-line bg-rq-elevated focus-within:border-rq-accent focus-within:ring-2 focus-within:ring-[#0F766E]/15 dark:focus-within:ring-0 transition relative">
       {showEmojiPicker && (
-        <div className="absolute bottom-full left-0 mb-2 z-50 shadow-xl rounded-xl overflow-hidden">
+        <div
+          ref={emojiPickerRef}
+          className="absolute bottom-full left-0 mb-2 z-50 shadow-xl rounded-xl overflow-hidden"
+        >
           <Suspense fallback={<div className="p-4 bg-rq-elevated"><Spinner size={18} /></div>}>
             <EmojiPicker
               onEmojiClick={handleEmojiClick}
@@ -161,8 +221,39 @@ setModal(false);
         </div>
       )}
 
+      {replyingTo && (
+        <div className="mx-3 mt-2.5 px-3 py-2 rounded-xl bg-rq-panel border border-rq-line border-l-4 border-l-rq-accent flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            {replyingTo.type === "image" && replyingTo.thumbnailUrl && (
+              <img
+                src={replyingTo.thumbnailUrl}
+                alt=""
+                className="h-9 w-9 rounded-md object-cover shrink-0 border border-rq-line"
+              />
+            )}
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-semibold text-rq-accent truncate">
+                {replyingTo.senderName || "User"}
+              </p>
+              <p className="text-xs text-rq-muted truncate">
+                {replyingTo.snippet || "Message"}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onCancelReply}
+            aria-label="Cancel reply"
+            className="p-1 rounded-lg text-rq-muted hover:text-rq-text hover:bg-rq-hover transition shrink-0"
+          >
+            <X size={15} />
+          </button>
+        </div>
+      )}
+
       <form onSubmit={sendChat}>
         <input
+          ref={inputRef}
           type="text"
           placeholder={placeholderText}
           value={msg}
@@ -175,17 +266,27 @@ setModal(false);
 
         <div className="flex items-center justify-between px-3 pb-2.5 pt-1">
           <div className="flex items-center gap-1">
-            <IconButton
-              icon={Paperclip}
-              label="Attach file"
-              onClick={() => setModal(!modal)}
-            />
-            <IconButton
-              icon={Smile}
-              label="Emoji"
-              active={showEmojiPicker}
-              onClick={handleEmojiPickerHideShow}
-            />
+            <span ref={attachButtonRef} className="inline-flex">
+              <IconButton
+                icon={Paperclip}
+                label="Attach file"
+                onClick={() =>
+                  setModal((prev) => {
+                    const next = !prev;
+                    if (next) setShowEmojiPicker(false);
+                    return next;
+                  })
+                }
+              />
+            </span>
+            <span ref={emojiButtonRef} className="inline-flex">
+              <IconButton
+                icon={Smile}
+                label="Emoji"
+                active={showEmojiPicker}
+                onClick={handleEmojiPickerHideShow}
+              />
+            </span>
             <IconButton
               icon={Mic}
               label="Voice message"

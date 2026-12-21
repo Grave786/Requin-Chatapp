@@ -32,3 +32,11 @@ export function fullName(user) {
 export function jobRole(user) {
   return cleanValue(user?.roleName) || cleanValue(user?.designation);
 }
+
+export function isSuperAdmin(user) {
+  if (!user || typeof user !== "object") return false;
+  return (
+    user.globalRole === "super_admin" ||
+    user.appRole === "super_admin"
+  );
+}

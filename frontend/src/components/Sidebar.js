@@ -5,7 +5,7 @@ import Logout from './Logout';
 import { useNavigate } from 'react-router-dom';
 import { Avatar, SidebarItem } from './ui';
 import { loadStatus, PRESENCE_OPTIONS } from '../utilis/userStatus';
-import { cleanValue, prettyRole, fullName, jobRole } from '../utilis/format';
+import { cleanValue, prettyRole, fullName, jobRole, isSuperAdmin } from '../utilis/format';
 
 const SharedFiles = lazyWithRetry(() => import('./SharedFiles'));
 const ProfilePanel = lazyWithRetry(() => import('./profile/ProfilePanel'));
@@ -27,15 +27,7 @@ const Sidebar = ({ showChannel, setShowChat, setShowChannel, showChat, showNote,
     syncStatus();
     window.addEventListener("rq-status-changed", syncStatus);
     const interval = setInterval(syncStatus, 60000);
-    const perms = Array.isArray(userDetails?.permissions) ? userDetails.permissions : [];
-  const canOpenAdminPanel =
-    role === "admin" ||
-    userDetails?.role === "admin" ||
-    userDetails?.appRole === "admin" ||
-    userDetails?.appRole === "super_admin" ||
-    userDetails?.globalRole === "super_admin" ||
-    perms.includes("*") ||
-    perms.includes("chat:users:view");
+    const showAdminPanel = isSuperAdmin(userDetails);
 
   return () => {
       window.removeEventListener("rq-status-changed", syncStatus);
@@ -66,15 +58,7 @@ const Sidebar = ({ showChannel, setShowChat, setShowChannel, showChat, showNote,
     jobRole(userDetails) ||
     prettyRole(userDetails?.role);
 
-  const perms = Array.isArray(userDetails?.permissions) ? userDetails.permissions : [];
-  const canOpenAdminPanel =
-    role === "admin" ||
-    userDetails?.role === "admin" ||
-    userDetails?.appRole === "admin" ||
-    userDetails?.appRole === "super_admin" ||
-    userDetails?.globalRole === "super_admin" ||
-    perms.includes("*") ||
-    perms.includes("chat:users:view");
+  const showAdminPanel = isSuperAdmin(userDetails);
 
   return (
     <div className='contents'>
@@ -115,7 +99,7 @@ const Sidebar = ({ showChannel, setShowChat, setShowChannel, showChat, showNote,
             </Suspense>
           </div>
         </div>
-        {canOpenAdminPanel && (
+        {showAdminPanel && (
           <SidebarItem
             icon={Shield}
             label="Admin panel"

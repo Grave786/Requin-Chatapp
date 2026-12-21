@@ -57,3 +57,4 @@ export const savedItemIdsRoute = `${host}/api/saved/ids`
 export const userStatusRoute = `${host}/api/auth/status`
 export const adminUsersRoute = `${host}/api/auth/admin/users`
 export const adminChatHistoryRoute = `${host}/api/messages/admin/conversations`
+export const messageReactRoute = (messageId) => `${host}/api/messages/${messageId}/react`

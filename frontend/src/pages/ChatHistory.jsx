@@ -526,8 +526,24 @@ const ChatHistory = ({ embedded = false }) => {
                         <p className="mt-1 text-sm text-rq-text break-words whitespace-pre-wrap">
                           {m.isDeleted
                             ? "This message was deleted"
-                            : m.messageType === "call"
-                            ? `${m.call?.kind === "video" ? "Video" : "Voice"} call`
+                            : m.messageType === "call" || m.call?.kind
+                            ? (() => {
+                                const kind =
+                                  m.call?.kind === "video" ? "Video call" : "Voice call";
+                                const status = m.call?.status
+                                  ? ` · ${m.call.status}`
+                                  : "";
+                                const sec = Number(m.call?.durationSec || 0);
+                                const dur =
+                                  sec > 0
+                                    ? ` (${
+                                        sec >= 60
+                                          ? `${Math.floor(sec / 60)}m ${sec % 60}s`
+                                          : `${sec}s`
+                                      })`
+                                    : "";
+                                return `${kind}${status}${dur}`;
+                              })()
                             : m.message || m.messageDetails?.fileName || "Attachment"}
                         </p>
                       </div>

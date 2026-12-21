@@ -1,106 +1,169 @@
-// Stored in this browser; merged with server history in RecentSection.
-export const RECENT_TTL_MS = 48 * 60 * 60 * 1000;
-export const RECENT_MAX = 20;
+export const RECENT_LIMIT = 5;
 
-function getStorageKey(userId) {
-  return `rq-recent-${String(userId)}`;
+function resolveUserIdAndOrg(userOrId, explicitOrgId = "") {
+  if (userOrId && typeof userOrId === "object") {
+    const uid = String(
+      userOrId._id || userOrId.id || userOrId.userId || userOrId.hrmsId || ""
+    ).trim();
+    const rawOrg =
+      userOrId.orgId ??
+      userOrId.organizationId ??
+      userOrId.org_id ??
+      userOrId.organization?._id ??
+      explicitOrgId ??
+      "";
+    const oidStr = String(rawOrg ?? "").trim();
+    const oid =
+      !oidStr || oidStr === "undefined" || oidStr === "null" ? "default" : oidStr;
+    return { uid, oid };
+  }
+  const uid = String(userOrId || "").trim();
+  const oidStr = String(explicitOrgId ?? "").trim();
+  const oid =
+    !oidStr || oidStr === "undefined" || oidStr === "null" ? "default" : oidStr;
+  return { uid, oid };
 }
 
-function normalizeRecentId(raw) {
-  if (!raw || typeof raw !== "object") return String(raw || "").trim();
-  return String(
-    raw.otherUser?._id || raw.userId || raw._id || raw.id || ""
+export function getRecentKey(userOrId, explicitOrgId = "") {
+  const { uid, oid } = resolveUserIdAndOrg(userOrId, explicitOrgId);
+  if (!uid || uid === "undefined" || uid === "null") return "";
+  return `requin:recent:${oid}:${uid}`;
+}
+
+export function normalizeRecentId(raw) {
+  if (!raw || typeof raw !== "object") {
+    const s = String(raw ?? "").trim();
+    return s === "undefined" || s === "null" ? "" : s;
+  }
+  const val = String(
+    raw.otherUser?._id ||
+      raw.userId ||
+      raw.hrmsId ||
+      raw._id ||
+      raw.id ||
+      raw.employeeId ||
+      ""
   ).trim();
+  return val === "undefined" || val === "null" ? "" : val;
 }
 
-function normalizeNameKey(type, name) {
-  const cleanName = String(name || "").trim().toLowerCase();
-  return cleanName ? `${String(type)}:name:${cleanName}` : "";
-}
-
-export function loadRecent(userId) {
-  if (!userId) return [];
+function parseList(raw) {
+  if (!raw) return [];
   try {
-    const raw = localStorage.getItem(getStorageKey(userId));
-    if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-
-    const cutoff = Date.now() - RECENT_TTL_MS;
-    const byId = new Map();
-    const seenNames = new Map();
-
-    // Process newest first so canonical/latest entry wins on duplicate name+type
+    const byKey = new Map();
     const sorted = [...parsed].sort(
       (a, b) => (Number(b?.ts) || 0) - (Number(a?.ts) || 0)
     );
-
     for (const item of sorted) {
       if (!item || !item.type) continue;
+      const type = String(item.type).trim();
       const id = normalizeRecentId(item);
-      if (!id) continue;
-      const ts = Number(item.ts) || 0;
-      if (ts < cutoff) continue;
-
-      const type = String(item.type);
-      const name = item.name ? String(item.name) : "";
-      const avatar = item.avatar ? String(item.avatar) : "";
-      const idKey = `${type}:${id}`;
-      const nameKey = normalizeNameKey(type, name);
-
-      if (byId.has(idKey)) continue;
-      if (nameKey && seenNames.has(nameKey)) continue;
-
-      const normalized = { type, id, ts, name, avatar };
-      byId.set(idKey, normalized);
-      if (nameKey) seenNames.set(nameKey, idKey);
+      if (!type || !id) continue;
+      const key = `${type}:${id}`;
+      if (byKey.has(key)) continue;
+      byKey.set(key, {
+        key,
+        type,
+        id,
+        ts: Number(item.ts) || Date.now(),
+        name: item.name ? String(item.name) : "",
+        avatar: item.avatar ? String(item.avatar) : "",
+      });
     }
-
-    return Array.from(byId.values()).sort((a, b) => b.ts - a.ts);
-  } catch (e) {
+    return Array.from(byKey.values())
+      .sort((a, b) => b.ts - a.ts)
+      .slice(0, RECENT_LIMIT);
+  } catch {
     return [];
   }
 }
 
-export function touchRecent(userId, { type, id, name = "", avatar = "" } = {}) {
-  const cleanId = normalizeRecentId(id);
-  if (!userId || !type || !cleanId) return;
+function migrateLegacyEntries(canonicalKey, uid) {
+  const legacyKeys = [
+    `requin:recent:undefined:${uid}`,
+    `requin:recent:null:${uid}`,
+    `requin:recent:default:${uid}`,
+    `rq-recent-${uid}`,
+  ].filter((k) => k !== canonicalKey);
+
+  const collected = [];
+  for (const lk of legacyKeys) {
+    try {
+      const raw = localStorage.getItem(lk);
+      if (raw) {
+        collected.push(...parseList(raw));
+      }
+    } catch {
+      // ignore storage read error
+    }
+  }
+  if (collected.length === 0) return [];
+
+  const deduped = parseList(JSON.stringify(collected));
+  if (deduped.length > 0) {
+    try {
+      localStorage.setItem(canonicalKey, JSON.stringify(deduped));
+    } catch {
+      // ignore storage write error
+    }
+  }
+  return deduped;
+}
+
+export function loadRecent(userOrId, explicitOrgId = "") {
+  const canonicalKey = getRecentKey(userOrId, explicitOrgId);
+  if (!canonicalKey) return [];
+  const { uid } = resolveUserIdAndOrg(userOrId, explicitOrgId);
   try {
+    const raw = localStorage.getItem(canonicalKey);
+    if (raw) {
+      const list = parseList(raw);
+      if (list.length > 0) return list;
+    }
+    return migrateLegacyEntries(canonicalKey, uid);
+  } catch {
+    return [];
+  }
+}
+
+export function touchRecent(
+  userOrId,
+  { type, id, name = "", avatar = "", orgId = "" } = {}
+) {
+  const canonicalKey = getRecentKey(userOrId, orgId);
+  const cleanId = normalizeRecentId(id);
+  const cleanType = String(type || "").trim();
+  if (!canonicalKey || !cleanType || !cleanId) return;
+
+  try {
+    const key = `${cleanType}:${cleanId}`;
     const now = Date.now();
-    const cleanType = String(type);
-    const cleanName = String(name || "").trim();
-    const nameKey = normalizeNameKey(cleanType, cleanName);
-
-    const prevList = loadRecent(userId);
-    const prevEntry = prevList.find((item) => {
-      if (item.type !== cleanType) return false;
-      if (item.id === cleanId) return true;
-      return Boolean(nameKey && normalizeNameKey(item.type, item.name) === nameKey);
-    });
-
-    const existing = prevList.filter((item) => {
-      if (item.type !== cleanType) return true;
-      if (item.id === cleanId) return false;
-      if (nameKey && normalizeNameKey(item.type, item.name) === nameKey) return false;
-      return true;
-    });
-
+    const prev = loadRecent(userOrId, orgId);
+    const existing = prev.find(
+      (item) => item.key === key || (item.type === cleanType && item.id === cleanId)
+    );
+    const filtered = prev.filter(
+      (item) => item.key !== key && !(item.type === cleanType && item.id === cleanId)
+    );
     const updated = [
       {
+        key,
         type: cleanType,
         id: cleanId,
         ts: now,
-        name: cleanName || prevEntry?.name || "",
-        avatar: avatar || prevEntry?.avatar || "",
+        name: String(name || "").trim() || existing?.name || "",
+        avatar: String(avatar || "") || existing?.avatar || "",
       },
-      ...existing,
-    ].slice(0, RECENT_MAX);
+      ...filtered,
+    ].slice(0, RECENT_LIMIT);
 
-    localStorage.setItem(getStorageKey(userId), JSON.stringify(updated));
+    localStorage.setItem(canonicalKey, JSON.stringify(updated));
     if (typeof window !== "undefined") {
       window.dispatchEvent(new Event("rq-recent-changed"));
     }
-  } catch (e) {
+  } catch {
     // Ignore storage errors
   }
 }

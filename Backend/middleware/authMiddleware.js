@@ -45,6 +45,19 @@ const verifyToken = async (req, res, next) => {
 
 const requireChatAdmin = centralAuth.requireAppRole("admin", "super_admin");
 
+const requireSuperAdmin = (req, res, next) => {
+  if (!req.identity) {
+    return res.status(401).json({ status: false, msg: "Unauthorized" });
+  }
+  if (req.identity.globalRole !== "super_admin") {
+    return res.status(403).json({
+      status: false,
+      msg: "Forbidden: SuperAdmin access required",
+    });
+  }
+  return next();
+};
+
 const requirePermission = (...requiredPerms) => {
   return (req, res, next) => {
     if (!req.identity) {
@@ -69,4 +82,4 @@ const requirePermission = (...requiredPerms) => {
   };
 };
 
-module.exports = { verifyToken, requireChatAdmin, requirePermission };
+module.exports = { verifyToken, requireChatAdmin, requireSuperAdmin, requirePermission };

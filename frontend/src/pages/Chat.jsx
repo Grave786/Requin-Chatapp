@@ -1025,9 +1025,17 @@ function Chat() {
       setMobileSidebarOpen(false);
       if (chat?._id) {
         markConversationRead(chat._id);
+        if (userDetails?._id) {
+          touchRecent(userDetails, {
+            type: chat.isGroupChat ? "group" : chat.isChannel ? "channel" : "dm",
+            id: chat._id,
+            name: chat.isGroupChat ? chat.chatName : chat.isChannel ? chat.name : chat.username,
+            avatar: chat.profilePicture || "",
+          });
+        }
       }
     },
-    [markConversationRead]
+    [markConversationRead, userDetails]
   );
 
   const handleChangeChannel = useCallback(
@@ -1038,9 +1046,16 @@ function Chat() {
       setMobileSidebarOpen(false);
       if (channel?._id) {
         markConversationRead(channel._id);
+        if (userDetails?._id) {
+          touchRecent(userDetails, {
+            type: "channel",
+            id: channel._id,
+            name: channel.name || "",
+          });
+        }
       }
     },
-    [markConversationRead]
+    [markConversationRead, userDetails]
   );
 
   const openConversationFromReference = useCallback(
@@ -1295,15 +1310,17 @@ function Chat() {
           notif.type === "group_voice_call" ||
           notif.type === "group_video_call"
             ? "group"
+            : notif.type === "channel"
+            ? "channel"
             : notif.type === "dm" || notif.type === "voice_call" || notif.type === "video_call"
             ? "dm"
             : null;
         if (recentType) {
-          touchRecent(userDetails._id, {
+          touchRecent(userDetails, {
             type: recentType,
             id: notif.conversationId,
             name:
-              recentType === "group"
+              recentType === "group" || recentType === "channel"
                 ? notif.conversationName || ""
                 : notif.senderName || "",
             avatar: recentType === "dm" ? notif.senderAvatar || "" : "",
@@ -1521,14 +1538,18 @@ function Chat() {
             </div>
           )}
           <RecentSection
+            userDetails={userDetails}
             userId={userDetails?._id}
+            orgId={userDetails?.orgId || ""}
             contacts={contacts}
+            contactsLoading={contactsLoading}
             groupChats={groupChats}
+            channels={channels}
             notifications={notifications}
             onlineUsers={onlineUsers}
             currentChat={currentChat}
             changeChat={handleChatChange}
-            refreshKey={refreshKey}
+            changeChannel={handleChangeChannel}
           />
           <Channels
             channels={channels}

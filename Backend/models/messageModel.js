@@ -1,5 +1,31 @@
 const mongoose = require("mongoose");
 
+const ReplyToSchema = new mongoose.Schema(
+  {
+    messageId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Messages",
+      default: null,
+    },
+    senderId: { type: String, default: "" },
+    senderName: { type: String, default: "" },
+    snippet: { type: String, default: "" },
+    type: { type: String, default: "text" },
+    thumbnailUrl: { type: String, default: "" },
+  },
+  { _id: false }
+);
+
+const ReactionSchema = new mongoose.Schema(
+  {
+    emoji: { type: String, required: true },
+    userId: { type: String, required: true },
+    userName: { type: String, default: "" },
+    reactedAt: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
+
 const MessageSchema = mongoose.Schema(
   {
     message: {
@@ -73,6 +99,14 @@ const MessageSchema = mongoose.Schema(
     editedAt: {
       type: Date,
       default: null,
+    },
+    replyTo: {
+      type: ReplyToSchema,
+      default: null,
+    },
+    reactions: {
+      type: [ReactionSchema],
+      default: [],
     },
     
   },
