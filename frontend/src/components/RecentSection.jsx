@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from "react";
-import { Users, Hash } from "lucide-react";
+import { Users, Hash, MoreHorizontal } from "lucide-react";
 import { UnreadNotificationFunc } from "../utilis/UnreadNotification";
 import {
   RECENT_LIMIT,
@@ -23,6 +23,7 @@ export default function RecentSection({
   currentChat,
   changeChat,
   changeChannel,
+  onClearChatRequest,
 }) {
   const [localTick, setLocalTick] = useState(0);
   const userObj = userDetails || userId;
@@ -72,6 +73,10 @@ export default function RecentSection({
       for (const candidate of [c._id, c.id, c.hrmsId, c.employeeId, c.userId]) {
         const s = candidate !== undefined && candidate !== null ? String(candidate).trim() : "";
         if (s && !dmById.has(s)) dmById.set(s, c);
+      }
+      if (c.username) {
+        const unameLower = String(c.username).trim().toLowerCase();
+        if (unameLower && !dmById.has(unameLower)) dmById.set(unameLower, c);
       }
     }
     const grpById = new Map(
@@ -169,6 +174,27 @@ export default function RecentSection({
                       </span>
                     ) : null
                   }
+                  menuSlot={
+                    onClearChatRequest && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onClearChatRequest("group", item);
+                        }}
+                        title="Clear chat"
+                        aria-label="Clear chat"
+                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-rq-muted hover:text-rq-text hover:bg-rq-elevated transition"
+                      >
+                        <MoreHorizontal size={14} />
+                      </button>
+                    )
+                  }
+                  onContextMenu={(e) => {
+                    if (!onClearChatRequest) return;
+                    e.preventDefault();
+                    onClearChatRequest("group", item);
+                  }}
                   active={isActive}
                   onClick={() => changeChat?.(item)}
                 />
@@ -189,6 +215,27 @@ export default function RecentSection({
                       </span>
                     ) : null
                   }
+                  menuSlot={
+                    onClearChatRequest && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onClearChatRequest("channel", item);
+                        }}
+                        title="Clear chat"
+                        aria-label="Clear chat"
+                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-rq-muted hover:text-rq-text hover:bg-rq-elevated transition"
+                      >
+                        <MoreHorizontal size={14} />
+                      </button>
+                    )
+                  }
+                  onContextMenu={(e) => {
+                    if (!onClearChatRequest) return;
+                    e.preventDefault();
+                    onClearChatRequest("channel", item);
+                  }}
                   active={isActive}
                   onClick={() => (changeChannel ? changeChannel(item) : changeChat?.(item))}
                 />
@@ -204,7 +251,6 @@ export default function RecentSection({
             );
             const isTyping = Object.keys(typingByConv[`dm:${item._id}`] || {}).length > 0;
             const presenceMeta = getPresenceMeta(item?.presence);
-            const customText = formatCustomStatusText(item);
 
             return (
               <SidebarItem
@@ -224,19 +270,30 @@ export default function RecentSection({
                     <span className="text-[11px] font-medium text-rq-accent animate-pulse truncate max-w-[80px] min-w-0">
                       typing...
                     </span>
-                  ) : !unreadCount && customText ? (
-                    <span
-                      className={`text-[11px] truncate max-w-[80px] min-w-0 ${
-                        isActive
-                          ? "text-[var(--rq-active-muted)] font-medium"
-                          : "text-rq-muted"
-                      }`}
-                    >
-                      {customText}
-                    </span>
                   ) : null
                 }
                 badge={unreadCount}
+                menuSlot={
+                  onClearChatRequest && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onClearChatRequest("dm", item);
+                      }}
+                      title="Clear chat"
+                      aria-label="Clear chat"
+                      className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-rq-muted hover:text-rq-text hover:bg-rq-elevated transition"
+                    >
+                      <MoreHorizontal size={14} />
+                    </button>
+                  )
+                }
+                onContextMenu={(e) => {
+                  if (!onClearChatRequest) return;
+                  e.preventDefault();
+                  onClearChatRequest("dm", item);
+                }}
                 active={isActive}
                 onClick={() => changeChat?.(item)}
               />

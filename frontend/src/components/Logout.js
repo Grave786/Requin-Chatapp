@@ -25,7 +25,7 @@ function Logout() {
       clearAuthSession();
       setIsLoggingOut(false);
       setConfirmOpen(false);
-      navigate("/login");
+      navigate("/login", { replace: true });
     }
   };
 
@@ -42,7 +42,7 @@ function Logout() {
       <ConfirmDialog
         open={confirmOpen}
         title="Log out?"
-        message="You will be signed out of Requin Chat on this device."
+        message="Log out? You will need to sign in again."
         confirmLabel="Log out"
         tone="danger"
         loading={isLoggingOut}

@@ -95,6 +95,8 @@ const ChatHistory = ({ embedded = false }) => {
   const scrollModeRef = useRef("initial");
   const scrollSnapshotRef = useRef(null);
   const olderInFlightRef = useRef(false);
+  const convoCacheRef = useRef(new Map());
+  const forceRefreshRef = useRef(false);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -178,6 +180,22 @@ const ChatHistory = ({ embedded = false }) => {
       setMsgError("");
       return;
     }
+
+    const cacheKey = `${selectedConvo.type}:${selectedConvo.id}`;
+    const shouldForce = forceRefreshRef.current;
+    forceRefreshRef.current = false;
+
+    if (!shouldForce && convoCacheRef.current.has(cacheKey)) {
+      const cached = convoCacheRef.current.get(cacheKey);
+      setMsgError("");
+      setMsgLoading(false);
+      scrollModeRef.current = "initial";
+      setMessages(cached.items);
+      setHasMoreMsgs(cached.hasMore);
+      setNextCursor(cached.nextCursor);
+      return;
+    }
+
     if (msgAbortRef.current) msgAbortRef.current.abort();
     const controller = new AbortController();
     msgAbortRef.current = controller;
@@ -188,6 +206,7 @@ const ChatHistory = ({ embedded = false }) => {
     fetchConversationMessages({ convo: selectedConvo, signal: controller.signal })
       .then((res) => {
         if (!res || controller.signal.aborted) return;
+        convoCacheRef.current.set(cacheKey, res);
         setMessages(res.items);
         setHasMoreMsgs(res.hasMore);
         setNextCursor(res.nextCursor);
@@ -232,10 +251,17 @@ const ChatHistory = ({ embedded = false }) => {
         before: beforeCursor,
       });
       if (res) {
+        const cacheKey = `${selectedConvo.type}:${selectedConvo.id}`;
         setMessages((prev) => {
           const seen = new Set(prev.map((m) => String(m.id)));
           const older = res.items.filter((m) => !seen.has(String(m.id)));
-          return [...older, ...prev];
+          const merged = [...older, ...prev];
+          convoCacheRef.current.set(cacheKey, {
+            items: merged,
+            hasMore: res.hasMore,
+            nextCursor: res.nextCursor,
+          });
+          return merged;
         });
         setHasMoreMsgs(res.hasMore);
         setNextCursor(res.nextCursor);
@@ -468,7 +494,11 @@ const ChatHistory = ({ embedded = false }) => {
                   <IconButton
                     icon={RefreshCw}
                     label="Refresh messages"
-                    onClick={() => setMsgRetry((n) => n + 1)}
+                    onClick={() => {
+                      if (!selectedConvo) return;
+                      forceRefreshRef.current = true;
+                      setMsgRetry((n) => n + 1);
+                    }}
                     disabled={msgLoading}
                     className={msgLoading ? "animate-spin text-rq-accent" : ""}
                   />
@@ -484,6 +514,12 @@ const ChatHistory = ({ embedded = false }) => {
                   <div className="flex items-center justify-center gap-2 py-2 text-xs text-rq-muted">
                     <Spinner size={14} />
                     <span>Loading older messages...</span>
+                  </div>
+                )}
+
+                {!hasMoreMsgs && !msgLoading && messages.length > 0 && (
+                  <div className="py-2 text-center text-[11px] text-rq-muted">
+                    Beginning of conversation
                   </div>
                 )}
 

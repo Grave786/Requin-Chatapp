@@ -8,6 +8,8 @@ export function SidebarItem({
   active = false,
   badge,
   onClick,
+  onContextMenu,
+  menuSlot,
   trailing,
 }) {
   const handleKeyDown = (e) => {
@@ -22,8 +24,10 @@ export function SidebarItem({
       role="button"
       tabIndex={0}
       onClick={onClick}
+      onContextMenu={onContextMenu}
       onKeyDown={handleKeyDown}
-      className={`h-9 px-3 rounded-lg flex items-center gap-3 cursor-pointer transition duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rq-accent ${
+      title={typeof label === "string" ? label : undefined}
+      className={`group relative h-9 px-3 rounded-lg flex items-center gap-3 cursor-pointer transition duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rq-accent ${
         active
           ? "bg-[var(--rq-active-bg)] text-[var(--rq-active-text)] border-l-[3px] border-rq-accent pl-[9px] font-medium"
           : "text-rq-muted hover:bg-rq-hover hover:text-rq-text"
@@ -34,9 +38,19 @@ export function SidebarItem({
       ) : Icon ? (
         <Icon size={16} className="shrink-0" />
       ) : null}
-      <span className="flex-1 truncate text-sm">{label}</span>
+      <span
+        title={typeof label === "string" ? label : undefined}
+        className="flex-1 min-w-0 truncate text-sm"
+      >
+        {label}
+      </span>
       {trailing && <span className="shrink-0">{trailing}</span>}
       {badge ? <Badge count={badge} /> : null}
+      {menuSlot && (
+        <span className="hidden group-hover:inline-flex group-focus-within:inline-flex shrink-0">
+          {menuSlot}
+        </span>
+      )}
     </div>
   );
 }

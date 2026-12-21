@@ -21,6 +21,7 @@ import {
   messageReactRoute,
   deleteMessageRoute,
   bulkDeleteMessagesRoute,
+  clearChatRoute,
 } from "../utilis/APIRoutes";
 import { getPresenceMeta, formatCustomStatusText } from "../utilis/userStatus";
 import { toast } from "react-toastify";
@@ -28,7 +29,7 @@ import VoiceCall from "./VoiceCall";
 import VideoCall from "./VideoCall";
 import { IoMdNotifications } from "react-icons/io";
 import { BsFillFilePdfFill } from "react-icons/bs";
-import { Users, Hash, Info, MessageSquare, Menu, RefreshCw, ArrowDown, Search } from "lucide-react";
+import { Users, Hash, Info, MessageSquare, Menu, RefreshCw, ArrowDown, Search, MoreVertical, Eraser } from "lucide-react";
 import { Avatar, IconButton, EmptyState, Skeleton } from "./ui";
 import { MessageRow } from "./chat/MessageRow";
 import { DateDivider } from "./chat/DateDivider";
@@ -36,6 +37,8 @@ import { DeleteMessageDialog } from "./chat/DeleteMessageDialog";
 import { TypingIndicator } from "./chat/TypingIndicator";
 import { ChatSearchBar } from "./chat/ChatSearchBar";
 import { SelectionBar } from "./chat/SelectionBar";
+import { FileSendDialog } from "./chat/FileSendDialog";
+import { ClearChatDialog } from "./chat/ClearChatDialog";
 import { touchRecent } from "../utilis/recentChats";
 
 const ThreadPanel = lazyWithRetry(() => import("./chat/ThreadPanel"));
@@ -133,7 +136,7 @@ function mergeUniqueMessages(existing, incoming, { prepend = false } = {}) {
   return result;
 }
 
-function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUsers, typingUsers = [], onOpenSidebar, socketStatus = "connected", socketReconnectKey = 0, onStartVoiceCall, onStartVideoCall, isCallCoveringChat = false, savedMessageIds, onToggleSave, initialThreadParentId = null, onClearInitialThread, jumpToMessageId = null, onClearJumpToMessage }) {
+function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUsers, typingUsers = [], onOpenSidebar, socketStatus = "connected", socketReconnectKey = 0, onStartVoiceCall, onStartVideoCall, isCallCoveringChat = false, savedMessageIds, onToggleSave, initialThreadParentId = null, onClearInitialThread, jumpToMessageId = null, onClearJumpToMessage, onChatCleared }) {
   const [messages, setMessages] = useState([]);
   const [arrivalMessage, setArrivalMessage] = useState(null);
   const [OpenContactDetails, setOpenContactDetails] = useState(false);
@@ -156,6 +159,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
   const [activeThreadParent, setActiveThreadParent] = useState(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState(null);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+  const [hasNewIncoming, setHasNewIncoming] = useState(false);
   const [replyingTo, setReplyingTo] = useState(null);
   const [activePopoverId, setActivePopoverId] = useState(null);
   const [deleteTarget, setDeleteTarget] = useState(null);
@@ -164,7 +168,14 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
   const [isBulkDeleteOpen, setIsBulkDeleteOpen] = useState(false);
   const [isDeletingMsg, setIsDeletingMsg] = useState(false);
   const [deleteWindowMs, setDeleteWindowMs] = useState(48 * 60 * 60 * 1000);
+  const [pendingUploadFiles, setPendingUploadFiles] = useState([]);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [isHeaderMenuOpen, setIsHeaderMenuOpen] = useState(false);
+  const [isClearDialogOpen, setIsClearDialogOpen] = useState(false);
+  const [isClearingChat, setIsClearingChat] = useState(false);
   const lastSelectedIdRef = useRef(null);
+  const dragCounterRef = useRef(0);
+  const headerMenuRef = useRef(null);
 
   const messagesContainerRef = useRef(null);
   const topSentinelRef = useRef(null);
@@ -178,6 +189,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
   const newerInFlightRef = useRef(false);
   const refreshInFlightRef = useRef(false);
   const pendingStatusUpdatesRef = useRef(new Map());
+  const convoCacheRef = useRef(new Map());
 
   const toastOptions = {
     position: "top-right",
@@ -320,12 +332,56 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
     setSelectMode(false);
     setSelectedIds(new Set());
     setIsBulkDeleteOpen(false);
+    setHasNewIncoming(false);
     lastSelectedIdRef.current = null;
+
+    const convType = currentChat.isGroupChat
+      ? "group"
+      : currentChat.isChannel
+      ? "channel"
+      : "dm";
+    const cacheKey = `${convType}:${currentChat._id}`;
+    const cached = convoCacheRef.current.get(cacheKey);
+
+    if (cached && Array.isArray(cached.items) && cached.items.length > 0) {
+      scrollModeRef.current = "initial";
+      setMessages(cached.items);
+      setHasMore(cached.hasMore);
+      setNextCursor(cached.nextCursor);
+      setHasMoreNewer(false);
+      setNewerCursor(null);
+      setIsInitialLoading(false);
+
+      fetchMessagesPage({ mode: "refresh", signal: controller.signal })
+        .then((res) => {
+          if (!res || controller.signal.aborted) return;
+          setMessages((prev) => {
+            const merged = mergeUniqueMessages(prev, res.items, { prepend: false });
+            convoCacheRef.current.set(cacheKey, {
+              items: merged,
+              hasMore: cached.hasMore,
+              nextCursor: cached.nextCursor,
+            });
+            return merged;
+          });
+        })
+        .catch(() => {});
+
+      return () => {
+        controller.abort();
+      };
+    }
+
     scrollModeRef.current = "initial";
 
     fetchMessagesPage({ mode: "initial", signal: controller.signal })
       .then((res) => {
         if (!res || controller.signal.aborted) return;
+        convoCacheRef.current.set(cacheKey, {
+          items: res.items,
+          hasMore: res.hasMore,
+          nextCursor: res.nextCursor,
+        });
         setMessages(res.items);
         setHasMore(res.hasMore);
         setNextCursor(res.nextCursor);
@@ -483,6 +539,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       bottomRef.current?.scrollIntoView({ behavior: "smooth" });
     }
     setShowJumpToLatest(false);
+    setHasNewIncoming(false);
   }, [hasMoreNewer, fetchMessagesPage]);
 
   useEffect(() => {
@@ -531,6 +588,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
         if (!el) return;
         const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
         setShowJumpToLatest(dist > 300);
+        if (dist <= 120) setHasNewIncoming(false);
       });
     }
 
@@ -823,7 +881,8 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
   };
 
   // sending file function
-  const handleSendFile = async (sendfile, date) => {
+  const handleSendFile = async (sendfile, opts = {}) => {
+    const { onProgress, signal, rethrowOnError = false } = opts || {};
     setIsUploadingFile(true);
     const formData = new FormData();
     formData.append("files", sendfile);
@@ -840,14 +899,23 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
 
     try {
       let response;
+      const axiosConfig = {
+        signal,
+        onUploadProgress: (evt) => {
+          if (evt.total && onProgress) {
+            onProgress(Math.round((evt.loaded * 100) / evt.total));
+          }
+        },
+      };
 
       if (currentChat.isGroupChat) {
         response = await axios.post(
           `${sendGroupFileRoute}/getFiles`,
-          formData
+          formData,
+          axiosConfig
         );
       } else {
-        response = await axios.post(sendFileRoute, formData);
+        response = await axios.post(sendFileRoute, formData, axiosConfig);
       }
 
       const Url = response.data?.data?.message?.text;
@@ -902,13 +970,15 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       }
     } catch (error) {
       console.error("handleSendFile failed", error?.response?.status, error?.response?.data || error.message);
+      if (rethrowOnError) throw error;
       toast.error("File could not be sent", { toastId: "send-file-error" });
     } finally {
       setIsUploadingFile(false);
     }
   };
 
-  const handleChannelFile = async (sendChannelFile, date) => {
+  const handleChannelFile = async (sendChannelFile, opts = {}) => {
+    const { onProgress, signal, rethrowOnError = false } = opts || {};
     setIsUploadingFile(true);
     const formData = new FormData();
     formData.append("files", sendChannelFile);
@@ -917,7 +987,14 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
 
     formData.append("channelId", currentChat._id);
     try {
-      const response = await axios.post(`${sendChannelFileRoute}/get-channel-files`, formData);
+      const response = await axios.post(`${sendChannelFileRoute}/get-channel-files`, formData, {
+        signal,
+        onUploadProgress: (evt) => {
+          if (evt.total && onProgress) {
+            onProgress(Math.round((evt.loaded * 100) / evt.total));
+          }
+        },
+      });
       const Url = response.data?.data?.message?.text;
       if (!Url) {
         throw new Error("Channel file URL missing in server response");
@@ -931,6 +1008,13 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
         date: new Date(),
       });
       if (response.status === 200) {
+        try {
+          touchRecent(userDetails, {
+            type: "channel",
+            id: currentChat?._id,
+            name: currentChat?.name || "",
+          });
+        } catch (e) {}
         scrollModeRef.current = "append";
         setMessages((prevMessages) =>
           mergeUniqueMessages(prevMessages, [
@@ -940,6 +1024,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       }
     } catch (error) {
       console.error("handleChannelFile failed", error?.response?.status, error?.response?.data || error.message);
+      if (rethrowOnError) throw error;
       toast.error("File could not be sent", { toastId: "send-file-error" });
     } finally {
       setIsUploadingFile(false);
@@ -1326,12 +1411,38 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       );
     };
 
+    const handleChatCleared = ({ conversationType, conversationId }) => {
+      if (!currentChat?._id) return;
+      const curType = currentChat.isGroupChat
+        ? "group"
+        : currentChat.isChannel
+        ? "channel"
+        : "dm";
+      if (
+        curType === conversationType &&
+        String(currentChat._id) === String(conversationId)
+      ) {
+        convoCacheRef.current.delete(`${curType}:${String(currentChat._id)}`);
+        scrollModeRef.current = "none";
+        setMessages([]);
+        setHasMore(false);
+        setHasMoreNewer(false);
+        setNextCursor(null);
+        setNewerCursor(null);
+        setActiveThreadParent(null);
+        setSelectMode(false);
+        setSelectedIds(new Set());
+        onChatCleared?.(conversationType, conversationId);
+      }
+    };
+
     socket.current?.on("messages:status", handleMessagesStatus);
     socket.current?.on("messages:call-updated", handleCallUpdated);
     socket.current?.on("thread-reply-count-updated", handleThreadCountUpdated);
     socket.current?.on("message-reaction-updated", handleReactionUpdated);
     socket.current?.on("message-deleted", handleMessageDeleted);
     socket.current?.on("messages-deleted", handleMessagesDeleted);
+    socket.current?.on("chat-cleared", handleChatCleared);
 
     return () => {
       if (socket.current) {
@@ -1347,6 +1458,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
         socket.current.off("message-reaction-updated", handleReactionUpdated);
         socket.current.off("message-deleted", handleMessageDeleted);
         socket.current.off("messages-deleted", handleMessagesDeleted);
+        socket.current.off("chat-cleared", handleChatCleared);
       }
     };
   }, [socket, socketStatus, socketReconnectKey, currentChat, users, userDetails?._id]);
@@ -1733,7 +1845,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       setHighlightedMessageId(idStr);
       setTimeout(() => setHighlightedMessageId(null), 2400);
     } else {
-      toast.info("Original message not available in loaded history", {
+      toast.info("Message cleared or not available in loaded history", {
         toastId: "reply-original-missing",
       });
     }
@@ -2072,6 +2184,72 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
     }
   }, [socket, currentChat]);
 
+  useEffect(() => {
+    if (!currentChat?._id) return;
+    const onPaste = (e) => {
+      if (pendingUploadFiles.length > 0) return;
+      if (document.querySelector('[role="dialog"], [aria-modal="true"]')) return;
+      const pastedFiles = Array.from(e.clipboardData?.files || []);
+      if (pastedFiles.length === 0) return;
+      e.preventDefault();
+      setPendingUploadFiles(pastedFiles);
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [currentChat?._id, pendingUploadFiles.length]);
+
+  useEffect(() => {
+    if (!isHeaderMenuOpen) return;
+    const onOutside = (e) => {
+      if (headerMenuRef.current && !headerMenuRef.current.contains(e.target)) {
+        setIsHeaderMenuOpen(false);
+      }
+    };
+    const onKey = (e) => {
+      if (e.key === "Escape") setIsHeaderMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onOutside);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onOutside);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [isHeaderMenuOpen]);
+
+  const handleConfirmClearChat = useCallback(async () => {
+    if (!currentChat?._id || isClearingChat) return;
+    const conversationType = currentChat.isGroupChat
+      ? "group"
+      : currentChat.isChannel
+      ? "channel"
+      : "dm";
+    setIsClearingChat(true);
+    try {
+      await axios.post(clearChatRoute, {
+        conversationType,
+        conversationId: currentChat._id,
+      });
+      scrollModeRef.current = "none";
+      setMessages([]);
+      setHasMore(false);
+      setHasMoreNewer(false);
+      setNextCursor(null);
+      setNewerCursor(null);
+      setActiveThreadParent(null);
+      exitSelectMode();
+      setIsClearDialogOpen(false);
+      onChatCleared?.(conversationType, currentChat._id);
+      toast.success("Chat cleared", { toastId: "chat-cleared-ok" });
+    } catch (err) {
+      toast.error(
+        err?.response?.data?.msg || "Could not clear chat. Please try again.",
+        { toastId: "chat-cleared-error" }
+      );
+    } finally {
+      setIsClearingChat(false);
+    }
+  }, [currentChat, isClearingChat, exitSelectMode, onChatCleared]);
+
   const handleOpenDetails = () => {
     if (currentChat?.isGroupChat) {
       setOpenGroupDetails((prev) => !prev);
@@ -2084,7 +2262,37 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
     <>
       {currentChat && (
         <div className="flex flex-1 min-h-0 overflow-hidden bg-rq-panel">
-        <div className="relative flex flex-1 flex-col min-w-0 min-h-0 bg-rq-panel">
+        <div
+          onDragEnter={(e) => {
+            if (!e.dataTransfer?.types?.includes("Files")) return;
+            e.preventDefault();
+            dragCounterRef.current += 1;
+            setIsDraggingFiles(true);
+          }}
+          onDragOver={(e) => {
+            if (!e.dataTransfer?.types?.includes("Files")) return;
+            e.preventDefault();
+          }}
+          onDragLeave={() => {
+            dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+            if (dragCounterRef.current === 0) setIsDraggingFiles(false);
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            dragCounterRef.current = 0;
+            setIsDraggingFiles(false);
+            const dropped = Array.from(e.dataTransfer?.files || []);
+            if (dropped.length > 0) setPendingUploadFiles(dropped);
+          }}
+          className="relative flex flex-1 flex-col min-w-0 min-h-0 bg-rq-panel"
+        >
+          {isDraggingFiles && (
+            <div className="absolute inset-0 z-40 bg-rq-panel/90 border-2 border-dashed border-rq-accent flex items-center justify-center pointer-events-none">
+              <div className="rounded-2xl bg-rq-elevated border border-rq-line px-6 py-4 shadow-lg text-center">
+                <p className="text-sm font-semibold text-rq-accent">Drop files to send</p>
+              </div>
+            </div>
+          )}
           {selectMode ? (
             <SelectionBar
               selectedCount={selectedIds.size}
@@ -2195,6 +2403,28 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
                   onClick={handleOpenDetails}
                 />
               )}
+              <div ref={headerMenuRef} className="relative">
+                <IconButton
+                  icon={MoreVertical}
+                  label="Conversation menu"
+                  onClick={() => setIsHeaderMenuOpen((prev) => !prev)}
+                />
+                {isHeaderMenuOpen && (
+                  <div className="absolute right-0 top-full mt-1.5 z-30 w-44 rounded-xl border border-rq-line bg-rq-panel shadow-xl py-1 rq-fade-in">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsHeaderMenuOpen(false);
+                        setIsClearDialogOpen(true);
+                      }}
+                      className="w-full px-3 py-2 text-left text-xs font-medium text-red-500 hover:bg-rq-hover flex items-center gap-2 transition"
+                    >
+                      <Eraser size={14} />
+                      <span>Clear chat</span>
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
           )}
@@ -2439,15 +2669,18 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
           </div>
 
           <div className="relative shrink-0">
-            {(showJumpToLatest || hasMoreNewer) && (
+            {(showJumpToLatest || hasMoreNewer || hasNewIncoming) && (
               <button
                 type="button"
                 onClick={handleJumpToLatest}
-                aria-label="Jump to latest"
+                aria-label={hasNewIncoming ? "New messages" : "Jump to latest"}
                 style={{ color: "#fff" }}
-                className="absolute bottom-full left-1/2 -translate-x-1/2 mb-3 z-20 h-10 w-10 rounded-full bg-rq-accent text-white shadow-xl flex items-center justify-center rq-fade-in hover:opacity-90 transition"
+                className={`absolute bottom-full left-1/2 -translate-x-1/2 mb-3 z-20 rounded-full bg-rq-accent text-white shadow-xl flex items-center justify-center gap-1.5 rq-fade-in hover:opacity-90 transition ${
+                  hasNewIncoming ? "h-9 px-3.5 text-xs font-medium" : "h-10 w-10"
+                }`}
               >
-                <ArrowDown size={18} />
+                <ArrowDown size={16} />
+                {hasNewIncoming && <span>New messages</span>}
               </button>
             )}
 
@@ -2467,6 +2700,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
               onCancelReply={() => setReplyingTo(null)}
               onTypingStart={handleTypingStart}
               onTypingStop={handleTypingStop}
+              onFilesSelected={(files) => setPendingUploadFiles(files)}
             />
           </div>
         </div>
@@ -2547,6 +2781,36 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
           setDeleteTarget(null);
           setIsBulkDeleteOpen(false);
         }}
+      />
+
+      <ClearChatDialog
+        open={isClearDialogOpen}
+        loading={isClearingChat}
+        onConfirm={handleConfirmClearChat}
+        onClose={() => setIsClearDialogOpen(false)}
+      />
+
+      <FileSendDialog
+        open={pendingUploadFiles.length > 0}
+        files={pendingUploadFiles}
+        conversationName={
+          currentChat?.isGroupChat
+            ? currentChat.chatName
+            : currentChat?.isChannel
+            ? `#${currentChat.name}`
+            : currentChat?.username || "conversation"
+        }
+        onClose={() => setPendingUploadFiles([])}
+        onSendFile={(file, opts) =>
+          currentChat?.isChannel
+            ? handleChannelFile(file, { ...opts, rethrowOnError: true })
+            : handleSendFile(file, { ...opts, rethrowOnError: true })
+        }
+        onSendCaption={(captionText) =>
+          currentChat?.isChannel
+            ? handleChannelMsg(captionText)
+            : handleSendMsg(captionText)
+        }
       />
     </>
   );

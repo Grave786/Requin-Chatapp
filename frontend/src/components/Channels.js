@@ -1,12 +1,12 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
-import { Hash, Lock } from "lucide-react";
+import { Hash, Lock, MoreHorizontal } from "lucide-react";
 import axios from "axios";
 import { host } from "../utilis/APIRoutes";
 import { IoMdNotifications } from "react-icons/io";
 import CreateChannel from "./AddChannel";
 import { SidebarSection, SidebarItem, EmptyState, SidebarListSkeleton, ConfirmDialog } from "./ui";
 
-const Channels = ({ channels, currentChat, showChat, showChannel, setShowChat, setShowChannel, userDetails, changeChannel, socket, handleShowChannel, typingByConv = {}, refreshKey = 0, onChannelsLoaded }) => {
+const Channels = ({ channels, currentChat, showChat, showChannel, setShowChat, setShowChannel, userDetails, changeChannel, socket, handleShowChannel, typingByConv = {}, refreshKey = 0, onChannelsLoaded, onClearChatRequest }) => {
   const [channelChats, setChannelChats] = useState([]);
   const [joinChannels, setJoinChannels] = useState(new Set());
   const [currentSelectedChannel, setCurrentSelectedChannel] = useState(null);
@@ -221,6 +221,27 @@ const Channels = ({ channels, currentChat, showChat, showChannel, setShowChat, s
                   icon={channel.privacy === "private" ? Lock : Hash}
                   label={channel.name}
                   active={currentChat?._id === channel._id || index === currentSelectedChannel}
+                  menuSlot={
+                    onClearChatRequest && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onClearChatRequest("channel", channel);
+                        }}
+                        title="Clear chat"
+                        aria-label="Clear chat"
+                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-rq-muted hover:text-rq-text hover:bg-rq-elevated transition"
+                      >
+                        <MoreHorizontal size={14} />
+                      </button>
+                    )
+                  }
+                  onContextMenu={(e) => {
+                    if (!onClearChatRequest) return;
+                    e.preventDefault();
+                    onClearChatRequest("channel", channel);
+                  }}
                   trailing={
                     isTyping ? (
                       <span className="text-[11px] font-medium text-rq-accent animate-pulse truncate">

@@ -62,4 +62,5 @@ export const iceServersRoute = `${host}/api/calls/ice-servers`
 export const messageDownloadRoute = (messageId) => `${host}/api/messages/${messageId}/download`
 export const deleteMessageRoute = (messageId) => `${host}/api/messages/${messageId}`
 export const bulkDeleteMessagesRoute = `${host}/api/messages/bulk-delete`
+export const clearChatRoute = `${host}/api/chat/clear`
 export const searchMessagesRoute = `${host}/api/messages/search`

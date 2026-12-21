@@ -2,7 +2,9 @@ import React, { useState, useEffect } from "react";
 import { PresenceDot } from "./PresenceDot";
 
 function getInitials(name = "") {
-  const parts = String(name).trim().split(/\s+/).filter(Boolean);
+  const trimmed = String(name).trim();
+  if (!trimmed || trimmed.toLowerCase() === "unknown member") return "?";
+  const parts = trimmed.split(/\s+/).filter(Boolean);
   if (parts.length === 0) return "?";
   if (parts.length === 1) return parts[0][0].toUpperCase();
   return `${parts[0][0]}${parts[1][0]}`.toUpperCase();

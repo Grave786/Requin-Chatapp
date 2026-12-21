@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
-import { Users, MessageSquare } from "lucide-react";
+import { Users, MessageSquare, MoreHorizontal } from "lucide-react";
 import { allGroupRoute } from "../utilis/APIRoutes";
 import { UnreadNotificationFunc } from "../utilis/UnreadNotification";
 import { getPresenceMeta, formatCustomStatusText } from "../utilis/userStatus";
@@ -26,6 +26,7 @@ const Contacts = ({
   onLoadMoreContacts,
   refreshKey = 0,
   onGroupsLoaded,
+  onClearChatRequest,
 }) => {
   const [currentSelected, setCurrentSelected] = useState(null);
   const [currentSelectedGroup, setCurrentSelectedGroup] = useState(null);
@@ -183,6 +184,27 @@ const Contacts = ({
                     ) : null
                   }
                   active={currentChat?._id === group._id || index === currentSelectedGroup}
+                  menuSlot={
+                    onClearChatRequest && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onClearChatRequest("group", group);
+                        }}
+                        title="Clear chat"
+                        aria-label="Clear chat"
+                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-rq-muted hover:text-rq-text hover:bg-rq-elevated transition"
+                      >
+                        <MoreHorizontal size={14} />
+                      </button>
+                    )
+                  }
+                  onContextMenu={(e) => {
+                    if (!onClearChatRequest) return;
+                    e.preventDefault();
+                    onClearChatRequest("group", group);
+                  }}
                   onClick={() => {
                     setCurrentSelectedGroup(index);
                     handleChangeGroupChat(index, group);
@@ -235,7 +257,6 @@ const Contacts = ({
               );
               const isTyping = Object.keys(typingByConv[`dm:${contact._id}`] || {}).length > 0;
               const presenceMeta = getPresenceMeta(contact?.presence);
-              const customText = formatCustomStatusText(contact);
 
               return (
                 <SidebarItem
@@ -255,13 +276,30 @@ const Contacts = ({
                       <span className="text-[11px] font-medium text-rq-accent animate-pulse truncate max-w-[80px] min-w-0">
                         typing...
                       </span>
-                    ) : !thisUserNotifications?.length && customText ? (
-                      <span className="text-[11px] text-rq-muted truncate max-w-[88px]">
-                        {customText}
-                      </span>
                     ) : null
                   }
                   badge={thisUserNotifications?.length || 0}
+                  menuSlot={
+                    onClearChatRequest && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onClearChatRequest("dm", contact);
+                        }}
+                        title="Clear chat"
+                        aria-label="Clear chat"
+                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-rq-muted hover:text-rq-text hover:bg-rq-elevated transition"
+                      >
+                        <MoreHorizontal size={14} />
+                      </button>
+                    )
+                  }
+                  onContextMenu={(e) => {
+                    if (!onClearChatRequest) return;
+                    e.preventDefault();
+                    onClearChatRequest("dm", contact);
+                  }}
                   active={currentChat?._id === contact._id || index === currentSelected}
                   onClick={() => {
                     if (thisUserNotifications?.length !== 0) {

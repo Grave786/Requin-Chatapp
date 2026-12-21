@@ -4,12 +4,15 @@ const path = require("path");
 const Messages = require("../models/messageModel");
 const Chat = require("../models/chatModel");
 const Channel = require("../models/ChannelModel");
-const { authorizeMessageConversation } = require("../utils/conversationAuth");
+const {
+  authorizeMessageConversation,
+  getClearedAt,
+  getClearedAtMap,
+} = require("../utils/conversationAuth");
 const {
   findHrmsUserById,
-  findHrmsUsersByIds,
-  hydrateDocsWithHrmsUsers,
-  listAuthorizedChatUsers,
+  resolveSenders,
+  UNKNOWN_MEMBER_LABEL,
 } = require("../utils/hrmsIdentityResolver");
 const {
   buildNotificationPreview,
@@ -45,25 +48,30 @@ function uploadBufferToSpaces(buffer, originalName, folder = "") {
     .promise();
 }
 
-function projectThreadMessage(doc, identity, hrmsById = new Map(), hrmsByName = new Map()) {
+function projectThreadMessage(doc, identity, senderMap = new Map()) {
   const subjectId = String(identity?.subjectId || "");
   const usernameLower = String(identity?.username || "").trim().toLowerCase();
 
-  let senderObj = null;
+  let resolved = null;
   if (doc.sender && typeof doc.sender === "object" && doc.sender._id) {
-    senderObj = doc.sender;
+    resolved = {
+      id: String(doc.sender._id),
+      name: doc.sender.username || UNKNOWN_MEMBER_LABEL,
+      avatar: doc.sender.profilePicture || "",
+      role: doc.sender.roleName || doc.sender.designation || doc.sender.role || "",
+      resolved: doc.sender.username && doc.sender.username !== UNKNOWN_MEMBER_LABEL,
+    };
   } else {
     const rawSender = String(doc.sender || "").trim();
     const rawSenderName = String(doc.senderName || "").trim();
-    senderObj =
-      (rawSender && hrmsById.get(rawSender)) ||
-      (rawSender && hrmsByName.get(rawSender.toLowerCase())) ||
-      (rawSenderName && hrmsByName.get(rawSenderName.toLowerCase())) ||
+    resolved =
+      (rawSender && senderMap.get(rawSender)) ||
+      (rawSenderName && senderMap.get(rawSenderName)) ||
       null;
   }
 
   const fromSelf =
-    (senderObj?._id && String(senderObj._id) === subjectId) ||
+    (resolved?.id && String(resolved.id) === subjectId) ||
     String(doc.sender || "") === subjectId ||
     String(doc.sender || "").trim().toLowerCase() === usernameLower;
 
@@ -86,17 +94,16 @@ function projectThreadMessage(doc, identity, hrmsById = new Map(), hrmsByName = 
     lastReplyAt: doc.lastReplyAt || null,
     lastReplySenderName: doc.lastReplySenderName || "",
     fromSelf,
-    sender: senderObj
+    sender: resolved?.resolved
       ? {
-          id: senderObj._id,
-          username: senderObj.username,
-          profilePicture: senderObj.profilePicture || "",
-          email: senderObj.email || "",
-          role: senderObj.roleName || senderObj.designation || senderObj.role || "",
+          id: resolved.id || null,
+          username: resolved.name,
+          profilePicture: resolved.avatar || "",
+          role: resolved.role || "",
         }
       : {
           id: null,
-          username: "Former User",
+          username: UNKNOWN_MEMBER_LABEL,
           profilePicture: "",
           role: "",
         },
@@ -120,17 +127,30 @@ const getThreadReplies = async (req, res) => {
       return res.status(authz.status || 403).json({ status: false, msg: authz.msg });
     }
 
+    const subjectId = String(req.identity.subjectId);
+    const clearedAt = await getClearedAt(
+      subjectId,
+      authz.conversationType,
+      authz.conversationId
+    );
+    if (clearedAt && new Date(parentDoc.createdAt) <= clearedAt) {
+      return res.status(404).json({ status: false, msg: "Thread is no longer available" });
+    }
+
     const rawLimit = Math.max(1, Math.min(100, Number(req.query.limit) || 50));
     const rawBefore = req.query.before;
 
     const query = {
       parentMessageId: parentDoc._id,
-      "deletedFor.userId": { $ne: String(req.identity.subjectId) },
+      "deletedFor.userId": { $ne: subjectId },
     };
+    if (clearedAt) {
+      query.createdAt = { $gt: clearedAt };
+    }
     if (rawBefore) {
       const beforeDate = new Date(rawBefore);
       if (!isNaN(beforeDate.getTime())) {
-        query.createdAt = { $lt: beforeDate };
+        query.createdAt = { ...(query.createdAt || {}), $lt: beforeDate };
       }
     }
 
@@ -141,90 +161,39 @@ const getThreadReplies = async (req, res) => {
 
     const hasMore = docs.length > rawLimit;
     const ordered = docs.slice(0, rawLimit).reverse();
-
-    const subjectId = String(req.identity.subjectId);
     const allDocs = [parentDoc, ...ordered];
-    const senderObjectIds = [
-      ...new Set(
-        allDocs
-          .map((d) => (d.sender && mongoose.isValidObjectId(d.sender) ? String(d.sender) : null))
-          .filter(Boolean)
-      ),
-    ];
+    const senderKeys = [];
+    for (const d of allDocs) {
+      if (d.sender) senderKeys.push(String(d.sender));
+      if (d.senderName) senderKeys.push(String(d.senderName));
+    }
 
-    const {
-      getHrmsEmployeeModel,
-      getHrmsSuperAdminModel,
-      getHrmsRoleModel,
-    } = require("../Identity");
-    const Employee = getHrmsEmployeeModel();
-    const SuperAdmin = getHrmsSuperAdminModel();
-    const Role = getHrmsRoleModel();
-    const allowlist = {
-      _id: 1,
-      first_name: 1,
-      last_name: 1,
-      name: 1,
-      email: 1,
-      avatar: 1,
-      designation: 1,
-      role_id: 1,
-      role: 1,
-    };
-
-    const [actor, orgUsers, empById, saAll, rolesAll] = await Promise.all([
-      findHrmsUserById(subjectId),
-      listAuthorizedChatUsers({
-        excludeId: null,
-        orgId: req.identity.orgId || "",
-        isGlobalSuper: req.identity.globalRole === "super_admin",
-      }),
-      senderObjectIds.length > 0
-        ? Employee.find(
-            { _id: { $in: senderObjectIds.map((id) => new mongoose.Types.ObjectId(id)) } },
-            allowlist
-          ).lean()
-        : Promise.resolve([]),
-      SuperAdmin.find({}, allowlist).lean(),
-      Role.find({}, { _id: 1, role_name: 1 }).lean(),
-    ]);
-
-    const roleNameById = new Map(
-      (rolesAll || [])
-        .filter((r) => r?._id && r?.role_name)
-        .map((r) => [String(r._id), String(r.role_name)])
-    );
-    const hrmsById = new Map();
-    const hrmsByName = new Map();
-    const registerHrms = (u, isSuper = false) => {
-      if (!u) return;
-      const username =
-        u.username ||
-        u.name ||
-        `${u.first_name || ""} ${u.last_name || ""}`.trim() ||
-        (u.email ? String(u.email).split("@")[0] : "");
-      if (!username) return;
-      const entry = {
-        _id: u._id,
-        username,
-        profilePicture: u.profilePicture || u.avatar || "",
-        email: u.email || "",
-        roleName: isSuper
-          ? u.role || "Super Admin"
-          : (u.role_id ? roleNameById.get(String(u.role_id)) : "") ||
-            u.roleName ||
-            u.designation ||
-            "",
+    const actor = await findHrmsUserById(subjectId);
+    let dmParticipants = null;
+    if (authz.conversationType === "dm" && Array.isArray(parentDoc.users)) {
+      const dmResolved = await resolveSenders(parentDoc.users, { actorId: subjectId });
+      const actorNameLower = String(actor?.username || "").trim().toLowerCase();
+      const otherKey = parentDoc.users.find(
+        (u) => String(u || "").trim().toLowerCase() !== actorNameLower
+      );
+      dmParticipants = {
+        self: actor
+          ? {
+              id: String(actor._id),
+              name: actor.username,
+              avatar: actor.profilePicture || "",
+              role: actor.roleName || actor.designation || "",
+            }
+          : null,
+        peer: otherKey ? dmResolved.get(String(otherKey).trim()) || null : null,
       };
-      if (u._id) hrmsById.set(String(u._id), entry);
-      hrmsByName.set(username.trim().toLowerCase(), entry);
-      if (u.email) hrmsByName.set(String(u.email).trim().toLowerCase(), entry);
-    };
+    }
 
-    if (actor) registerHrms(actor, actor.subjectType === "SuperAdmin");
-    for (const u of orgUsers || []) registerHrms(u, u.subjectType === "SuperAdmin");
-    for (const emp of empById || []) registerHrms(emp, false);
-    for (const sa of saAll || []) registerHrms(sa, true);
+    const senderMap = await resolveSenders(senderKeys, {
+      conversationType: authz.conversationType,
+      actorId: subjectId,
+      dmParticipants,
+    });
 
     const identityWithName = {
       ...req.identity,
@@ -238,8 +207,8 @@ const getThreadReplies = async (req, res) => {
         id: authz.conversationId,
         name: authz.conversationName,
       },
-      parent: projectThreadMessage(parentDoc, identityWithName, hrmsById, hrmsByName),
-      replies: ordered.map((r) => projectThreadMessage(r, identityWithName, hrmsById, hrmsByName)),
+      parent: projectThreadMessage(parentDoc, identityWithName, senderMap),
+      replies: ordered.map((r) => projectThreadMessage(r, identityWithName, senderMap)),
       replyCount: Number(parentDoc.replyCount || 0),
       hasMore,
       nextCursor: ordered.length > 0 ? ordered[0].createdAt : null,
@@ -619,13 +588,23 @@ const listUserThreads = async (req, res) => {
     const hasMore = parents.length > limit;
     const sliced = parents.slice(0, limit);
 
-    const hydrated = await hydrateDocsWithHrmsUsers(sliced, ["sender"]);
+    const senderKeys = [];
+    for (const p of sliced) {
+      if (p.sender) senderKeys.push(String(p.sender));
+      if (p.senderName) senderKeys.push(String(p.senderName));
+    }
+    const [senderMap, clearedMap] = await Promise.all([
+      resolveSenders(senderKeys, { actorId: subjectId }),
+      getClearedAtMap(subjectId),
+    ]);
     const results = [];
 
-    for (const parent of hydrated) {
+    for (const parent of sliced) {
       let conversation = null;
       if (parent.chat) {
         const ch = chatMap.get(String(parent.chat));
+        const clearedAt = clearedMap.get(`group:${String(parent.chat)}`);
+        if (clearedAt && new Date(parent.createdAt) <= clearedAt) continue;
         conversation = {
           type: "group",
           id: String(parent.chat),
@@ -633,6 +612,8 @@ const listUserThreads = async (req, res) => {
         };
       } else if (parent.channels) {
         const ch = channelMap.get(String(parent.channels));
+        const clearedAt = clearedMap.get(`channel:${String(parent.channels)}`);
+        if (clearedAt && new Date(parent.createdAt) <= clearedAt) continue;
         if (!isGlobalSuper && orgId && ch?.createdBy) {
           const creator = await findHrmsUserById(ch.createdBy);
           if (creator?.orgId && creator.orgId !== String(orgId)) continue;
@@ -646,16 +627,25 @@ const listUserThreads = async (req, res) => {
         const otherUsername = (parent.users || []).find(
           (u) => String(u || "").trim().toLowerCase() !== username.toLowerCase()
         );
+        const peerResolved = otherUsername
+          ? (await resolveSenders([otherUsername], { actorId: subjectId })).get(
+              String(otherUsername).trim()
+            )
+          : null;
+        const dmClearedAt = peerResolved?.id
+          ? clearedMap.get(`dm:${String(peerResolved.id)}`)
+          : null;
+        if (dmClearedAt && new Date(parent.createdAt) <= dmClearedAt) continue;
         conversation = {
           type: "dm",
-          id: "",
+          id: peerResolved?.id || "",
           name: otherUsername || username,
           username: otherUsername || username,
         };
       }
 
       results.push({
-        parent: projectThreadMessage(parent, { ...req.identity, username }),
+        parent: projectThreadMessage(parent, { ...req.identity, username }, senderMap),
         conversation,
       });
     }

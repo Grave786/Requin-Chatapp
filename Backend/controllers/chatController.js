@@ -1,8 +1,12 @@
+const mongoose = require("mongoose");
 const Chat = require("../models/chatModel");
+const Channel = require("../models/ChannelModel");
 const DeletedChats = require("../models/DeleteChats");
+const Notification = require("../models/notificationModel");
 const {
   findHrmsUserById,
   findHrmsUsersByIds,
+  listAuthorizedChatUsers,
   hydrateDocsWithHrmsUsers,
   assertUsersInOrg,
 } = require("../utils/hrmsIdentityResolver");
@@ -503,6 +507,136 @@ const addMemberToGroup = async (req, res) => {
   }
 };
 
+const clearChatForUser = async (req, res) => {
+  try {
+    const userId = String(req.identity?.subjectId || "");
+    const conversationType = String(req.body?.conversationType || "")
+      .trim()
+      .toLowerCase();
+    const conversationId = String(req.body?.conversationId || "").trim();
+
+    if (!userId) {
+      return res.status(401).json({ status: false, msg: "Unauthorized" });
+    }
+    if (
+      !["dm", "group", "channel"].includes(conversationType) ||
+      !conversationId
+    ) {
+      return res.status(400).json({
+        status: false,
+        msg: "Valid conversationType and conversationId are required",
+      });
+    }
+
+    const orgId = req.identity?.orgId ? String(req.identity.orgId) : "";
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+    let canonicalId = conversationId;
+
+    if (conversationType === "group") {
+      if (!mongoose.isValidObjectId(conversationId)) {
+        return res.status(400).json({ status: false, msg: "Invalid group id" });
+      }
+      const chat = await Chat.findById(conversationId)
+        .select("isGroupChat users groupAdmin")
+        .lean();
+      if (!chat || !chat.isGroupChat) {
+        return res.status(404).json({ status: false, msg: "Group not found" });
+      }
+      const isMember = (chat.users || []).some(
+        (u) => String(u?.userId || "") === userId
+      );
+      if (!isMember) {
+        return res
+          .status(403)
+          .json({ status: false, msg: "Not a member of this group" });
+      }
+    } else if (conversationType === "channel") {
+      if (!mongoose.isValidObjectId(conversationId)) {
+        return res.status(400).json({ status: false, msg: "Invalid channel id" });
+      }
+      const channel = await Channel.findById(conversationId)
+        .select("isChannel participants privacy status createdBy")
+        .lean();
+      if (!channel || !channel.isChannel) {
+        return res.status(404).json({ status: false, msg: "Channel not found" });
+      }
+      const isParticipant = (channel.participants || []).some(
+        (p) => String(p?.user?._id || p?.user || p?.userId || "") === userId
+      );
+      const isApprovedPublic =
+        channel.privacy === "public" && channel.status === "approved";
+      if (!isParticipant && !isApprovedPublic && !isGlobalSuper) {
+        return res
+          .status(403)
+          .json({ status: false, msg: "Not a participant of this channel" });
+      }
+    } else {
+      const orgUsers = await listAuthorizedChatUsers({
+        excludeId: null,
+        orgId,
+        isGlobalSuper,
+      });
+      const peer = (orgUsers || []).find(
+        (u) =>
+          String(u?._id || "") === conversationId ||
+          String(u?.username || "").trim().toLowerCase() ===
+            conversationId.toLowerCase()
+      );
+      if (!peer?._id) {
+        return res.status(403).json({
+          status: false,
+          msg: "Forbidden: Conversation not accessible in your organization",
+        });
+      }
+      canonicalId = String(peer._id);
+    }
+
+    const clearedAt = new Date();
+    await DeletedChats.findOneAndUpdate(
+      { userId, conversationType, chatId: canonicalId },
+      {
+        $set: {
+          clearedAt,
+          deletedAt: clearedAt,
+          reason: "User cleared chat",
+        },
+      },
+      { upsert: true, new: true }
+    );
+
+    // Mark notifications for this conversation as read so unread badges reset cleanly
+    await Notification.updateMany(
+      {
+        recipientId: userId,
+        conversationId: canonicalId,
+        isRead: false,
+      },
+      { $set: { isRead: true, readAt: clearedAt } }
+    ).catch(() => {});
+
+    const io = req.app?.get("io");
+    if (io) {
+      io.to(`user:${userId}`).emit("chat-cleared", {
+        conversationType,
+        conversationId: canonicalId,
+        clearedAt,
+      });
+    }
+
+    return res.status(200).json({
+      status: true,
+      conversationType,
+      conversationId: canonicalId,
+      clearedAt,
+    });
+  } catch (error) {
+    console.error("clearChatForUser error:", error.message);
+    return res
+      .status(500)
+      .json({ status: false, msg: "Failed to clear chat" });
+  }
+};
+
 module.exports = {
   createGroup,
   removeParticipant,
@@ -510,5 +644,6 @@ module.exports = {
   removeGroup,
   rename,
   exitGroup,
-  addMemberToGroup
+  addMemberToGroup,
+  clearChatForUser,
 };

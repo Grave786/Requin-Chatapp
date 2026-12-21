@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import axios from "axios";
 import {
   X,
@@ -15,6 +15,7 @@ import { DownloadProgressButton, openInlineFile } from "../../utilis/downloadFil
 import ReadableBytes from "../../utilis/ReadableBytes";
 import { Avatar, IconButton, Spinner, AudioPlayer, EmptyState } from "../ui";
 import { DeleteMessageDialog } from "./DeleteMessageDialog";
+import { FileSendDialog, UPLOAD_ACCEPT_ATTR } from "./FileSendDialog";
 
 function formatTime(ts) {
   if (!ts) return "";
@@ -132,8 +133,14 @@ export default function ThreadPanel({
   const [editValue, setEditValue] = useState("");
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [pendingUploadFiles, setPendingUploadFiles] = useState([]);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
 
   const fileInputRef = useRef(null);
+  const replyTextareaRef = useRef(null);
+  const dragCounterRef = useRef(0);
+  const listRef = useRef(null);
+  const prependSnapshotRef = useRef(null);
   const bottomRef = useRef(null);
 
   const mergeReplies = useCallback((existing, incoming, prepend = false) => {
@@ -156,8 +163,14 @@ export default function ThreadPanel({
       setError("");
 
       try {
+        if (before && listRef.current) {
+          prependSnapshotRef.current = {
+            height: listRef.current.scrollHeight,
+            top: listRef.current.scrollTop,
+          };
+        }
         const res = await axios.get(`${threadsRoute}/${parentId}`, {
-          params: { limit: 50, ...(before ? { before } : {}) },
+          params: { limit: 30, ...(before ? { before } : {}) },
         });
         if (res.data?.status) {
           if (res.data.parent) setParent(res.data.parent);
@@ -186,6 +199,14 @@ export default function ThreadPanel({
   useEffect(() => {
     loadThread();
   }, [loadThread, socketReconnectKey]);
+
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (!el || !prependSnapshotRef.current) return;
+    el.scrollTop =
+      el.scrollHeight - prependSnapshotRef.current.height + prependSnapshotRef.current.top;
+    prependSnapshotRef.current = null;
+  }, [replies]);
 
   useEffect(() => {
     const sock = socket?.current;
@@ -295,6 +316,9 @@ export default function ThreadPanel({
           onParentUpdated?.(res.data.parentUpdate);
         }
         setReplyText("");
+        if (replyTextareaRef.current) {
+          replyTextareaRef.current.style.height = "auto";
+        }
         setSelectedFile(null);
         setTimeout(() => {
           bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -373,8 +397,74 @@ export default function ThreadPanel({
     (parent?.fromSelf ? userDetails?.profilePicture : currentChat?.profilePicture) ||
     "";
 
+  const sendThreadFileFromDialog = async (file, { onProgress, signal } = {}) => {
+    const formData = new FormData();
+    formData.append("files", file);
+    const res = await axios.post(`${threadsRoute}/${parentId}/reply`, formData, {
+      headers: { "Content-Type": "multipart/form-data" },
+      signal,
+      onUploadProgress: (evt) => {
+        if (evt.total && onProgress) {
+          onProgress(Math.round((evt.loaded * 100) / evt.total));
+        }
+      },
+    });
+    if (res.data?.status && res.data?.reply) {
+      setReplies((prev) => mergeReplies(prev, [res.data.reply], false));
+      if (res.data.parentUpdate) {
+        onParentUpdated?.(res.data.parentUpdate);
+      }
+      setTimeout(() => {
+        bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+      }, 50);
+    }
+  };
+
+  const sendThreadCaptionFromDialog = async (captionText) => {
+    const res = await axios.post(`${threadsRoute}/${parentId}/reply`, {
+      text: captionText,
+    });
+    if (res.data?.status && res.data?.reply) {
+      setReplies((prev) => mergeReplies(prev, [res.data.reply], false));
+      if (res.data.parentUpdate) {
+        onParentUpdated?.(res.data.parentUpdate);
+      }
+      setTimeout(() => {
+        bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+      }, 50);
+    }
+  };
+
   return (
-    <aside className="fixed inset-0 z-30 md:static md:w-[380px] lg:w-[420px] shrink-0 flex flex-col bg-rq-sidebar border-l border-rq-line h-full">
+    <aside
+      onDragEnter={(e) => {
+        if (!e.dataTransfer?.types?.includes("Files")) return;
+        e.preventDefault();
+        dragCounterRef.current += 1;
+        setIsDraggingFiles(true);
+      }}
+      onDragOver={(e) => {
+        if (!e.dataTransfer?.types?.includes("Files")) return;
+        e.preventDefault();
+      }}
+      onDragLeave={() => {
+        dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+        if (dragCounterRef.current === 0) setIsDraggingFiles(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        dragCounterRef.current = 0;
+        setIsDraggingFiles(false);
+        const dropped = Array.from(e.dataTransfer?.files || []);
+        if (dropped.length > 0) setPendingUploadFiles(dropped);
+      }}
+      className="relative fixed inset-0 z-30 md:static md:w-[380px] lg:w-[420px] shrink-0 flex flex-col bg-rq-sidebar border-l border-rq-line h-full"
+    >
+      {isDraggingFiles && (
+        <div className="absolute inset-0 z-40 bg-rq-panel/90 border-2 border-dashed border-rq-accent flex items-center justify-center pointer-events-none">
+          <p className="text-sm font-semibold text-rq-accent">Drop files to send</p>
+        </div>
+      )}
       <div className="h-16 px-4 flex items-center justify-between border-b border-rq-line bg-rq-panel shrink-0">
         <div className="min-w-0">
           <h3 className="text-sm font-semibold text-rq-text flex items-center gap-2">
@@ -392,7 +482,15 @@ export default function ThreadPanel({
         <IconButton icon={X} label="Close thread" onClick={onClose} />
       </div>
 
-      <div className="flex-1 min-h-0 overflow-y-auto rq-scroll px-4 py-3 space-y-3">
+      <div
+        ref={listRef}
+        onScroll={(e) => {
+          if (e.currentTarget.scrollTop < 120 && hasMore && !loadingMore && !loading) {
+            loadThread({ before: nextCursor, appendOlder: true });
+          }
+        }}
+        className="flex-1 min-h-0 overflow-y-auto rq-scroll px-4 py-3 space-y-3"
+      >
         {/* Parent Message */}
         <div className="rounded-xl border border-rq-line bg-rq-panel p-3">
           <div className="flex items-start gap-2.5">
@@ -557,14 +655,16 @@ export default function ThreadPanel({
             </button>
           </div>
         )}
-        <div className="flex items-center gap-2">
+        <div className="flex items-end gap-2">
           <input
             ref={fileInputRef}
             type="file"
+            multiple
+            accept={UPLOAD_ACCEPT_ATTR}
             className="hidden"
             onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) setSelectedFile(f);
+              const picked = Array.from(e.target.files || []);
+              if (picked.length > 0) setPendingUploadFiles(picked);
               e.target.value = "";
             }}
           />
@@ -574,24 +674,57 @@ export default function ThreadPanel({
             onClick={() => fileInputRef.current?.click()}
             disabled={sending}
           />
-          <input
-            type="text"
+          <textarea
+            ref={replyTextareaRef}
+            rows={1}
             value={replyText}
-            onChange={(e) => setReplyText(e.target.value)}
+            onChange={(e) => {
+              setReplyText(e.target.value);
+              const el = e.target;
+              el.style.height = "auto";
+              el.style.height = `${Math.min(el.scrollHeight, 176)}px`;
+            }}
+            onKeyDown={(e) => {
+              if (e.nativeEvent?.isComposing || e.keyCode === 229) return;
+              const isTouchDevice =
+                typeof window !== "undefined" &&
+                ("ontouchstart" in window || navigator.maxTouchPoints > 0);
+              if (e.key === "Enter" && !e.shiftKey && !isTouchDevice) {
+                e.preventDefault();
+                handleSendReply(e);
+              }
+            }}
+            onPaste={(e) => {
+              const pasted = Array.from(e.clipboardData?.files || []);
+              if (pasted.length > 0) {
+                e.preventDefault();
+                setPendingUploadFiles(pasted);
+              }
+            }}
             placeholder="Reply in thread..."
             disabled={sending}
-            className="h-10 flex-1 rounded-lg bg-rq-elevated border border-rq-line px-3 text-sm text-rq-text placeholder:text-rq-faint focus:border-rq-accent focus:outline-none"
+            style={{ maxHeight: "176px" }}
+            className="flex-1 rounded-lg bg-rq-elevated border border-rq-line px-3 py-2 text-sm text-rq-text placeholder:text-rq-faint resize-none overflow-y-auto rq-scroll focus:border-rq-accent focus:outline-none leading-relaxed"
           />
           <button
             type="submit"
-            disabled={sending || (!replyText.trim() && !selectedFile)}
-            className="h-10 w-10 rounded-lg bg-rq-accent text-white flex items-center justify-center disabled:opacity-50 transition"
+            disabled={sending || (!replyText.replace(/[\s\u200B\u200C\u200D\uFEFF]/g, "").length && !selectedFile)}
+            className="h-10 w-10 rounded-lg bg-rq-accent text-white flex items-center justify-center disabled:opacity-50 transition shrink-0"
             aria-label="Send reply"
           >
             {sending ? <Spinner size={16} /> : <Send size={16} />}
           </button>
         </div>
       </form>
+
+      <FileSendDialog
+        open={pendingUploadFiles.length > 0}
+        files={pendingUploadFiles}
+        conversationName="thread"
+        onClose={() => setPendingUploadFiles([])}
+        onSendFile={sendThreadFileFromDialog}
+        onSendCaption={sendThreadCaptionFromDialog}
+      />
 
       <DeleteMessageDialog
         open={Boolean(deleteTarget)}

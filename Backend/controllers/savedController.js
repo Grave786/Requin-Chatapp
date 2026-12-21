@@ -3,8 +3,8 @@ const SavedItem = require("../models/savedItemModel");
 const Messages = require("../models/messageModel");
 const { authorizeMessageConversation } = require("../utils/conversationAuth");
 const {
-  hydrateDocsWithHrmsUsers,
-  listAuthorizedChatUsers,
+  resolveSenders,
+  UNKNOWN_MEMBER_LABEL,
 } = require("../utils/hrmsIdentityResolver");
 
 function classifyMessageKind(text = "") {
@@ -55,18 +55,14 @@ const getSavedItems = async (req, res) => {
 
     const msgIds = allSaved.map((s) => s.messageId).filter(Boolean);
     const rawMsgs = await Messages.find({ _id: { $in: msgIds } }).lean();
-    const hydratedMsgs = await hydrateDocsWithHrmsUsers(rawMsgs, ["sender"]);
-    const msgMap = new Map(hydratedMsgs.map((m) => [String(m._id), m]));
+    const msgMap = new Map(rawMsgs.map((m) => [String(m._id), m]));
 
-    // Preload authorized DM users in org so DM sender names/avatars resolve cleanly
-    const orgUsers = await listAuthorizedChatUsers({
-      excludeId: null,
-      orgId: req.identity.orgId || "",
-      isGlobalSuper: req.identity.globalRole === "super_admin",
-    });
-    const usernameMap = new Map(
-      (orgUsers || []).map((u) => [String(u.username || "").trim().toLowerCase(), u])
-    );
+    const senderKeys = [];
+    for (const m of rawMsgs) {
+      if (m.sender) senderKeys.push(String(m.sender));
+      if (m.senderName) senderKeys.push(String(m.senderName));
+    }
+    const senderMap = await resolveSenders(senderKeys, { actorId: ownerId });
 
     const enriched = [];
     for (const saved of allSaved) {
@@ -79,7 +75,7 @@ const getSavedItems = async (req, res) => {
       );
       const unavailable = !msg || deletedForMe || deletedForEveryone;
 
-      let senderName = "Unknown";
+      let senderName = UNKNOWN_MEMBER_LABEL;
       let senderAvatar = "";
       let messageText = "";
       let messageDetails = null;
@@ -95,19 +91,30 @@ const getSavedItems = async (req, res) => {
         originalDate = msg.createdAt;
         parentMessageId = msg.parentMessageId ? String(msg.parentMessageId) : null;
 
-        if (msg.sender && typeof msg.sender === "object" && msg.sender.username) {
-          senderName = msg.sender.username;
-          senderAvatar = msg.sender.profilePicture || "";
+        const rawSender = String(msg.sender || "").trim();
+        const rawSenderName = String(msg.senderName || "").trim();
+        const liveResolved =
+          (rawSender && senderMap.get(rawSender)) ||
+          (rawSenderName && senderMap.get(rawSenderName)) ||
+          null;
+
+        if (liveResolved?.resolved) {
+          senderName = liveResolved.name;
+          senderAvatar = liveResolved.avatar || "";
+        } else if (saved.senderSnapshot?.name) {
+          senderName = saved.senderSnapshot.name;
+          senderAvatar = saved.senderSnapshot.avatar || "";
         } else {
-          const senderStr = String(msg.sender || msg.senderName || "");
-          const byUsername = usernameMap.get(senderStr.trim().toLowerCase());
-          senderName = byUsername?.username || msg.senderName || senderStr || "Unknown";
-          senderAvatar = byUsername?.profilePicture || "";
+          senderName = UNKNOWN_MEMBER_LABEL;
+          senderAvatar = "";
         }
 
         if (kind !== "text" && (!messageText || !messageText.startsWith("http"))) {
           attachmentUnavailable = true;
         }
+      } else if (saved.senderSnapshot?.name) {
+        senderName = saved.senderSnapshot.name;
+        senderAvatar = saved.senderSnapshot.avatar || "";
       }
 
       if (filter === "messages" && (unavailable || kind !== "text")) continue;
@@ -177,6 +184,17 @@ const saveMessage = async (req, res) => {
       return res.status(authz.status || 403).json({ status: false, msg: authz.msg });
     }
 
+    const rawSender = String(msg.sender || "").trim();
+    const rawSenderName = String(msg.senderName || "").trim();
+    const senderMap = await resolveSenders(
+      [rawSender, rawSenderName].filter(Boolean),
+      { actorId: ownerId }
+    );
+    const resolvedSender =
+      (rawSender && senderMap.get(rawSender)) ||
+      (rawSenderName && senderMap.get(rawSenderName)) ||
+      null;
+
     const saved = await SavedItem.findOneAndUpdate(
       { ownerId, messageId: msg._id },
       {
@@ -187,6 +205,10 @@ const saveMessage = async (req, res) => {
           conversationId: authz.conversationId,
           conversationType: authz.conversationType,
           conversationName: authz.conversationName || "",
+          senderId: resolvedSender?.id || rawSender,
+          senderSnapshot: resolvedSender?.resolved
+            ? { name: resolvedSender.name, avatar: resolvedSender.avatar || "" }
+            : null,
           savedAt: new Date(),
         },
       },

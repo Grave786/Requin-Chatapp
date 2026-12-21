@@ -11,6 +11,7 @@ const {
 const LOOKUP_TTL_MS = 10 * 60 * 1000;
 const USER_PROFILE_TTL_MS = 60 * 1000;
 const MAX_USER_CACHE_SIZE = 2000;
+const UNKNOWN_MEMBER_LABEL = "Unknown member";
 const HRMS_USER_PROJECTION = {
   _id: 1,
   first_name: 1,
@@ -358,10 +359,209 @@ async function listAuthorizedChatUsers({
 function legacyFallbackUser(id) {
   return {
     _id: id,
-    username: "Former User",
+    username: UNKNOWN_MEMBER_LABEL,
     email: "",
     profilePicture: "",
   };
+}
+
+function toSenderSummary(user, resolved = true) {
+  if (!user) {
+    return {
+      id: "",
+      name: UNKNOWN_MEMBER_LABEL,
+      avatar: "",
+      role: "",
+      resolved: false,
+    };
+  }
+  return {
+    id: user._id ? String(user._id) : String(user.id || ""),
+    name: user.username || user.name || UNKNOWN_MEMBER_LABEL,
+    avatar: user.profilePicture || user.avatar || "",
+    role: user.roleName || user.designation || user.role || "",
+    resolved,
+  };
+}
+
+/**
+ * Shared sender resolver across messages, threads, saved items, search, and admin history.
+ * Resolves ObjectId (_id), emp_id, email, and display name in ONE batched HRMS query,
+ * then falls back to context.memberList or DM peer inference before returning "Unknown member".
+ */
+async function resolveSenders(senderIds = [], context = {}) {
+  const rawList = [];
+  const seen = new Set();
+  for (const raw of senderIds || []) {
+    if (!raw) continue;
+    const key =
+      typeof raw === "object"
+        ? String(raw._id || raw.id || raw.userId || "").trim()
+        : String(raw).trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    rawList.push(key);
+  }
+
+  const resultMap = new Map();
+  if (rawList.length === 0) return resultMap;
+
+  const memberByKey = new Map();
+  for (const m of context.memberList || []) {
+    if (!m) continue;
+    const u = m.userId && typeof m.userId === "object" ? m.userId : m.user && typeof m.user === "object" ? m.user : m;
+    const summary = toSenderSummary(u, true);
+    if (!summary.name || summary.name === UNKNOWN_MEMBER_LABEL) continue;
+    for (const candidate of [u._id, u.id, u.employeeId, u.emp_id, u.userId, u.username, u.email]) {
+      const k = candidate ? String(candidate).trim() : "";
+      if (k) {
+        memberByKey.set(k, summary);
+        memberByKey.set(k.toLowerCase(), summary);
+      }
+    }
+  }
+
+  const uncached = [];
+  for (const key of rawList) {
+    const cached = getCachedProfile(key) || getCachedProfile(key.toLowerCase());
+    if (cached) {
+      resultMap.set(key, toSenderSummary(cached, true));
+    } else if (memberByKey.has(key) || memberByKey.has(key.toLowerCase())) {
+      resultMap.set(key, memberByKey.get(key) || memberByKey.get(key.toLowerCase()));
+    } else {
+      uncached.push(key);
+    }
+  }
+
+  if (uncached.length > 0) {
+    await ensureLookups();
+    const objectIds = uncached
+      .filter((k) => mongoose.Types.ObjectId.isValid(k))
+      .map((k) => new mongoose.Types.ObjectId(k));
+    const stringKeys = uncached.filter((k) => !mongoose.Types.ObjectId.isValid(k));
+    const lowerStrings = stringKeys.map((s) => s.toLowerCase());
+
+    const buildOrQuery = () => {
+      const clauses = [];
+      if (objectIds.length > 0) clauses.push({ _id: { $in: objectIds } });
+      if (stringKeys.length > 0) {
+        clauses.push({ emp_id: { $in: stringKeys } });
+        clauses.push({ email: { $in: lowerStrings } });
+        clauses.push({ name: { $in: stringKeys } });
+      }
+      return clauses.length > 0 ? { $or: clauses } : null;
+    };
+
+    const queryFilter = buildOrQuery();
+    if (queryFilter) {
+      const SuperAdmin = getHrmsSuperAdminModel();
+      const Employee = getHrmsEmployeeModel();
+      const UserApplicationAccess = getUserApplicationAccessModel();
+
+      const [superAdmins, employees] = await Promise.all([
+        SuperAdmin.find(queryFilter, HRMS_USER_PROJECTION).lean(),
+        Employee.find(queryFilter, HRMS_USER_PROJECTION).lean(),
+      ]);
+
+      const foundIds = [
+        ...superAdmins.map((s) => s._id),
+        ...employees.map((e) => e._id),
+      ];
+      const accesses =
+        foundIds.length > 0
+          ? await UserApplicationAccess.find(
+              { subjectId: { $in: foundIds }, appCode: "CHAT" },
+              { subjectId: 1, status: 1, roleCode: 1 }
+            ).lean()
+          : [];
+      const accessMap = new Map(accesses.map((a) => [String(a.subjectId), a]));
+
+      const registerResolved = (doc, subjectType) => {
+        const normalized = toNormalizedChatUser(
+          doc,
+          subjectType,
+          accessMap.get(String(doc._id))
+        );
+        const summary = toSenderSummary(normalized, true);
+        const aliases = [
+          String(doc._id),
+          normalized.username,
+          normalized.username?.toLowerCase(),
+          normalized.email,
+          doc.emp_id ? String(doc.emp_id).trim() : "",
+        ].filter(Boolean);
+        for (const alias of aliases) {
+          setCachedProfile(alias, normalized);
+          if (seen.has(alias)) resultMap.set(alias, summary);
+        }
+      };
+
+      for (const sa of superAdmins) registerResolved(sa, "SuperAdmin");
+      for (const emp of employees) registerResolved(emp, "Employee");
+    }
+
+    // Also match display names ("First Last") for any remaining string keys
+    const stillMissingStrings = uncached.filter(
+      (k) => !resultMap.has(k) && !mongoose.Types.ObjectId.isValid(k)
+    );
+    if (stillMissingStrings.length > 0) {
+      const wantedLower = new Set(stillMissingStrings.map((s) => s.toLowerCase()));
+      const SuperAdmin = getHrmsSuperAdminModel();
+      const Employee = getHrmsEmployeeModel();
+      const [allEmps, allSas] = await Promise.all([
+        Employee.find({}, HRMS_USER_PROJECTION).lean(),
+        SuperAdmin.find({}, HRMS_USER_PROJECTION).lean(),
+      ]);
+      for (const doc of [...allSas, ...allEmps]) {
+        const subjectType = allSas.includes(doc) ? "SuperAdmin" : "Employee";
+        const normalized = toNormalizedChatUser(doc, subjectType, null);
+        const nameLower = String(normalized?.username || "").trim().toLowerCase();
+        if (nameLower && wantedLower.has(nameLower)) {
+          const summary = toSenderSummary(normalized, true);
+          setCachedProfile(doc._id, normalized);
+          setCachedProfile(nameLower, normalized);
+          for (const origKey of stillMissingStrings) {
+            if (origKey.toLowerCase() === nameLower) {
+              resultMap.set(origKey, summary);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Context fallback: DM peer inference or neutral "Unknown member"
+  const dmSelf = context.dmParticipants?.self || null;
+  const dmPeer = context.dmParticipants?.peer || null;
+  const actorIdStr = context.actorId ? String(context.actorId) : "";
+
+  for (const key of rawList) {
+    if (resultMap.has(key)) continue;
+    if (context.conversationType === "dm" && (dmSelf || dmPeer)) {
+      const keyLower = key.toLowerCase();
+      const isSelf =
+        (actorIdStr && key === actorIdStr) ||
+        (dmSelf?.id && key === String(dmSelf.id)) ||
+        (dmSelf?.name && keyLower === String(dmSelf.name).trim().toLowerCase());
+      if (isSelf && dmSelf) {
+        resultMap.set(key, { ...dmSelf, resolved: true });
+        continue;
+      }
+      if (dmPeer) {
+        resultMap.set(key, { ...dmPeer, resolved: true });
+        continue;
+      }
+    }
+    resultMap.set(key, {
+      id: key,
+      name: UNKNOWN_MEMBER_LABEL,
+      avatar: "",
+      role: "",
+      resolved: false,
+    });
+  }
+
+  return resultMap;
 }
 
 async function hydrateDocsWithHrmsUsers(docs, fieldPaths = []) {
@@ -435,12 +635,14 @@ async function assertUsersInOrg(userIds, orgId, isGlobalSuper = false) {
 }
 
 module.exports = {
+  UNKNOWN_MEMBER_LABEL,
   buildDisplayName,
   toNormalizedChatUser,
   findHrmsUserById,
   findHrmsUsersByIds,
   listAuthorizedChatUsers,
   hydrateDocsWithHrmsUsers,
+  resolveSenders,
   assertUsersInOrg,
   invalidateHrmsUserCache,
 };

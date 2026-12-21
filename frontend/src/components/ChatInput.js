@@ -1,9 +1,8 @@
 import React, { useState, useEffect, useRef, Suspense } from "react";
 import lazyWithRetry from "../utilis/lazyWithRetry";
 import { Paperclip, Smile, Mic, Send, FileText, Image, X } from "lucide-react";
-import { toast } from "react-toastify";
-import ReadableBytes from "../utilis/ReadableBytes";
 import { IconButton, Spinner } from "./ui";
+import { UPLOAD_ACCEPT_ATTR } from "./chat/FileSendDialog";
 
 const EmojiPicker = lazyWithRetry(() => import("emoji-picker-react"));
 const VoiceRecorder = lazyWithRetry(() => import("./VoiceRecorder"));
@@ -22,14 +21,14 @@ const ChatInput = ({
   onCancelReply,
   onTypingStart,
   onTypingStop,
+  onFilesSelected,
 }) => {
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [msg, setMsg] = useState("");
-  const [file, setFile] = useState(null);
   const [modal, setModal] = useState(false);
   const [handleMic, setHandleMic] = useState(false);
   const [audioUrl, setAudioUrl] = useState(null);
-  const [grpMsgs, setGrpMsgs] = useState("");
+  const [, setGrpMsgs] = useState("");
   const inputRef = useRef(null);
   const modalRef = useRef(null);
   const attachButtonRef = useRef(null);
@@ -71,7 +70,54 @@ const ChatInput = ({
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [replyingTo, onCancelReply]);
 
-  const allowedTypes = ["image/jpeg","image/png", "image/jpg","application/pdf","video/mp4","audio/mpeg","audio/wav"];
+  const handleFileChange = (event) => {
+    event.preventDefault();
+    const picked = Array.from(event.target.files || []);
+    if (picked.length > 0) {
+      setModal(false);
+      onFilesSelected?.(picked);
+    }
+    event.target.value = "";
+  };
+
+  const handleEmojiPickerHideShow = () => {
+    setShowEmojiPicker((prev) => {
+      const next = !prev;
+      if (next) setModal(false);
+      return next;
+    });
+  };
+
+  const handleEmojiClick = (event, emoji) => {
+    setMsg((prevMsg) => prevMsg + event.emoji);
+  };
+
+ // Message handling logic based on current chat type
+const cleanMessageText = (val) =>
+  String(val || "").replace(/^[\s\u200B\u200C\u200D\uFEFF]+|[\s\u200B\u200C\u200D\uFEFF]+$/g, "");
+
+const hasVisibleMessageText = (val) =>
+  String(val || "").replace(/[\s\u200B\u200C\u200D\uFEFF]/g, "").length > 0;
+
+  const sendChat = (event) => {
+    event?.preventDefault();
+    const trimmed = cleanMessageText(msg);
+    if (!hasVisibleMessageText(trimmed)) return;
+
+    if (currentChat.isGroupChat) {
+      handleSendMsg(trimmed);
+    } else if (currentChat.isChannel) {
+      handleChannelMsg(trimmed);
+    } else {
+      handleSendMsg(trimmed);
+    }
+    stopTypingNow();
+    setMsg("");
+    if (inputRef.current) {
+      inputRef.current.style.height = "auto";
+    }
+    setShowEmojiPicker(false);
+  };
 
   useEffect(() => {
     if (!modal) return;
@@ -120,76 +166,6 @@ const ChatInput = ({
       document.removeEventListener("keydown", handleKeyDown);
     };
   }, [showEmojiPicker]);
-
-  const handleFileChange = (event) => {
-    event.preventDefault();
-    const selectedFile = event.target.files?.[0];
-    if (!selectedFile) return;
-    if (allowedTypes.includes(selectedFile.type)) {
-      setFile(selectedFile);
-    } else {
-      toast.error("Invalid file type. Only images and PDFs are allowed.");
-    }
-    event.target.value = "";
-  };
-
-  const handleEmojiPickerHideShow = () => {
-    setShowEmojiPicker((prev) => {
-      const next = !prev;
-      if (next) setModal(false);
-      return next;
-    });
-  };
-
-  const handleEmojiClick = (event, emoji) => {
-    setMsg((prevMsg) => prevMsg + event.emoji);
-  };
-
- // Message handling logic based on current chat type
-const cleanMessageText = (val) =>
-  String(val || "").replace(/^[\s\u200B\u200C\u200D\uFEFF]+|[\s\u200B\u200C\u200D\uFEFF]+$/g, "");
-
-const hasVisibleMessageText = (val) =>
-  String(val || "").replace(/[\s\u200B\u200C\u200D\uFEFF]/g, "").length > 0;
-
-const sendChat = (event) => {
-  event.preventDefault();
-  const trimmed = cleanMessageText(msg);
-  if (!hasVisibleMessageText(trimmed)) return;
-
-  if (currentChat.isGroupChat) {
-    handleSendMsg(trimmed);
-  } else if (currentChat.isChannel) {
-    handleChannelMsg(trimmed);
-  } else {
-    handleSendMsg(trimmed);
-  }
-  stopTypingNow();
-  setMsg(""); // Clear the input field
-  setShowEmojiPicker(false);
-};
-
-// const sendFile = () => {
-//     if (file) {
-//       handleSendFile(file);
-//       setFile(null);
-//     }
-//     setModal(false);
-//   };
-
-const sendFile =()=>{
-  if (file) {
-    if(currentChat.isGroupChat){   
-      handleSendFile(file);
-}else if(currentChat.isChannel){
-  handleChannelFile(file);
-}else{
-  handleSendFile(file);
-}
-setFile(null);
-}
-setModal(false);
-}
   // const audioFile = () => {
   //   if (audioUrl) {
   //     handleAudioFile(audioUrl);
@@ -278,15 +254,18 @@ setModal(false);
       )}
 
       <form onSubmit={sendChat}>
-        <input
+        <textarea
           ref={inputRef}
-          type="text"
+          rows={1}
           placeholder={placeholderText}
           value={msg}
           onChange={(e) => {
             const nextVal = e.target.value;
             setMsg(nextVal);
             setGrpMsgs(nextVal);
+            const el = e.target;
+            el.style.height = "auto";
+            el.style.height = `${Math.min(el.scrollHeight, 176)}px`;
             if (hasVisibleMessageText(nextVal)) {
               const now = Date.now();
               if (!typingActiveRef.current || now - lastTypingEmitRef.current >= 2500) {
@@ -304,8 +283,26 @@ setModal(false);
               stopTypingNow();
             }
           }}
+          onKeyDown={(e) => {
+            if (e.nativeEvent?.isComposing || e.keyCode === 229) return;
+            const isTouchDevice =
+              typeof window !== "undefined" &&
+              ("ontouchstart" in window || navigator.maxTouchPoints > 0);
+            if (e.key === "Enter" && !e.shiftKey && !isTouchDevice) {
+              e.preventDefault();
+              sendChat(e);
+            }
+          }}
+          onPaste={(e) => {
+            const pastedFiles = Array.from(e.clipboardData?.files || []);
+            if (pastedFiles.length > 0) {
+              e.preventDefault();
+              onFilesSelected?.(pastedFiles);
+            }
+          }}
           onBlur={stopTypingNow}
-          className="w-full bg-transparent text-sm text-rq-text placeholder:text-rq-faint px-4 py-3 focus:outline-none"
+          style={{ maxHeight: "176px" }}
+          className="w-full bg-transparent text-sm text-rq-text placeholder:text-rq-faint px-4 py-3 resize-none overflow-y-auto rq-scroll focus:outline-none leading-relaxed"
         />
 
         <div className="flex items-center justify-between px-3 pb-2.5 pt-1">
@@ -356,70 +353,41 @@ setModal(false);
         >
           <div className="mb-2 pb-2 border-b border-rq-line flex items-center justify-between">
             <span className="text-xs font-semibold uppercase tracking-wide text-rq-muted">
-              {file ? "Selected File" : "Select File"}
+              Select File
             </span>
           </div>
-          {file ? (
-            <div className="flex flex-col gap-3 text-sm">
-              <p className="text-rq-text break-words">
-                <span className="font-semibold text-rq-muted">File Name: </span>
-                {file.name}
-              </p>
-              <p className="text-rq-text">
-                <span className="font-semibold text-rq-muted">File Size: </span>
-                {ReadableBytes(file.size)}
-              </p>
-              <div className="flex justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setFile(null)}
-                  className="bg-rq-elevated text-rq-text border border-rq-line rounded-lg px-3 py-1.5 text-xs hover:bg-rq-hover transition"
-                >
-                  Change
-                </button>
-                <button
-                  className="bg-rq-accent text-white rounded-lg px-3 py-1.5 flex items-center gap-1.5 text-xs font-medium hover:opacity-90 disabled:opacity-50 transition"
-                  onClick={sendFile}
-                  disabled={isUploadingFile}
-                  type="button"
-                >
-                  {isUploadingFile ? <Spinner size={14} /> : <Send size={14} />}
-                  <span>{isUploadingFile ? "Sending..." : "Send"}</span>
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="flex flex-col gap-1.5 text-sm">
-              <input
-                type="file"
-                accept=".pdf, .txt"
-                id="uploadIcon"
-                className="hidden"
-                onChange={handleFileChange}
-              />
-              <label
-                htmlFor="uploadIcon"
-                className="flex items-center gap-3 rounded-lg px-3 py-2 cursor-pointer text-rq-text hover:bg-rq-hover transition"
-              >
-                <FileText size={16} className="text-rq-accent" />
-                <span>Document (PDF)</span>
-              </label>
-              <input
-                type="file"
-                accept=".jpg, .jpeg, .png"
-                id="chatPhotoUpload"
-                className="hidden"
-                onChange={handleFileChange}
-              />
-              <label
-                htmlFor="chatPhotoUpload"
-                className="flex items-center gap-3 rounded-lg px-3 py-2 cursor-pointer text-rq-text hover:bg-rq-hover transition"
-              >
-                <Image size={16} className="text-rq-accent" />
-                <span>Photo (JPG, PNG)</span>
-              </label>
-            </div>
-          )}
+          <div className="flex flex-col gap-1.5 text-sm">
+            <input
+              type="file"
+              multiple
+              accept={UPLOAD_ACCEPT_ATTR}
+              id="uploadIcon"
+              className="hidden"
+              onChange={handleFileChange}
+            />
+            <label
+              htmlFor="uploadIcon"
+              className="flex items-center gap-3 rounded-lg px-3 py-2 cursor-pointer text-rq-text hover:bg-rq-hover transition"
+            >
+              <FileText size={16} className="text-rq-accent" />
+              <span>Document / Files</span>
+            </label>
+            <input
+              type="file"
+              multiple
+              accept=".jpg,.jpeg,.png,.webp,.gif"
+              id="chatPhotoUpload"
+              className="hidden"
+              onChange={handleFileChange}
+            />
+            <label
+              htmlFor="chatPhotoUpload"
+              className="flex items-center gap-3 rounded-lg px-3 py-2 cursor-pointer text-rq-text hover:bg-rq-hover transition"
+            >
+              <Image size={16} className="text-rq-accent" />
+              <span>Photos (JPG, PNG, WebP)</span>
+            </label>
+          </div>
         </div>
       )}
 

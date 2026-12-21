@@ -1,5 +1,6 @@
 const Chat = require("../models/chatModel");
 const Channel = require("../models/ChannelModel");
+const DeletedChats = require("../models/DeleteChats");
 const {
   findHrmsUserById,
   listAuthorizedChatUsers,
@@ -141,6 +142,37 @@ async function authorizeMessageConversation(message, identity, { requireWrite = 
   };
 }
 
+async function getClearedAt(userId, conversationType, conversationId) {
+  if (!userId || !conversationType || !conversationId) return null;
+  const doc = await DeletedChats.findOne({
+    userId: String(userId),
+    conversationType: String(conversationType),
+    chatId: String(conversationId),
+    clearedAt: { $ne: null },
+  })
+    .select("clearedAt")
+    .lean();
+  return doc?.clearedAt ? new Date(doc.clearedAt) : null;
+}
+
+async function getClearedAtMap(userId) {
+  const map = new Map();
+  if (!userId) return map;
+  const docs = await DeletedChats.find({
+    userId: String(userId),
+    clearedAt: { $ne: null },
+  })
+    .select("conversationType chatId clearedAt")
+    .lean();
+  for (const d of docs || []) {
+    if (!d?.conversationType || !d?.chatId || !d?.clearedAt) continue;
+    map.set(`${d.conversationType}:${String(d.chatId)}`, new Date(d.clearedAt));
+  }
+  return map;
+}
+
 module.exports = {
   authorizeMessageConversation,
+  getClearedAt,
+  getClearedAtMap,
 };

@@ -6,7 +6,7 @@ import { ArrowLeft, Users, History, LogOut, Building2 } from "lucide-react";
 import { logoutRoute, fetchingCurrentUserDetails } from "../utilis/APIRoutes";
 import { getStoredUser, clearAuthSession, hasActiveSession } from "../utilis/authStorage";
 import { isSuperAdmin } from "../utilis/format";
-import { IconButton, Spinner, ThemeToggle } from "../components/ui";
+import { IconButton, Spinner, ThemeToggle, ConfirmDialog } from "../components/ui";
 
 const GetAllUsers = lazyWithRetry(() => import("../pages/GetAllUsers"));
 const ChatHistory = lazyWithRetry(() => import("./ChatHistory"));
@@ -20,9 +20,11 @@ function TabFallback() {
   );
 }
 
-const Admin = () => {
+const Admin = ({ embedded = false, onBack }) => {
   const [authorized, setAuthorized] = useState(null);
   const [activeTab, setActiveTab] = useState("users");
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -64,6 +66,7 @@ const Admin = () => {
   }, [navigate]);
 
   const handleLogout = async () => {
+    setIsLoggingOut(true);
     try {
       const stored = getStoredUser();
       const parsed = stored ? JSON.parse(stored) : null;
@@ -73,7 +76,9 @@ const Admin = () => {
       }
     } finally {
       clearAuthSession();
-      navigate("/login");
+      setIsLoggingOut(false);
+      setLogoutConfirmOpen(false);
+      navigate("/login", { replace: true });
     }
   };
 
@@ -87,15 +92,24 @@ const Admin = () => {
   }
 
   return (
-    <div className="rq-app h-screen flex flex-col overflow-hidden">
+    <div className={`${embedded ? "flex-1 min-h-0" : "rq-app h-screen"} flex flex-col overflow-hidden`}>
       <header className="h-14 px-5 border-b border-rq-line bg-rq-sidebar flex items-center justify-between shrink-0">
         <div className="flex items-center gap-3">
-          <IconButton icon={ArrowLeft} label="Back to chat" onClick={() => navigate("/")} />
+          <IconButton
+            icon={ArrowLeft}
+            label="Back to chat"
+            onClick={() => (onBack ? onBack() : navigate("/", { replace: true }))}
+          />
           <h1 className="text-base font-semibold text-rq-text">Admin Panel</h1>
         </div>
         <div className="flex items-center gap-2">
           <ThemeToggle />
-          <IconButton icon={LogOut} label="Sign Out" danger onClick={handleLogout} />
+          <IconButton
+            icon={LogOut}
+            label="Sign Out"
+            danger
+            onClick={() => setLogoutConfirmOpen(true)}
+          />
         </div>
       </header>
 
@@ -143,6 +157,17 @@ const Admin = () => {
           {activeTab === "users" ? <GetAllUsers embedded /> : <ChatHistory embedded />}
         </Suspense>
       </main>
+
+      <ConfirmDialog
+        open={logoutConfirmOpen}
+        title="Log out?"
+        message="Log out? You will need to sign in again."
+        confirmLabel="Log out"
+        tone="danger"
+        loading={isLoggingOut}
+        onConfirm={handleLogout}
+        onCancel={() => setLogoutConfirmOpen(false)}
+      />
     </div>
   );
 };

@@ -97,6 +97,7 @@ function MessageRowInner({
   const [showStatusInfo, setShowStatusInfo] = useState(false);
   const [showFullEmoji, setShowFullEmoji] = useState(false);
   const [detectedSize, setDetectedSize] = useState(0);
+  const [isExpanded, setIsExpanded] = useState(false);
 
   const pickerRef = useRef(null);
   const reactBtnRef = useRef(null);
@@ -297,13 +298,37 @@ function MessageRowInner({
       );
     }
 
+    const isLongText =
+      !isImage &&
+      !isPdf &&
+      !isOtherFile &&
+      !isAudio &&
+      !isCallCard &&
+      (String(text || "").split(/\r?\n/).length > 14 || String(text || "").length > 900);
+
     return (
-      <p
-        style={{ overflowWrap: "anywhere", wordBreak: "break-word" }}
-        className="text-[14.5px] leading-relaxed whitespace-pre-wrap text-rq-text"
-      >
-        {renderHighlightedText(text, searchQuery, isCurrentSearchMatch)}
-      </p>
+      <div>
+        <p
+          style={{ overflowWrap: "anywhere", wordBreak: "break-word" }}
+          className={`text-[14.5px] leading-relaxed whitespace-pre-wrap text-rq-text ${
+            isLongText && !isExpanded ? "line-clamp-[14]" : ""
+          }`}
+        >
+          {renderHighlightedText(text, searchQuery, isCurrentSearchMatch)}
+        </p>
+        {isLongText && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setIsExpanded((prev) => !prev);
+            }}
+            className="mt-1 text-xs font-medium text-rq-accent hover:underline"
+          >
+            {isExpanded ? "Show less" : "Read more"}
+          </button>
+        )}
+      </div>
     );
   };
 
@@ -514,12 +539,12 @@ function MessageRowInner({
       )}
       <div className="min-w-0 flex-1">
         <p className="text-[11px] font-semibold text-rq-accent truncate">
-          {message.replyTo.senderName || "Former User"}
+          {message.replyTo.senderName || "Unknown member"}
         </p>
         <p className="text-xs text-rq-muted truncate">
           {message.replyTo.type === "deleted"
             ? "Message deleted"
-            : message.replyTo.snippet || "Message"}
+            : String(message.replyTo.snippet || "Message").split(/\r?\n/)[0]}
         </p>
       </div>
     </button>

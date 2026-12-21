@@ -33,6 +33,7 @@ import Peer from 'peerjs';
 import Contacts from '../components/Contacts';
 import Header from '../components/Header';
 import Sidebar from "../components/Sidebar";
+import { ClearChatDialog } from '../components/chat/ClearChatDialog';
 import logo_copy2 from "../utilis/Images/logo_copy2.png";
 import { useTheme } from "../utilis/theme";
 import Channels from '../components/Channels';
@@ -43,6 +44,7 @@ import {
   fetchingCurrentUserDetails,
   host,
   notificationsRoute,
+  clearChatRoute,
   voiceCallRoute,
   videoCallRoute,
   markDeliveredRoute,
@@ -65,7 +67,7 @@ const VideoCallModal = lazyWithRetry(() =>
 const MinimizedCallBar = lazyWithRetry(() => import('../components/MinimizedCallBar'));
 
 const ChatContainer = lazyWithRetry(() => import('../components/ChatContainer'))
-function Chat() {
+export default function Chat() {
   const theme = useTheme();
   const socket = useRef();
   const navigate = useNavigate();
@@ -1742,8 +1744,60 @@ function Chat() {
     };
 
     sock.on("notification:new", handlePersistedNotification);
+
+    const touchDmBySender = (senderName) => {
+      if (!userDetails?._id || !senderName) return;
+      const keyLower = String(senderName).trim().toLowerCase();
+      const contact = (contactsRef.current || []).find(
+        (c) => String(c?.username || "").trim().toLowerCase() === keyLower
+      );
+      touchRecent(userDetails, {
+        type: "dm",
+        id: contact?._id || senderName,
+        name: contact?.username || senderName,
+        avatar: contact?.profilePicture || "",
+      });
+    };
+
+    const onDmIncoming = ({ sender }) => touchDmBySender(sender);
+    const onGroupIncoming = ({ chatId, chatName }) => {
+      if (!userDetails?._id || !chatId) return;
+      const grp = (groupChatsRef.current || []).find(
+        (g) => String(g?._id || "") === String(chatId)
+      );
+      touchRecent(userDetails, {
+        type: "group",
+        id: chatId,
+        name: chatName || grp?.chatName || "",
+      });
+    };
+    const onChannelIncoming = ({ channelId }) => {
+      if (!userDetails?._id || !channelId) return;
+      const ch = (channelsRef.current || []).find(
+        (c) => String(c?._id || "") === String(channelId)
+      );
+      touchRecent(userDetails, {
+        type: "channel",
+        id: channelId,
+        name: ch?.name || "",
+      });
+    };
+
+    sock.on("msg-recieve", onDmIncoming);
+    sock.on("file-upload", onDmIncoming);
+    sock.on("group-msg-receive", onGroupIncoming);
+    sock.on("group-file-receive", onGroupIncoming);
+    sock.on("channel-msg-receive", onChannelIncoming);
+    sock.on("channel-file-receive", onChannelIncoming);
+
     return () => {
       sock.off("notification:new", handlePersistedNotification);
+      sock.off("msg-recieve", onDmIncoming);
+      sock.off("file-upload", onDmIncoming);
+      sock.off("group-msg-receive", onGroupIncoming);
+      sock.off("group-file-receive", onGroupIncoming);
+      sock.off("channel-msg-receive", onChannelIncoming);
+      sock.off("channel-file-receive", onChannelIncoming);
     };
   }, [
     socket,
@@ -1755,6 +1809,45 @@ function Chat() {
     showNote,
     extraView,
   ]);
+
+  const [clearTarget, setClearTarget] = useState(null);
+  const [isClearingSidebarChat, setIsClearingSidebarChat] = useState(false);
+
+  const handleConversationCleared = useCallback((conversationType, conversationId) => {
+    const cid = String(conversationId || "");
+    if (!cid) return;
+    setNotifications((prev) =>
+      prev.map((n) =>
+        String(n?.conversationId || "") === cid && !n.isRead
+          ? { ...n, isRead: true, readAt: new Date().toISOString() }
+          : n
+      )
+    );
+  }, []);
+
+  const handleConfirmSidebarClear = useCallback(async () => {
+    if (!clearTarget?.conversationId || isClearingSidebarChat) return;
+    setIsClearingSidebarChat(true);
+    try {
+      await axios.post(clearChatRoute, {
+        conversationType: clearTarget.conversationType,
+        conversationId: clearTarget.conversationId,
+      });
+      handleConversationCleared(
+        clearTarget.conversationType,
+        clearTarget.conversationId
+      );
+      setClearTarget(null);
+      toast.success("Chat cleared", { toastId: "chat-cleared-ok" });
+    } catch (err) {
+      toast.error(
+        err?.response?.data?.msg || "Could not clear chat. Please try again.",
+        { toastId: "chat-cleared-error" }
+      );
+    } finally {
+      setIsClearingSidebarChat(false);
+    }
+  }, [clearTarget, isClearingSidebarChat, handleConversationCleared]);
 
   useEffect(() => {
     const syncDocTitle = () => {
@@ -1961,6 +2054,12 @@ function Chat() {
             currentChat={currentChat}
             changeChat={handleChatChange}
             changeChannel={handleChangeChannel}
+            onClearChatRequest={(type, item) =>
+              setClearTarget({
+                conversationType: type,
+                conversationId: item?._id,
+              })
+            }
           />
           <Channels
             channels={channels}
@@ -1977,6 +2076,12 @@ function Chat() {
             handleShowChannel={handleShowChannel}
             typingByConv={typingByConv}
             refreshKey={refreshKey}
+            onClearChatRequest={(type, item) =>
+              setClearTarget({
+                conversationType: type,
+                conversationId: item?._id,
+              })
+            }
           />
           <Contacts
             contacts={contacts}
@@ -2000,6 +2105,12 @@ function Chat() {
             onLoadMoreContacts={loadMoreContacts}
             refreshKey={refreshKey}
             onGroupsLoaded={setGroupChats}
+            onClearChatRequest={(type, item) =>
+              setClearTarget({
+                conversationType: type,
+                conversationId: item?._id,
+              })
+            }
           />
         </div>
       </aside>
@@ -2051,7 +2162,7 @@ function Chat() {
         ) : extraView === "admin" ? (
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
             <Suspense fallback={<div className="flex-1 flex items-center justify-center bg-rq-panel"><Spinner size={24} /></div>}>
-              <AdminPanel />
+              <AdminPanel embedded onBack={() => setExtraView(null)} />
             </Suspense>
           </div>
         ) : currentChat === undefined ? (
@@ -2113,12 +2224,20 @@ function Chat() {
               onClearInitialThread={handleClearInitialThread}
               jumpToMessageId={jumpToMessageId}
               onClearJumpToMessage={handleClearJumpToMessage}
+              onChatCleared={handleConversationCleared}
             />
           </Suspense>
         )}
       </main>
 
       <audio ref={remoteAudioRef} autoPlay className="hidden" />
+
+      <ClearChatDialog
+        open={Boolean(clearTarget)}
+        loading={isClearingSidebarChat}
+        onConfirm={handleConfirmSidebarClear}
+        onClose={() => setClearTarget(null)}
+      />
 
       {callState !== "idle" && (
         <Suspense fallback={null}>
@@ -2176,5 +2295,3 @@ function Chat() {
     </div>
   );
 }
-
-export default Chat;

@@ -4,6 +4,7 @@ const {
   getVapidPublicKey,
   isPushConfigured,
 } = require("../utils/notificationService");
+const { getClearedAtMap } = require("../utils/conversationAuth");
 
 const getVapidKey = async (req, res) => {
   return res.status(200).json({
@@ -24,10 +25,25 @@ const getNotifications = async (req, res) => {
       filter.$or = [{ orgId }, { orgId: "" }];
     }
 
-    const [notifications, unreadCount] = await Promise.all([
+    const [rawNotifications, clearedMap] = await Promise.all([
       Notification.find(filter).sort({ createdAt: -1 }).limit(50).lean(),
-      Notification.countDocuments({ ...filter, isRead: false }),
+      getClearedAtMap(userId),
     ]);
+
+    const notifications = (rawNotifications || []).filter((n) => {
+      if (!n?.conversationId) return true;
+      const convType =
+        n.type === "group" || n.type === "group_call" || n.type === "group_video_call"
+          ? "group"
+          : n.type === "channel"
+          ? "channel"
+          : "dm";
+      const clearedAt = clearedMap.get(`${convType}:${String(n.conversationId)}`);
+      if (clearedAt && new Date(n.createdAt) <= clearedAt) return false;
+      return true;
+    });
+
+    const unreadCount = notifications.filter((n) => !n.isRead).length;
 
     return res.status(200).json({
       status: true,

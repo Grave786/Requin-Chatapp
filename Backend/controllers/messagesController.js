@@ -2,7 +2,13 @@ const mongoose = require("mongoose");
 const Messages = require("../models/messageModel");
 const Chat = require("../models/chatModel");
 const Channel = require("../models/ChannelModel")
-const { hydrateDocsWithHrmsUsers, findHrmsUserById, listAuthorizedChatUsers } = require("../utils/hrmsIdentityResolver");
+const {
+  hydrateDocsWithHrmsUsers,
+  findHrmsUserById,
+  listAuthorizedChatUsers,
+  resolveSenders,
+  UNKNOWN_MEMBER_LABEL,
+} = require("../utils/hrmsIdentityResolver");
 const { buildNotificationPreview, createAndDispatchNotifications, setSocketContext } = require("../utils/notificationService");
 const {
   validateUploadFile,
@@ -10,9 +16,14 @@ const {
   uploadPrivateObject,
   signSpacesUrl,
 } = require("../utils/fileUploadGuard");
-const { authorizeMessageConversation } = require("../utils/conversationAuth");
+const {
+  authorizeMessageConversation,
+  getClearedAt,
+  getClearedAtMap,
+} = require("../utils/conversationAuth");
 
 const DELETE_FOR_EVERYONE_WINDOW_MS = 48 * 60 * 60 * 1000;
+const MAX_MESSAGE_LENGTH = 20000;
 
 function isMessageDeletedForEveryone(msg) {
   return Boolean(msg?.isDeletedForEveryone || msg?.isDeleted);
@@ -41,13 +52,22 @@ async function buildReplySnapshot(replyToMessageId, { chatId = null, channelId =
 
   let senderName = orig.senderName || "";
   const senderId = orig.sender ? String(orig.sender) : "";
-  if (senderId && mongoose.isValidObjectId(senderId)) {
-    const hrmsSender = await findHrmsUserById(senderId);
-    if (hrmsSender?.username) senderName = hrmsSender.username;
-  } else if (!senderName && senderId) {
-    senderName = senderId;
+  if (senderId || senderName) {
+    const resolvedMap = await resolveSenders(
+      [senderId, senderName].filter(Boolean)
+    );
+    const resolved =
+      (senderId && resolvedMap.get(senderId)) ||
+      (senderName && resolvedMap.get(senderName)) ||
+      null;
+    if (resolved?.resolved) {
+      senderName = resolved.name;
+    } else if (!senderName) {
+      senderName = UNKNOWN_MEMBER_LABEL;
+    }
+  } else {
+    senderName = UNKNOWN_MEMBER_LABEL;
   }
-  if (!senderName) senderName = "Former User";
 
   if (orig.isDeletedForEveryone || orig.isDeleted) {
     return {
@@ -119,13 +139,28 @@ async function buildReplySnapshot(replyToMessageId, { chatId = null, channelId =
   };
 }
 
-async function formatReplyToForResponse(replyTo) {
+async function formatReplyToForResponse(replyTo, clearedAt = null) {
   if (!replyTo || !replyTo.messageId) return null;
+  if (clearedAt) {
+    const orig = await Messages.findById(replyTo.messageId)
+      .select("createdAt")
+      .lean();
+    if (orig?.createdAt && new Date(orig.createdAt) <= clearedAt) {
+      return {
+        messageId: replyTo.messageId,
+        senderId: replyTo.senderId || "",
+        senderName: replyTo.senderName || UNKNOWN_MEMBER_LABEL,
+        snippet: "Message cleared",
+        type: "deleted",
+        thumbnailUrl: "",
+      };
+    }
+  }
   const thumb = replyTo.thumbnailUrl ? await signSpacesUrl(replyTo.thumbnailUrl) : "";
   return {
     messageId: replyTo.messageId,
     senderId: replyTo.senderId || "",
-    senderName: replyTo.senderName || "Former User",
+    senderName: replyTo.senderName || UNKNOWN_MEMBER_LABEL,
     snippet: replyTo.snippet || "",
     type: replyTo.type || "text",
     thumbnailUrl: thumb,
@@ -259,6 +294,12 @@ const addMessage = async (req, res, next) => {
         msg: "Recipient and non-empty message are required.",
       });
     }
+    if (String(message).length > MAX_MESSAGE_LENGTH) {
+      return res.status(400).json({
+        status: 400,
+        msg: `Message exceeds maximum length of ${MAX_MESSAGE_LENGTH} characters.`,
+      });
+    }
 
     const orgId = req.identity?.orgId || "";
     const isGlobalSuper = req.identity?.globalRole === "super_admin";
@@ -370,6 +411,9 @@ const getallMessage = async (req, res) => {
       });
     }
     const peerUsername = peer?.username || to;
+    const clearedAt = peer?._id
+      ? await getClearedAt(actorId, "dm", String(peer._id))
+      : null;
 
     const rawLimit = req.body?.limit;
     const rawBefore = req.body?.before;
@@ -389,6 +433,7 @@ const getallMessage = async (req, res) => {
       },
       parentMessageId: null,
       "deletedFor.userId": { $ne: actorId },
+      ...(clearedAt ? { createdAt: { $gt: clearedAt } } : {}),
       $and: [
         { $or: [{ chat: { $exists: false } }, { chat: null }] },
         { $or: [{ channels: { $exists: false } }, { channels: null }] },
@@ -422,7 +467,7 @@ const getallMessage = async (req, res) => {
         deletedAt: msg.deletedAt || null,
         deletedBy: msg.deletedBy || "",
         editedAt: msg.editedAt || null,
-        replyTo: deleted ? null : await formatReplyToForResponse(msg.replyTo),
+        replyTo: deleted ? null : await formatReplyToForResponse(msg.replyTo, clearedAt),
         reactions: deleted ? [] : Array.isArray(msg.reactions) ? msg.reactions : [],
         Id: msg._id,
         id: msg._id,
@@ -463,9 +508,9 @@ const getallMessage = async (req, res) => {
     }
 
     if (hasPagination) {
-      const safeLimit = Math.max(1, Math.min(100, parsedLimit));
+      const safeLimit = Math.max(1, Math.min(50, parsedLimit || 30));
       const docs = await Messages.find(query)
-        .sort({ _id: hasAfter ? 1 : -1 })
+        .sort({ createdAt: hasAfter ? 1 : -1, _id: hasAfter ? 1 : -1 })
         .limit(safeLimit + 1)
         .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, isDeletedForEveryone: 1, deletedAt: 1, deletedBy: 1, editedAt: 1, replyTo: 1, reactions: 1 })
         .lean();
@@ -574,15 +619,18 @@ const getMsgHistory = async (req, res) => {
       orClauses.push({ channels: { $in: allowedChannels.map((c) => c._id) } });
     }
 
-    const rawFiles = await Messages.find({
-      isDeleted: { $ne: true },
-      isDeletedForEveryone: { $ne: true },
-      "deletedFor.userId": { $ne: subjectId },
-      "message.text": { $regex: /^https?:\/\//i },
-      $or: orClauses,
-    })
-      .sort({ createdAt: -1 })
-      .lean();
+    const [rawFiles, clearedMap] = await Promise.all([
+      Messages.find({
+        isDeleted: { $ne: true },
+        isDeletedForEveryone: { $ne: true },
+        "deletedFor.userId": { $ne: subjectId },
+        "message.text": { $regex: /^https?:\/\//i },
+        $or: orClauses,
+      })
+        .sort({ createdAt: -1 })
+        .lean(),
+      getClearedAtMap(subjectId),
+    ]);
 
     const hydrated = await hydrateDocsWithHrmsUsers(rawFiles, ["sender"]);
 
@@ -674,6 +722,11 @@ const getMsgHistory = async (req, res) => {
         conversationType = "dm";
         conversationId = otherUser?._id ? String(otherUser._id) : "";
         conversationName = otherUser?.username || otherUsername;
+      }
+
+      const clearedAt = clearedMap.get(`${conversationType}:${conversationId}`);
+      if (clearedAt && msg.createdAt && new Date(msg.createdAt) <= clearedAt) {
+        continue;
       }
 
       let fallbackName = "";
@@ -1006,6 +1059,11 @@ const sendMessageToGroup = async (req, res) => {
   if (!chatId || !hasNonEmptyText(messageContent)) {
     return res.status(400).json({ error: "Chat ID and non-empty message are required." });
   }
+  if (String(messageContent).length > MAX_MESSAGE_LENGTH) {
+    return res.status(400).json({
+      error: `Message exceeds maximum length of ${MAX_MESSAGE_LENGTH} characters.`,
+    });
+  }
 
   try {
     const senderUser = await findHrmsUserById(senderId);
@@ -1115,6 +1173,11 @@ const getGroupMessages = async (req, res) => {
       });
     }
 
+    const groupClearedAt = await getClearedAt(
+      String(req.identity?.subjectId || userId),
+      "group",
+      chatId
+    );
     const condition = {
       chat: chatId,
       parentMessageId: null,
@@ -1122,6 +1185,9 @@ const getGroupMessages = async (req, res) => {
     };
     if (userDetail.status === "left" && userDetail.leftAt) {
       condition.createdAt = { $lt: new Date(userDetail.leftAt) };
+    }
+    if (groupClearedAt) {
+      condition.createdAt = { ...(condition.createdAt || {}), $gt: groupClearedAt };
     }
     if (hasPagination && !hasAround && !hasAfter && rawBefore && mongoose.isValidObjectId(rawBefore)) {
       condition._id = { $lt: rawBefore };
@@ -1168,9 +1234,9 @@ const getGroupMessages = async (req, res) => {
       hasMoreNewer = newerDocs.length > half;
       rawMessages = [...olderDocs.slice(0, half).reverse(), ...newerDocs.slice(0, half)];
     } else if (hasPagination) {
-      const safeLimit = Math.max(1, Math.min(100, parsedLimit));
+      const safeLimit = Math.max(1, Math.min(50, parsedLimit || 30));
       const docs = await Messages.find(condition)
-        .sort({ _id: hasAfter ? 1 : -1 })
+        .sort({ createdAt: hasAfter ? 1 : -1, _id: hasAfter ? 1 : -1 })
         .limit(safeLimit + 1)
         .select(groupSelect)
         .lean();
@@ -1202,7 +1268,7 @@ const getGroupMessages = async (req, res) => {
           deletedAt: msg.deletedAt || null,
           deletedBy: msg.deletedBy || "",
           editedAt: msg.editedAt || null,
-          replyTo: deleted ? null : await formatReplyToForResponse(msg.replyTo),
+          replyTo: deleted ? null : await formatReplyToForResponse(msg.replyTo, groupClearedAt),
           reactions: deleted ? [] : Array.isArray(msg.reactions) ? msg.reactions : [],
           fromSelf: msg.sender?._id?.toString() === userId,
           sender: {
@@ -1618,6 +1684,11 @@ try {
   if (!channelId || !hasNonEmptyText(messageContent)) {
     return res.status(400).json({ message: "Channel ID and non-empty message are required." });
   }
+  if (String(messageContent).length > MAX_MESSAGE_LENGTH) {
+    return res.status(400).json({
+      message: `Message exceeds maximum length of ${MAX_MESSAGE_LENGTH} characters.`,
+    });
+  }
   const senderId = String(req.identity?.subjectId || "");
   const actor = await findHrmsUserById(senderId);
   const senderName = actor?.username || "Unknown";
@@ -1714,10 +1785,16 @@ const getChannelMessages = async (req, res) => {
       });
     }
 
+    const channelClearedAt = await getClearedAt(
+      String(req.identity?.subjectId || userId),
+      "channel",
+      channelId
+    );
     const condition = {
       channels: channelId,
       parentMessageId: null,
       "deletedFor.userId": { $ne: String(req.identity?.subjectId || userId) },
+      ...(channelClearedAt ? { createdAt: { $gt: channelClearedAt } } : {}),
     };
     if (hasPagination && !hasAround && !hasAfter && rawBefore && mongoose.isValidObjectId(rawBefore)) {
       condition._id = { $lt: rawBefore };
@@ -1764,9 +1841,9 @@ const getChannelMessages = async (req, res) => {
       hasMoreNewer = newerDocs.length > half;
       rawMessages = [...olderDocs.slice(0, half).reverse(), ...newerDocs.slice(0, half)];
     } else if (hasPagination) {
-      const safeLimit = Math.max(1, Math.min(100, parsedLimit));
+      const safeLimit = Math.max(1, Math.min(50, parsedLimit || 30));
       const docs = await Messages.find(condition)
-        .sort({ _id: hasAfter ? 1 : -1 })
+        .sort({ createdAt: hasAfter ? 1 : -1, _id: hasAfter ? 1 : -1 })
         .limit(safeLimit + 1)
         .select(channelSelect)
         .lean();
@@ -1799,7 +1876,7 @@ const getChannelMessages = async (req, res) => {
           deletedAt: msg.deletedAt || null,
           deletedBy: msg.deletedBy || "",
           editedAt: msg.editedAt || null,
-          replyTo: deleted ? null : await formatReplyToForResponse(msg.replyTo),
+          replyTo: deleted ? null : await formatReplyToForResponse(msg.replyTo, channelClearedAt),
           reactions: deleted ? [] : Array.isArray(msg.reactions) ? msg.reactions : [],
           fromSelf: msg.sender?._id?.toString() === userId,
           sender: {
@@ -2053,9 +2130,28 @@ const getRecentChats = async (req, res) => {
       }));
     })();
 
-    const [dmRecent, groupRecent] = await Promise.all([dmPromise, groupPromise]);
+    const [dmRecent, groupRecent, clearedMap] = await Promise.all([
+      dmPromise,
+      groupPromise,
+      getClearedAtMap(userId),
+    ]);
 
-    const recent = [...dmRecent, ...groupRecent]
+    let recentCandidates = [...dmRecent, ...groupRecent];
+    if (clearedMap.size > 0) {
+      const dmNames = dmRecent.map((d) => d.username).filter(Boolean);
+      const dmResolvedMap = dmNames.length > 0 ? await resolveSenders(dmNames, { actorId: userId }) : new Map();
+      recentCandidates = recentCandidates.filter((item) => {
+        if (item.type === "group") {
+          const clearedAt = clearedMap.get(`group:${item.chatId}`);
+          return !clearedAt || new Date(item.lastMessageAt) > clearedAt;
+        }
+        const resolved = dmResolvedMap.get(String(item.username || "").trim());
+        const clearedAt = resolved?.id ? clearedMap.get(`dm:${resolved.id}`) : null;
+        return !clearedAt || new Date(item.lastMessageAt) > clearedAt;
+      });
+    }
+
+    const recent = recentCandidates
       .sort((a, b) => new Date(b.lastMessageAt) - new Date(a.lastMessageAt))
       .slice(0, 5);
 
@@ -2426,7 +2522,7 @@ const getAdminConversations = async (req, res) => {
       dmMatch.users = { $in: orgUsernames };
     }
 
-    const rawPairs = await Messages.aggregate([
+    const basePipeline = [
       { $match: dmMatch },
       {
         $project: {
@@ -2464,7 +2560,71 @@ const getAdminConversations = async (req, res) => {
         },
       },
       { $sort: { lastMessageAt: -1 } },
-    ]);
+    ];
+
+    if (!search) {
+      const [facetResult] = await Messages.aggregate([
+        ...basePipeline,
+        {
+          $facet: {
+            metadata: [{ $count: "total" }],
+            data: [{ $skip: (page - 1) * limit }, { $limit: limit }],
+          },
+        },
+      ]);
+      const total = facetResult?.metadata?.[0]?.total || 0;
+      const totalPages = Math.max(1, Math.ceil(total / limit));
+      const safePage = Math.min(page, totalPages);
+      const pageRows = facetResult?.data || [];
+      const participantKeys = [];
+      for (const row of pageRows) {
+        if (Array.isArray(row._id)) {
+          if (row._id[0]) participantKeys.push(String(row._id[0]).trim());
+          if (row._id[1]) participantKeys.push(String(row._id[1]).trim());
+        }
+      }
+      const resolvedMap = await resolveSenders(participantKeys, { conversationType: "dm" });
+      const data = pageRows
+        .map((row) => {
+          const pair = Array.isArray(row._id) ? row._id : [];
+          const userA = String(pair[0] || "").trim();
+          const userB = String(pair[1] || "").trim();
+          if (!userA && !userB) return null;
+          const resA = userA ? resolvedMap.get(userA) : null;
+          const resB = userB ? resolvedMap.get(userB) : null;
+          const labelA = (resA?.resolved ? resA.name : "") || userA || UNKNOWN_MEMBER_LABEL;
+          const labelB = (resB?.resolved ? resB.name : "") || userB || UNKNOWN_MEMBER_LABEL;
+          return {
+            id: `${userA}::${userB}`,
+            type: "direct",
+            userA,
+            userB,
+            title: `${labelA} ↔ ${labelB}`,
+            avatars: [resA?.avatar || "", resB?.avatar || ""],
+            messageCount: row.messageCount || 0,
+            lastMessageAt: row.lastMessageAt,
+            preview:
+              row.lastMessageType === "call"
+                ? "Call"
+                : String(row.lastMessageText || "").startsWith("http")
+                ? "Attachment"
+                : String(row.lastMessageText || "").slice(0, 60),
+          };
+        })
+        .filter(Boolean);
+
+      return res.status(200).json({
+        success: true,
+        data,
+        total,
+        page: safePage,
+        limit,
+        totalPages,
+        hasMore: safePage < totalPages,
+      });
+    }
+
+    const rawPairs = await Messages.aggregate(basePipeline);
 
     const mappedPairs = rawPairs
       .map((row) => {
@@ -2474,8 +2634,8 @@ const getAdminConversations = async (req, res) => {
         if (!userA && !userB) return null;
         const resolvedA = userByUsernameLower.get(userA.toLowerCase());
         const resolvedB = userByUsernameLower.get(userB.toLowerCase());
-        const labelA = resolvedA?.username || userA || "Former User";
-        const labelB = resolvedB?.username || userB || "Former User";
+        const labelA = resolvedA?.username || userA || UNKNOWN_MEMBER_LABEL;
+        const labelB = resolvedB?.username || userB || UNKNOWN_MEMBER_LABEL;
         return {
           id: `${userA}::${userB}`,
           type: "direct",
@@ -2607,91 +2767,25 @@ const getAdminConversationMessages = async (req, res) => {
     const hasMore = docs.length > safeLimit;
     const pageDocs = docs.slice(0, safeLimit).reverse();
 
-    const {
-      getHrmsEmployeeModel,
-      getHrmsSuperAdminModel,
-      getHrmsRoleModel,
-    } = require("../Identity");
-    const Employee = getHrmsEmployeeModel();
-    const SuperAdmin = getHrmsSuperAdminModel();
-    const Role = getHrmsRoleModel();
-
-    const senderObjectIds = [
-      ...new Set(
-        pageDocs
-          .map((d) => (d.sender && mongoose.isValidObjectId(d.sender) ? String(d.sender) : null))
-          .filter(Boolean)
-      ),
-    ].map((id) => new mongoose.Types.ObjectId(id));
-
-    const allowlist = {
-      _id: 1,
-      first_name: 1,
-      last_name: 1,
-      name: 1,
-      email: 1,
-      avatar: 1,
-      designation: 1,
-      role_id: 1,
-      role: 1,
-    };
-
-    const [empById, saAll, rolesAll] = await Promise.all([
-      senderObjectIds.length > 0
-        ? Employee.find({ _id: { $in: senderObjectIds } }, allowlist).lean()
-        : Promise.resolve([]),
-      SuperAdmin.find({}, allowlist).lean(),
-      Role.find({}, { _id: 1, role_name: 1 }).lean(),
-    ]);
-
-    const roleNameById = new Map(
-      (rolesAll || [])
-        .filter((r) => r?._id && r?.role_name)
-        .map((r) => [String(r._id), String(r.role_name)])
-    );
-
-    const senderById = new Map();
-    const senderByName = new Map();
-
-    const registerUser = (u, isSuper = false) => {
-      if (!u) return;
-      const name =
-        u.username ||
-        u.name ||
-        `${u.first_name || ""} ${u.last_name || ""}`.trim() ||
-        (u.email ? String(u.email).split("@")[0] : "");
-      if (!name) return;
-      const role = isSuper
-        ? u.role || "Super Admin"
-        : (u.role_id ? roleNameById.get(String(u.role_id)) : "") ||
-          u.roleName ||
-          u.designation ||
-          "Employee";
-      const entry = {
-        name,
-        avatar: u.profilePicture || u.avatar || "",
-        role,
-      };
-      if (u._id) senderById.set(String(u._id), entry);
-      senderByName.set(name.trim().toLowerCase(), entry);
-      if (u.email) senderByName.set(String(u.email).trim().toLowerCase(), entry);
-    };
-
-    for (const u of orgUsers || []) registerUser(u, u.subjectType === "SuperAdmin");
-    for (const emp of empById || []) registerUser(emp, false);
-    for (const sa of saAll || []) registerUser(sa, true);
+    const senderKeys = [];
+    for (const d of pageDocs) {
+      if (d.sender) senderKeys.push(String(d.sender));
+      if (d.senderName) senderKeys.push(String(d.senderName));
+    }
+    const senderMap = await resolveSenders(senderKeys, {
+      conversationType: type === "direct" ? "dm" : type,
+    });
 
     const projected = await Promise.all(
       pageDocs.map(async (msg) => {
         const rawSender = msg.sender ? String(msg.sender).trim() : "";
         const rawSenderName = msg.senderName ? String(msg.senderName).trim() : "";
         const resolved =
-          (rawSender && senderById.get(rawSender)) ||
-          (rawSender && senderByName.get(rawSender.toLowerCase())) ||
-          (rawSenderName && senderByName.get(rawSenderName.toLowerCase())) ||
+          (rawSender && senderMap.get(rawSender)) ||
+          (rawSenderName && senderMap.get(rawSenderName)) ||
           null;
 
-        const senderName = resolved?.name || "Former User";
+        const senderName = resolved?.name || UNKNOWN_MEMBER_LABEL;
         const senderAvatar = resolved?.avatar || "";
         const senderRole = resolved?.role || "";
 
@@ -3146,7 +3240,12 @@ const searchConversationMessages = async (req, res) => {
       }
     }
 
-    const finalFilter = { ...baseFilter, $and: andClauses };
+    const clearedAt = await getClearedAt(subjectId, conversationType, conversationId);
+    const finalFilter = {
+      ...baseFilter,
+      ...(clearedAt ? { createdAt: { $gt: clearedAt } } : {}),
+      $and: andClauses,
+    };
     if (rawBefore && mongoose.isValidObjectId(rawBefore)) {
       finalFilter._id = { $lt: rawBefore };
     }
@@ -3169,24 +3268,22 @@ const searchConversationMessages = async (req, res) => {
     const hasMore = docs.length > safeLimit;
     const pageDocs = docs.slice(0, safeLimit);
 
-    const orgUsers = await listAuthorizedChatUsers({
-      excludeId: null,
-      orgId,
-      isGlobalSuper,
+    const senderKeys = [];
+    for (const d of pageDocs) {
+      if (d.sender) senderKeys.push(String(d.sender));
+      if (d.senderName) senderKeys.push(String(d.senderName));
+    }
+    const senderMap = await resolveSenders(senderKeys, {
+      conversationType,
+      actorId: subjectId,
     });
-    const byId = new Map((orgUsers || []).map((u) => [String(u._id), u]));
-    const byName = new Map(
-      (orgUsers || []).map((u) => [String(u.username || "").trim().toLowerCase(), u])
-    );
-    byId.set(String(actor._id), actor);
-    byName.set(String(actor.username || "").trim().toLowerCase(), actor);
 
     const results = pageDocs.map((d) => {
       const rawSender = String(d.sender || "").trim();
+      const rawSenderName = String(d.senderName || "").trim();
       const matched =
-        byId.get(rawSender) ||
-        byName.get(rawSender.toLowerCase()) ||
-        byName.get(String(d.senderName || "").trim().toLowerCase()) ||
+        (rawSender && senderMap.get(rawSender)) ||
+        (rawSenderName && senderMap.get(rawSenderName)) ||
         null;
       const rawText = String(d.message?.text || "");
       const fileName = d.messageDetails?.fileName || "";
@@ -3201,9 +3298,9 @@ const searchConversationMessages = async (req, res) => {
         id: String(d._id),
         parentMessageId: d.parentMessageId ? String(d.parentMessageId) : null,
         sender: {
-          id: matched?._id ? String(matched._id) : "",
-          name: matched?.username || "Former User",
-          avatar: matched?.profilePicture || "",
+          id: matched?.id || "",
+          name: matched?.name || UNKNOWN_MEMBER_LABEL,
+          avatar: matched?.avatar || "",
         },
         snippet,
         fileName,

@@ -30,6 +30,20 @@ const SavedItemSchema = new mongoose.Schema(
       type: String,
       default: "",
     },
+    senderId: {
+      type: String,
+      default: "",
+    },
+    senderSnapshot: {
+      type: new mongoose.Schema(
+        {
+          name: { type: String, default: "" },
+          avatar: { type: String, default: "" },
+        },
+        { _id: false }
+      ),
+      default: null,
+    },
     savedAt: {
       type: Date,
       default: Date.now,

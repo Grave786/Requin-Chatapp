@@ -9,6 +9,15 @@ const deletedChatSchema = new mongoose.Schema({
         type: String, 
         ref:"User"
     },
+    conversationType: {
+        type: String,
+        enum: ["dm", "group", "channel", ""],
+        default: "",
+    },
+    clearedAt: {
+        type: Date,
+        default: null,
+    },
     deletedAt: {
         type: Date,
         default: Date.now
@@ -20,6 +29,8 @@ const deletedChatSchema = new mongoose.Schema({
 }, {
     timestamps: true
 });
+
+deletedChatSchema.index({ userId: 1, conversationType: 1, chatId: 1 });
 
 const { getChatDB } = require("../config/db");
 const chatDB = getChatDB();
