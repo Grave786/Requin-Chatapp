@@ -10,9 +10,11 @@ import {
   Reply,
   SmilePlus,
   Plus,
+  Trash2,
+  CheckSquare,
 } from "lucide-react";
 import lazyWithRetry from "../../utilis/lazyWithRetry";
-import { DownloadProgressButton } from "../../utilis/downloadFile";
+import { DownloadProgressButton, openInlineFile } from "../../utilis/downloadFile";
 import ReadableBytes from "../../utilis/ReadableBytes";
 import { Avatar, AudioPlayer, SkeletonBox, Spinner } from "../ui";
 import { CallMessageCard } from "./CallMessageCard";
@@ -31,6 +33,35 @@ function formatShortTime(ts) {
   });
 }
 
+function escapeRegExp(str) {
+  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function renderHighlightedText(value, query, isCurrent) {
+  const raw = String(value || "");
+  const q = String(query || "").trim();
+  if (!raw || q.length < 2) return raw;
+  const re = new RegExp(`(${escapeRegExp(q)})`, "ig");
+  const parts = raw.split(re);
+  if (parts.length <= 1) return raw;
+  return parts.map((part, idx) =>
+    idx % 2 === 1 ? (
+      <mark
+        key={idx}
+        className={
+          isCurrent
+            ? "rounded px-0.5 bg-amber-400 text-slate-950 font-semibold ring-1 ring-amber-600"
+            : "rounded px-0.5 bg-amber-200 text-slate-900"
+        }
+      >
+        {part}
+      </mark>
+    ) : (
+      part
+    )
+  );
+}
+
 function MessageRowInner({
   message,
   showHeader = true,
@@ -42,13 +73,21 @@ function MessageRowInner({
   isLastRead = false,
   isSaved = false,
   isHighlighted = false,
+  searchQuery = "",
+  isCurrentSearchMatch = false,
+  selectMode = false,
+  isSelected = false,
+  onEnterSelectMode,
+  onToggleSelect,
   currentUserId = "",
   activePopoverId = null,
   onTogglePopover,
   onReplyQuote,
   onJumpToReply,
   onReact,
+  onDeleteRequest,
   onRetrySend,
+  onDiscardFailed,
   onCallAgain,
   onOpenThread,
   onToggleSave,
@@ -61,6 +100,15 @@ function MessageRowInner({
 
   const pickerRef = useRef(null);
   const reactBtnRef = useRef(null);
+  const longPressTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current) {
+        clearTimeout(longPressTimerRef.current);
+      }
+    };
+  }, []);
 
   const isSelf = Boolean(message?.fromSelf);
   const text = message?.message || "";
@@ -95,23 +143,16 @@ function MessageRowInner({
     (!message?.messageType &&
       (text === "Voice Call" || text === "Video Call"));
 
-  const fileName =
-    message?.messageDetails?.fileName ||
-    message?.messageDetails?.files?.name ||
-    (isPdf ? "PDF Document" : "File");
-  const metaFileSize =
-    Number(
-      message?.messageDetails?.fileSize ||
-        message?.messageDetails?.files?.size ||
-        0
-    ) || detectedSize;
-  const fileExtLabel = (() => {
-    const m = String(fileName).match(/\.([a-z0-9]+)$/i);
-    return m ? m[1].toUpperCase() : isPdf ? "PDF" : "FILE";
-  })();
+  const isDeletedForEveryone = Boolean(
+    message?.isDeletedForEveryone || message?.isDeleted
+  );
+
+  const hasVisibleText =
+    String(text || "").replace(/[\s\u200B\u200C\u200D\uFEFF]/g, "").length > 0;
+  const shouldRender = isCallCard || isUrl || hasVisibleText || isDeletedForEveryone;
 
   const msgId = String(message?.id || message?.Id || message?._id || "");
-  const isReactionOpen = Boolean(msgId && activePopoverId === msgId);
+  const isReactionOpen = Boolean(shouldRender && msgId && activePopoverId === msgId);
 
   useEffect(() => {
     if (!isReactionOpen) {
@@ -140,6 +181,43 @@ function MessageRowInner({
     };
   }, [isReactionOpen, onTogglePopover]);
 
+  const groupedReactions = React.useMemo(() => {
+    const raw = Array.isArray(message?.reactions) ? message.reactions : [];
+    const map = new Map();
+    for (const r of raw) {
+      if (!r?.emoji) continue;
+      if (!map.has(r.emoji)) {
+        map.set(r.emoji, { emoji: r.emoji, count: 0, reactedByMe: false, users: [] });
+      }
+      const entry = map.get(r.emoji);
+      entry.count += 1;
+      if (currentUserId && String(r.userId) === String(currentUserId)) {
+        entry.reactedByMe = true;
+      }
+      if (r.userName) entry.users.push(r.userName);
+    }
+    return Array.from(map.values());
+  }, [message?.reactions, currentUserId]);
+
+  if (!shouldRender) {
+    return null;
+  }
+
+  const fileName =
+    message?.messageDetails?.fileName ||
+    message?.messageDetails?.files?.name ||
+    (isPdf ? "PDF Document" : "File");
+  const metaFileSize =
+    Number(
+      message?.messageDetails?.fileSize ||
+        message?.messageDetails?.files?.size ||
+        0
+    ) || detectedSize;
+  const fileExtLabel = (() => {
+    const m = String(fileName).match(/\.([a-z0-9]+)$/i);
+    return m ? m[1].toUpperCase() : isPdf ? "PDF" : "FILE";
+  })();
+
   const renderBody = () => {
     if (isImage) {
       return (
@@ -162,6 +240,7 @@ function MessageRowInner({
           {imgLoaded && !imgError && (
             <div className="opacity-0 group-hover/img:opacity-100 focus-within:opacity-100 absolute top-2 right-2 transition">
               <DownloadProgressButton
+                messageId={msgId}
                 url={text}
                 fileName={fileName || "image.jpg"}
                 fileSize={metaFileSize}
@@ -183,14 +262,16 @@ function MessageRowInner({
       return (
         <div className="inline-flex items-center gap-3 rounded-xl border border-rq-line bg-rq-panel px-3 py-2 max-w-full">
           <div
-            onClick={() => window.open(text, "_blank")}
+            onClick={() => openInlineFile(msgId, text)}
             className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer hover:opacity-85 transition"
           >
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-rq-accent-soft text-rq-accent">
               <FileText size={18} />
             </div>
             <div className="min-w-0">
-              <p className="text-sm font-medium text-rq-text truncate">{fileName}</p>
+              <p className="text-sm font-medium text-rq-text truncate">
+                {renderHighlightedText(fileName, searchQuery, isCurrentSearchMatch)}
+              </p>
               <p className="text-[11px] font-medium text-rq-muted truncate">
                 {fileExtLabel}
                 {metaFileSize > 0 ? ` · ${ReadableBytes(metaFileSize)}` : ""}
@@ -198,6 +279,7 @@ function MessageRowInner({
             </div>
           </div>
           <DownloadProgressButton
+            messageId={msgId}
             url={text}
             fileName={fileName}
             fileSize={metaFileSize}
@@ -220,7 +302,7 @@ function MessageRowInner({
         style={{ overflowWrap: "anywhere", wordBreak: "break-word" }}
         className="text-[14.5px] leading-relaxed whitespace-pre-wrap text-rq-text"
       >
-        {text}
+        {renderHighlightedText(text, searchQuery, isCurrentSearchMatch)}
       </p>
     );
   };
@@ -248,15 +330,27 @@ function MessageRowInner({
     }
     if (message?.status === "failed") {
       return (
-        <button
-          type="button"
-          onClick={() => onRetrySend?.(message)}
-          className="inline-flex items-center gap-1 text-[11px] font-medium text-red-500 hover:underline shrink-0"
-          title="Message failed. Click to retry"
-        >
-          <AlertCircle size={12} />
-          <span>Retry</span>
-        </button>
+        <span className="inline-flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => onRetrySend?.(message)}
+            className="inline-flex items-center gap-1 text-[11px] font-medium text-red-500 hover:underline shrink-0"
+            title="Message failed. Click to retry"
+          >
+            <AlertCircle size={12} />
+            <span>Retry</span>
+          </button>
+          {onDiscardFailed && (
+            <button
+              type="button"
+              onClick={() => onDiscardFailed(message)}
+              className="text-[11px] font-medium text-rq-muted hover:text-rq-text hover:underline shrink-0"
+              title="Discard failed message"
+            >
+              Discard
+            </button>
+          )}
+        </span>
       );
     }
     if (message?.readAt) {
@@ -292,30 +386,29 @@ function MessageRowInner({
     );
   };
 
+  const isSelectable = !isDeletedForEveryone && Boolean(msgId) && !msgId.startsWith("temp-");
+
+  const handleTouchStart = () => {
+    if (selectMode || !isSelectable || !onEnterSelectMode) return;
+    longPressTimerRef.current = setTimeout(() => {
+      onEnterSelectMode(message);
+    }, 500);
+  };
+
+  const cancelLongPress = () => {
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
   const canInteract =
+    !selectMode &&
     Boolean(msgId) &&
     !msgId.startsWith("temp-") &&
     message?.status !== "sending" &&
     message?.status !== "failed";
   const replyCount = Number(message?.replyCount || 0);
-
-  const groupedReactions = React.useMemo(() => {
-    const raw = Array.isArray(message?.reactions) ? message.reactions : [];
-    const map = new Map();
-    for (const r of raw) {
-      if (!r?.emoji) continue;
-      if (!map.has(r.emoji)) {
-        map.set(r.emoji, { emoji: r.emoji, count: 0, reactedByMe: false, users: [] });
-      }
-      const entry = map.get(r.emoji);
-      entry.count += 1;
-      if (currentUserId && String(r.userId) === String(currentUserId)) {
-        entry.reactedByMe = true;
-      }
-      if (r.userName) entry.users.push(r.userName);
-    }
-    return Array.from(map.values());
-  }, [message?.reactions, currentUserId]);
 
   const isDark =
     typeof document !== "undefined" &&
@@ -334,7 +427,7 @@ function MessageRowInner({
         isSelf ? "right-full mr-1.5" : "left-full ml-1.5"
       }`}
     >
-      {onReact && (
+      {!isDeletedForEveryone && onReact && (
         <span ref={reactBtnRef} className="inline-flex">
           <button
             type="button"
@@ -347,7 +440,7 @@ function MessageRowInner({
           </button>
         </span>
       )}
-      {onReplyQuote && (
+      {!isDeletedForEveryone && onReplyQuote && (
         <button
           type="button"
           onClick={() => onReplyQuote(message, senderName)}
@@ -358,7 +451,7 @@ function MessageRowInner({
           <span className="hidden md:inline">Reply</span>
         </button>
       )}
-      {!isCallCard && onOpenThread && (
+      {!isDeletedForEveryone && !isCallCard && onOpenThread && (
         <button
           type="button"
           onClick={() => onOpenThread(message)}
@@ -369,7 +462,7 @@ function MessageRowInner({
           <span className="hidden md:inline">Thread</span>
         </button>
       )}
-      {!isCallCard && onToggleSave && (
+      {!isDeletedForEveryone && !isCallCard && onToggleSave && (
         <button
           type="button"
           onClick={() => onToggleSave(message, !isSaved)}
@@ -379,6 +472,28 @@ function MessageRowInner({
           title={isSaved ? "Remove from Saved" : "Save Message"}
         >
           <Bookmark size={13} fill={isSaved ? "currentColor" : "none"} />
+        </button>
+      )}
+      {isSelectable && onEnterSelectMode && (
+        <button
+          type="button"
+          onClick={() => onEnterSelectMode(message)}
+          className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium text-rq-muted hover:text-rq-text hover:bg-rq-hover transition"
+          title="Select message"
+          aria-label="Select message"
+        >
+          <CheckSquare size={13} />
+        </button>
+      )}
+      {onDeleteRequest && (
+        <button
+          type="button"
+          onClick={() => onDeleteRequest(message)}
+          className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium text-rq-muted hover:text-red-500 hover:bg-rq-hover transition"
+          title="Delete message"
+          aria-label="Delete message"
+        >
+          <Trash2 size={13} />
         </button>
       )}
     </div>
@@ -413,10 +528,47 @@ function MessageRowInner({
   return (
     <div
       id={msgId ? `msg-${msgId}` : undefined}
-      className={`flex ${isSelf ? "justify-end" : "justify-start"} ${
+      onClick={(e) => {
+        if (selectMode && isSelectable) {
+          e.preventDefault();
+          e.stopPropagation();
+          onToggleSelect?.(message, e.shiftKey);
+        }
+      }}
+      onTouchStart={handleTouchStart}
+      onTouchEnd={cancelLongPress}
+      onTouchMove={cancelLongPress}
+      className={`flex items-center gap-2 ${isSelf ? "justify-end" : "justify-start"} ${
         showHeader ? "mt-2.5" : "mt-0.5"
-      } ${isHighlighted ? "rounded-xl bg-rq-elevated ring-1 ring-rq-accent py-1 px-1" : ""}`}
+      } ${
+        selectMode && isSelectable ? "cursor-pointer select-none" : ""
+      } ${
+        isSelected
+          ? "rounded-xl bg-rq-accent-soft py-1 px-1.5"
+          : isHighlighted
+          ? "rounded-xl bg-rq-elevated ring-1 ring-rq-accent py-1 px-1"
+          : ""
+      }`}
     >
+      {selectMode && (
+        <div className="shrink-0 flex items-center justify-center w-6">
+          {isSelectable ? (
+            <span
+              role="checkbox"
+              aria-checked={isSelected}
+              className={`h-5 w-5 rounded-full border flex items-center justify-center transition ${
+                isSelected
+                  ? "bg-rq-accent border-rq-accent text-white"
+                  : "border-rq-muted bg-rq-panel"
+              }`}
+            >
+              {isSelected && <Check size={12} strokeWidth={3} />}
+            </span>
+          ) : (
+            <span className="h-5 w-5" aria-hidden="true" />
+          )}
+        </div>
+      )}
       <div
         className={`flex items-end gap-2 min-w-0 max-w-[80%] sm:max-w-[65%] ${
           isSelf ? "flex-row-reverse" : "flex-row"
@@ -482,7 +634,7 @@ function MessageRowInner({
               </div>
             )}
 
-            {isCallCard ? (
+            {isCallCard && !isDeletedForEveryone ? (
               <CallMessageCard
                 message={message}
                 formattedTime={formattedTime}
@@ -503,20 +655,28 @@ function MessageRowInner({
                   </p>
                 )}
 
-                {quotedReply}
-                {renderBody()}
+                {isDeletedForEveryone ? (
+                  <p className="text-sm italic text-rq-muted">
+                    {isSelf ? "You deleted this message" : "This message was deleted"}
+                  </p>
+                ) : (
+                  <>
+                    {quotedReply}
+                    {renderBody()}
+                  </>
+                )}
 
                 <div className="mt-1 flex items-center justify-end gap-1 select-none">
                   <span className="text-[10.5px] leading-none text-rq-muted">
                     {formattedTime}
                   </span>
-                  {renderDmStatusTick()}
+                  {!isDeletedForEveryone && renderDmStatusTick()}
                 </div>
               </div>
             )}
           </div>
 
-          {groupedReactions.length > 0 && (
+          {!isDeletedForEveryone && groupedReactions.length > 0 && (
             <div className={`mt-1 flex flex-wrap gap-1 ${isSelf ? "justify-end" : "justify-start"}`}>
               {groupedReactions.map((r) => (
                 <button

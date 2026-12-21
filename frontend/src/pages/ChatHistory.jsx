@@ -523,9 +523,17 @@ const ChatHistory = ({ embedded = false }) => {
                             {formatDateTime(m.date)}
                           </span>
                         </div>
-                        <p className="mt-1 text-sm text-rq-text break-words whitespace-pre-wrap">
-                          {m.isDeleted
-                            ? "This message was deleted"
+                        <p
+                          className={`mt-1 text-sm break-words whitespace-pre-wrap ${
+                            m.isDeletedForEveryone || m.isDeleted
+                              ? "italic text-rq-muted"
+                              : "text-rq-text"
+                          }`}
+                        >
+                          {m.isDeletedForEveryone || m.isDeleted
+                            ? `Message deleted by sender${
+                                m.deletedAt ? ` · ${formatDateTime(m.deletedAt)}` : ""
+                              }`
                             : m.messageType === "call" || m.call?.kind
                             ? (() => {
                                 const kind =

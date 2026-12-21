@@ -12,6 +12,12 @@ const {
 } = require("../utils/fileUploadGuard");
 const { authorizeMessageConversation } = require("../utils/conversationAuth");
 
+const DELETE_FOR_EVERYONE_WINDOW_MS = 48 * 60 * 60 * 1000;
+
+function isMessageDeletedForEveryone(msg) {
+  return Boolean(msg?.isDeletedForEveryone || msg?.isDeleted);
+}
+
 async function buildReplySnapshot(replyToMessageId, { chatId = null, channelId = null, from = null, peerUsername = null } = {}) {
   if (!replyToMessageId || !mongoose.isValidObjectId(replyToMessageId)) {
     return null;
@@ -43,7 +49,7 @@ async function buildReplySnapshot(replyToMessageId, { chatId = null, channelId =
   }
   if (!senderName) senderName = "Former User";
 
-  if (orig.isDeleted) {
+  if (orig.isDeletedForEveryone || orig.isDeleted) {
     return {
       messageId: orig._id,
       senderId,
@@ -235,14 +241,22 @@ const s3 = new AWS.S3({
 });
 
 
+function hasNonEmptyText(val) {
+  return (
+    String(val || "")
+      .replace(/[\s\u200B\u200C\u200D\uFEFF]/g, "")
+      .length > 0
+  );
+}
+
 const addMessage = async (req, res, next) => {
   try {
     const senderId = String(req.identity?.subjectId || "");
     const { to, message, replyToMessageId } = req.body || {};
-    if (!senderId || !to || !String(message || "").trim()) {
+    if (!senderId || !to || !hasNonEmptyText(message)) {
       return res.status(400).json({
         status: 400,
-        msg: "Recipient and message are required.",
+        msg: "Recipient and non-empty message are required.",
       });
     }
 
@@ -359,94 +373,133 @@ const getallMessage = async (req, res) => {
 
     const rawLimit = req.body?.limit;
     const rawBefore = req.body?.before;
+    const rawAfter = req.body?.after;
     const parsedLimit =
       rawLimit !== undefined && rawLimit !== null && rawLimit !== ""
         ? parseInt(rawLimit, 10)
         : NaN;
     const hasPagination = !Number.isNaN(parsedLimit);
+    const hasAfter = Boolean(
+      hasPagination && rawAfter && mongoose.isValidObjectId(rawAfter)
+    );
 
     const query = {
       users: {
         $all: [from, peerUsername],
       },
       parentMessageId: null,
+      "deletedFor.userId": { $ne: actorId },
       $and: [
         { $or: [{ chat: { $exists: false } }, { chat: null }] },
         { $or: [{ channels: { $exists: false } }, { channels: null }] },
       ],
     };
 
-    if (hasPagination && rawBefore && mongoose.isValidObjectId(rawBefore)) {
+    if (hasPagination && !hasAfter && rawBefore && mongoose.isValidObjectId(rawBefore)) {
       query._id = { $lt: rawBefore };
+    } else if (hasAfter) {
+      query._id = { $gt: rawAfter };
     }
+    const rawAround = req.body?.around;
+    const hasAround = Boolean(rawAround && mongoose.isValidObjectId(rawAround));
 
-    if (hasPagination) {
-      const safeLimit = Math.max(1, Math.min(100, parsedLimit));
-      const docs = await Messages.find(query)
-        .sort({ _id: -1 })
-        .limit(safeLimit + 1)
-        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1, replyTo: 1, reactions: 1 })
-        .lean();
-
-      const hasMore = docs.length > safeLimit;
-      const sliced = docs.slice(0, safeLimit).reverse();
-      const projectedMessages = await Promise.all(
-        sliced.map(async (msg) => ({
-          fromSelf: msg.sender?.toString() === from,
-          message: await signSpacesUrl(msg.message?.text || ""),
-          messageDetails: msg.messageDetails,
-          messageType: msg.messageType || undefined,
-          call: msg.call || null,
-          date: msg.createdAt,
-          deliveredAt: msg.deliveredAt || null,
-          readAt: msg.readAt || null,
-          replyCount: Number(msg.replyCount || 0),
-          lastReplyAt: msg.lastReplyAt || null,
-          lastReplySenderName: msg.lastReplySenderName || "",
-          isDeleted: Boolean(msg.isDeleted),
-          editedAt: msg.editedAt || null,
-          replyTo: await formatReplyToForResponse(msg.replyTo),
-          reactions: Array.isArray(msg.reactions) ? msg.reactions : [],
-          Id: msg._id,
-          id: msg._id,
-        }))
-      );
-      const nextCursor = projectedMessages.length > 0 ? projectedMessages[0].Id : null;
-
-      return res.json({
-        success: true,
-        data: projectedMessages,
-        hasMore,
-        nextCursor,
-      });
-    }
-
-    const messages = await Messages.find(query)
-      .sort({ createdAt: 1 })
-      .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1, replyTo: 1, reactions: 1 })
-      .lean();
-
-    const projectedMessages = await Promise.all(
-      messages.map(async (msg) => ({
+    const mapDmMsg = async (msg) => {
+      const deleted = isMessageDeletedForEveryone(msg);
+      return {
         fromSelf: msg.sender?.toString() === from,
-        message: await signSpacesUrl(msg.message?.text || ""),
-        messageDetails: msg.messageDetails,
-        messageType: msg.messageType || undefined,
-        call: msg.call || null,
+        message: deleted ? "" : await signSpacesUrl(msg.message?.text || ""),
+        messageDetails: deleted ? null : msg.messageDetails,
+        messageType: deleted ? "text" : msg.messageType || undefined,
+        call: deleted ? null : msg.call || null,
         date: msg.createdAt,
         deliveredAt: msg.deliveredAt || null,
         readAt: msg.readAt || null,
         replyCount: Number(msg.replyCount || 0),
         lastReplyAt: msg.lastReplyAt || null,
         lastReplySenderName: msg.lastReplySenderName || "",
-        isDeleted: Boolean(msg.isDeleted),
+        isDeleted: deleted,
+        isDeletedForEveryone: deleted,
+        deletedAt: msg.deletedAt || null,
+        deletedBy: msg.deletedBy || "",
         editedAt: msg.editedAt || null,
-        replyTo: await formatReplyToForResponse(msg.replyTo),
-        reactions: Array.isArray(msg.reactions) ? msg.reactions : [],
+        replyTo: deleted ? null : await formatReplyToForResponse(msg.replyTo),
+        reactions: deleted ? [] : Array.isArray(msg.reactions) ? msg.reactions : [],
         Id: msg._id,
         id: msg._id,
-      }))
-    );
+      };
+    };
+
+    if (hasAround) {
+      const safeLimit = Math.max(1, Math.min(100, parsedLimit || 30));
+      const half = Math.max(1, Math.floor(safeLimit / 2));
+      const [olderDocs, newerDocs] = await Promise.all([
+        Messages.find({ ...query, _id: { $lte: rawAround } })
+          .sort({ _id: -1 })
+          .limit(half + 1)
+          .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, isDeletedForEveryone: 1, deletedAt: 1, deletedBy: 1, editedAt: 1, replyTo: 1, reactions: 1 })
+          .lean(),
+        Messages.find({ ...query, _id: { $gt: rawAround } })
+          .sort({ _id: 1 })
+          .limit(half + 1)
+          .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, isDeletedForEveryone: 1, deletedAt: 1, deletedBy: 1, editedAt: 1, replyTo: 1, reactions: 1 })
+          .lean(),
+      ]);
+      const hasMore = olderDocs.length > half;
+      const hasMoreNewer = newerDocs.length > half;
+      const combined = [...olderDocs.slice(0, half).reverse(), ...newerDocs.slice(0, half)];
+      const projectedMessages = await Promise.all(combined.map(mapDmMsg));
+      return res.json({
+        success: true,
+        data: projectedMessages,
+        hasMore,
+        hasMoreNewer,
+        nextCursor: projectedMessages.length > 0 ? projectedMessages[0].Id : null,
+        newerCursor:
+          projectedMessages.length > 0
+            ? projectedMessages[projectedMessages.length - 1].Id
+            : null,
+        deleteForEveryoneWindowMs: DELETE_FOR_EVERYONE_WINDOW_MS,
+      });
+    }
+
+    if (hasPagination) {
+      const safeLimit = Math.max(1, Math.min(100, parsedLimit));
+      const docs = await Messages.find(query)
+        .sort({ _id: hasAfter ? 1 : -1 })
+        .limit(safeLimit + 1)
+        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, isDeletedForEveryone: 1, deletedAt: 1, deletedBy: 1, editedAt: 1, replyTo: 1, reactions: 1 })
+        .lean();
+
+      const hasMore = hasAfter ? false : docs.length > safeLimit;
+      const hasMoreNewer = hasAfter ? docs.length > safeLimit : false;
+      const sliced = hasAfter
+        ? docs.slice(0, safeLimit)
+        : docs.slice(0, safeLimit).reverse();
+      const projectedMessages = await Promise.all(sliced.map(mapDmMsg));
+      const nextCursor = projectedMessages.length > 0 ? projectedMessages[0].Id : null;
+      const newerCursor =
+        projectedMessages.length > 0
+          ? projectedMessages[projectedMessages.length - 1].Id
+          : null;
+
+      return res.json({
+        success: true,
+        data: projectedMessages,
+        hasMore,
+        hasMoreNewer,
+        nextCursor,
+        newerCursor,
+        deleteForEveryoneWindowMs: DELETE_FOR_EVERYONE_WINDOW_MS,
+      });
+    }
+
+    const messages = await Messages.find(query)
+      .sort({ createdAt: 1 })
+      .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, isDeletedForEveryone: 1, deletedAt: 1, deletedBy: 1, editedAt: 1, replyTo: 1, reactions: 1 })
+      .lean();
+
+    const projectedMessages = await Promise.all(messages.map(mapDmMsg));
+    res.setHeader("X-Delete-Window-Ms", String(DELETE_FOR_EVERYONE_WINDOW_MS));
     res.json(projectedMessages);
   } catch (error) {
     return res.json({
@@ -523,6 +576,8 @@ const getMsgHistory = async (req, res) => {
 
     const rawFiles = await Messages.find({
       isDeleted: { $ne: true },
+      isDeletedForEveryone: { $ne: true },
+      "deletedFor.userId": { $ne: subjectId },
       "message.text": { $regex: /^https?:\/\//i },
       $or: orClauses,
     })
@@ -682,6 +737,39 @@ const getMsgHistory = async (req, res) => {
     ].sort((a, b) => a.localeCompare(b));
 
     const hasPagination = req.query.limit !== undefined || req.query.page !== undefined;
+    if (hasAround) {
+      const safeLimit = Math.max(1, Math.min(100, parsedLimit || 30));
+      const half = Math.max(1, Math.floor(safeLimit / 2));
+      const [olderDocs, newerDocs] = await Promise.all([
+        Messages.find({ ...query, _id: { $lte: rawAround } })
+          .sort({ _id: -1 })
+          .limit(half + 1)
+          .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, isDeletedForEveryone: 1, deletedAt: 1, deletedBy: 1, editedAt: 1, replyTo: 1, reactions: 1 })
+          .lean(),
+        Messages.find({ ...query, _id: { $gt: rawAround } })
+          .sort({ _id: 1 })
+          .limit(half + 1)
+          .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, isDeletedForEveryone: 1, deletedAt: 1, deletedBy: 1, editedAt: 1, replyTo: 1, reactions: 1 })
+          .lean(),
+      ]);
+      const hasMore = olderDocs.length > half;
+      const hasMoreNewer = newerDocs.length > half;
+      const combined = [...olderDocs.slice(0, half).reverse(), ...newerDocs.slice(0, half)];
+      const projectedMessages = await Promise.all(combined.map(mapDmMsg));
+      return res.json({
+        success: true,
+        data: projectedMessages,
+        hasMore,
+        hasMoreNewer,
+        nextCursor: projectedMessages.length > 0 ? projectedMessages[0].Id : null,
+        newerCursor:
+          projectedMessages.length > 0
+            ? projectedMessages[projectedMessages.length - 1].Id
+            : null,
+        deleteForEveryoneWindowMs: DELETE_FOR_EVERYONE_WINDOW_MS,
+      });
+    }
+
     if (hasPagination) {
       const limit = Math.max(1, Math.min(60, Number(req.query.limit) || 24));
       const page = Math.max(1, Number(req.query.page) || 1);
@@ -915,6 +1003,10 @@ const sendMessageToGroup = async (req, res) => {
 
   const senderId = String(req.identity?.subjectId || "");
 
+  if (!chatId || !hasNonEmptyText(messageContent)) {
+    return res.status(400).json({ error: "Chat ID and non-empty message are required." });
+  }
+
   try {
     const senderUser = await findHrmsUserById(senderId);
     if (!senderUser) {
@@ -993,11 +1085,17 @@ const getGroupMessages = async (req, res) => {
     const { chatId, userId } = req.params;
     const rawLimit = req.query.limit;
     const rawBefore = req.query.before;
+    const rawAfter = req.query.after;
+    const rawAround = req.query.around;
     const parsedLimit =
       rawLimit !== undefined && rawLimit !== null && rawLimit !== ""
         ? parseInt(rawLimit, 10)
         : NaN;
     const hasPagination = !Number.isNaN(parsedLimit);
+    const hasAround = Boolean(rawAround && mongoose.isValidObjectId(rawAround));
+    const hasAfter = Boolean(
+      hasPagination && rawAfter && mongoose.isValidObjectId(rawAfter)
+    );
 
     const chat = await Chat.findById(chatId).select("isGroupChat users").lean();
 
@@ -1017,64 +1115,120 @@ const getGroupMessages = async (req, res) => {
       });
     }
 
-    const condition = { chat: chatId, parentMessageId: null };
+    const condition = {
+      chat: chatId,
+      parentMessageId: null,
+      "deletedFor.userId": { $ne: String(req.identity?.subjectId || userId) },
+    };
     if (userDetail.status === "left" && userDetail.leftAt) {
       condition.createdAt = { $lt: new Date(userDetail.leftAt) };
     }
-    if (hasPagination && rawBefore && mongoose.isValidObjectId(rawBefore)) {
+    if (hasPagination && !hasAround && !hasAfter && rawBefore && mongoose.isValidObjectId(rawBefore)) {
       condition._id = { $lt: rawBefore };
+    } else if (hasAfter && !hasAround) {
+      condition._id = { $gt: rawAfter };
     }
+
+    const groupSelect = {
+      message: 1,
+      messageDetails: 1,
+      sender: 1,
+      createdAt: 1,
+      replyCount: 1,
+      lastReplyAt: 1,
+      lastReplySenderName: 1,
+      isDeleted: 1,
+      isDeletedForEveryone: 1,
+      deletedAt: 1,
+      deletedBy: 1,
+      editedAt: 1,
+      replyTo: 1,
+      reactions: 1,
+    };
 
     let rawMessages;
     let hasMore = false;
-    if (hasPagination) {
+    let hasMoreNewer = false;
+    if (hasAround) {
+      const safeLimit = Math.max(1, Math.min(100, parsedLimit || 30));
+      const half = Math.max(1, Math.floor(safeLimit / 2));
+      const [olderDocs, newerDocs] = await Promise.all([
+        Messages.find({ ...condition, _id: { $lte: rawAround } })
+          .sort({ _id: -1 })
+          .limit(half + 1)
+          .select(groupSelect)
+          .lean(),
+        Messages.find({ ...condition, _id: { $gt: rawAround } })
+          .sort({ _id: 1 })
+          .limit(half + 1)
+          .select(groupSelect)
+          .lean(),
+      ]);
+      hasMore = olderDocs.length > half;
+      hasMoreNewer = newerDocs.length > half;
+      rawMessages = [...olderDocs.slice(0, half).reverse(), ...newerDocs.slice(0, half)];
+    } else if (hasPagination) {
       const safeLimit = Math.max(1, Math.min(100, parsedLimit));
       const docs = await Messages.find(condition)
-        .sort({ _id: -1 })
+        .sort({ _id: hasAfter ? 1 : -1 })
         .limit(safeLimit + 1)
-        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1, replyTo: 1, reactions: 1 })
+        .select(groupSelect)
         .lean();
-      hasMore = docs.length > safeLimit;
-      rawMessages = docs.slice(0, safeLimit).reverse();
+      hasMore = hasAfter ? false : docs.length > safeLimit;
+      hasMoreNewer = hasAfter ? docs.length > safeLimit : false;
+      rawMessages = hasAfter ? docs.slice(0, safeLimit) : docs.slice(0, safeLimit).reverse();
     } else {
       rawMessages = await Messages.find(condition)
         .sort({ createdAt: 1 })
-        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1, replyTo: 1, reactions: 1 })
+        .select(groupSelect)
         .lean();
     }
 
     const messages = await hydrateDocsWithHrmsUsers(rawMessages, ["sender"]);
 
     const projectedMessages = await Promise.all(
-      messages.map(async (msg) => ({
-        message: msg.message?.text || "",
-        messageDetails: msg.messageDetails,
-        date: msg.createdAt,
-        id: msg._id,
-        replyCount: Number(msg.replyCount || 0),
-        lastReplyAt: msg.lastReplyAt || null,
-        lastReplySenderName: msg.lastReplySenderName || "",
-        isDeleted: Boolean(msg.isDeleted),
-        editedAt: msg.editedAt || null,
-        replyTo: await formatReplyToForResponse(msg.replyTo),
-        reactions: Array.isArray(msg.reactions) ? msg.reactions : [],
-        fromSelf: msg.sender?._id?.toString() === userId,
-        sender: {
-          id: msg.sender?._id,
-          username: msg.sender?.username,
-          profilePicture: msg.sender?.profilePicture,
-          email: msg.sender?.email,
-        },
-      }))
+      messages.map(async (msg) => {
+        const deleted = isMessageDeletedForEveryone(msg);
+        return {
+          message: deleted ? "" : msg.message?.text || "",
+          messageDetails: deleted ? null : msg.messageDetails,
+          date: msg.createdAt,
+          id: msg._id,
+          replyCount: Number(msg.replyCount || 0),
+          lastReplyAt: msg.lastReplyAt || null,
+          lastReplySenderName: msg.lastReplySenderName || "",
+          isDeleted: deleted,
+          isDeletedForEveryone: deleted,
+          deletedAt: msg.deletedAt || null,
+          deletedBy: msg.deletedBy || "",
+          editedAt: msg.editedAt || null,
+          replyTo: deleted ? null : await formatReplyToForResponse(msg.replyTo),
+          reactions: deleted ? [] : Array.isArray(msg.reactions) ? msg.reactions : [],
+          fromSelf: msg.sender?._id?.toString() === userId,
+          sender: {
+            id: msg.sender?._id,
+            username: msg.sender?.username,
+            profilePicture: msg.sender?.profilePicture,
+            email: msg.sender?.email,
+          },
+        };
+      })
     );
 
     const nextCursor = projectedMessages.length > 0 ? projectedMessages[0].id : null;
+    const newerCursor =
+      projectedMessages.length > 0
+        ? projectedMessages[projectedMessages.length - 1].id
+        : null;
 
     return res.json({
       success: true,
       data: projectedMessages,
       users: chat.users,
-      ...(hasPagination ? { hasMore, nextCursor } : {}),
+      deleteForEveryoneWindowMs: DELETE_FOR_EVERYONE_WINDOW_MS,
+      ...(hasPagination || hasAround
+        ? { hasMore, hasMoreNewer, nextCursor, newerCursor }
+        : {}),
     });
   } catch (error) {
     //console.error("Error fetching group messages:", error);
@@ -1461,6 +1615,9 @@ const startGroupVideoCall = async (req, res) => {
 const sendMessageToChannel = async (req,res)=>{
 try {
   const {channelId, messageContent, messageDetails, replyToMessageId} = req.body;
+  if (!channelId || !hasNonEmptyText(messageContent)) {
+    return res.status(400).json({ message: "Channel ID and non-empty message are required." });
+  }
   const senderId = String(req.identity?.subjectId || "");
   const actor = await findHrmsUserById(senderId);
   const senderName = actor?.username || "Unknown";
@@ -1533,11 +1690,17 @@ const getChannelMessages = async (req, res) => {
     const { channelId, userId } = req.params;
     const rawLimit = req.query.limit;
     const rawBefore = req.query.before;
+    const rawAfter = req.query.after;
+    const rawAround = req.query.around;
     const parsedLimit =
       rawLimit !== undefined && rawLimit !== null && rawLimit !== ""
         ? parseInt(rawLimit, 10)
         : NaN;
     const hasPagination = !Number.isNaN(parsedLimit);
+    const hasAround = Boolean(rawAround && mongoose.isValidObjectId(rawAround));
+    const hasAfter = Boolean(
+      hasPagination && rawAfter && mongoose.isValidObjectId(rawAfter)
+    );
 
     const channel = await Channel.findById(channelId)
       .select("isChannel participants")
@@ -1551,26 +1714,69 @@ const getChannelMessages = async (req, res) => {
       });
     }
 
-    const condition = { channels: channelId, parentMessageId: null };
-    if (hasPagination && rawBefore && mongoose.isValidObjectId(rawBefore)) {
+    const condition = {
+      channels: channelId,
+      parentMessageId: null,
+      "deletedFor.userId": { $ne: String(req.identity?.subjectId || userId) },
+    };
+    if (hasPagination && !hasAround && !hasAfter && rawBefore && mongoose.isValidObjectId(rawBefore)) {
       condition._id = { $lt: rawBefore };
+    } else if (hasAfter && !hasAround) {
+      condition._id = { $gt: rawAfter };
     }
+
+    const channelSelect = {
+      message: 1,
+      messageDetails: 1,
+      sender: 1,
+      createdAt: 1,
+      replyCount: 1,
+      lastReplyAt: 1,
+      lastReplySenderName: 1,
+      isDeleted: 1,
+      isDeletedForEveryone: 1,
+      deletedAt: 1,
+      deletedBy: 1,
+      editedAt: 1,
+      replyTo: 1,
+      reactions: 1,
+    };
 
     let rawMessages;
     let hasMore = false;
-    if (hasPagination) {
+    let hasMoreNewer = false;
+    if (hasAround) {
+      const safeLimit = Math.max(1, Math.min(100, parsedLimit || 30));
+      const half = Math.max(1, Math.floor(safeLimit / 2));
+      const [olderDocs, newerDocs] = await Promise.all([
+        Messages.find({ ...condition, _id: { $lte: rawAround } })
+          .sort({ _id: -1 })
+          .limit(half + 1)
+          .select(channelSelect)
+          .lean(),
+        Messages.find({ ...condition, _id: { $gt: rawAround } })
+          .sort({ _id: 1 })
+          .limit(half + 1)
+          .select(channelSelect)
+          .lean(),
+      ]);
+      hasMore = olderDocs.length > half;
+      hasMoreNewer = newerDocs.length > half;
+      rawMessages = [...olderDocs.slice(0, half).reverse(), ...newerDocs.slice(0, half)];
+    } else if (hasPagination) {
       const safeLimit = Math.max(1, Math.min(100, parsedLimit));
       const docs = await Messages.find(condition)
-        .sort({ _id: -1 })
+        .sort({ _id: hasAfter ? 1 : -1 })
         .limit(safeLimit + 1)
-        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1, replyTo: 1, reactions: 1 })
+        .select(channelSelect)
         .lean();
-      hasMore = docs.length > safeLimit;
-      rawMessages = docs.slice(0, safeLimit).reverse();
+      hasMore = hasAfter ? false : docs.length > safeLimit;
+      hasMoreNewer = hasAfter ? docs.length > safeLimit : false;
+      rawMessages = hasAfter ? docs.slice(0, safeLimit) : docs.slice(0, safeLimit).reverse();
     } else {
       rawMessages = await Messages.find(condition)
         .sort({ createdAt: 1 })
-        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, editedAt: 1, replyTo: 1, reactions: 1 })
+        .select(channelSelect)
         .lean();
     }
 
@@ -1578,30 +1784,40 @@ const getChannelMessages = async (req, res) => {
 
     // Project the messages to match the desired response structure
     const projectedChannelMessages = await Promise.all(
-      messages.map(async (msg) => ({
-        message: msg.message?.text || "",
-        messageDetails: msg.messageDetails,
-        date: msg.createdAt,
-        id: msg._id,
-        replyCount: Number(msg.replyCount || 0),
-        lastReplyAt: msg.lastReplyAt || null,
-        lastReplySenderName: msg.lastReplySenderName || "",
-        isDeleted: Boolean(msg.isDeleted),
-        editedAt: msg.editedAt || null,
-        replyTo: await formatReplyToForResponse(msg.replyTo),
-        reactions: Array.isArray(msg.reactions) ? msg.reactions : [],
-        fromSelf: msg.sender?._id?.toString() === userId,
-        sender: {
-          id: msg.sender?._id,
-          username: msg.sender?.username,
-          profilePicture: msg.sender?.profilePicture,
-          email: msg.sender?.email,
-        },
-      }))
+      messages.map(async (msg) => {
+        const deleted = isMessageDeletedForEveryone(msg);
+        return {
+          message: deleted ? "" : msg.message?.text || "",
+          messageDetails: deleted ? null : msg.messageDetails,
+          date: msg.createdAt,
+          id: msg._id,
+          replyCount: Number(msg.replyCount || 0),
+          lastReplyAt: msg.lastReplyAt || null,
+          lastReplySenderName: msg.lastReplySenderName || "",
+          isDeleted: deleted,
+          isDeletedForEveryone: deleted,
+          deletedAt: msg.deletedAt || null,
+          deletedBy: msg.deletedBy || "",
+          editedAt: msg.editedAt || null,
+          replyTo: deleted ? null : await formatReplyToForResponse(msg.replyTo),
+          reactions: deleted ? [] : Array.isArray(msg.reactions) ? msg.reactions : [],
+          fromSelf: msg.sender?._id?.toString() === userId,
+          sender: {
+            id: msg.sender?._id,
+            username: msg.sender?.username,
+            profilePicture: msg.sender?.profilePicture,
+            email: msg.sender?.email,
+          },
+        };
+      })
     );
 
     const nextCursor =
       projectedChannelMessages.length > 0 ? projectedChannelMessages[0].id : null;
+    const newerCursor =
+      projectedChannelMessages.length > 0
+        ? projectedChannelMessages[projectedChannelMessages.length - 1].id
+        : null;
 
     // Return the response
     return res.status(200).json({
@@ -1609,7 +1825,10 @@ const getChannelMessages = async (req, res) => {
       message: "Messages fetched successfully.",
       data: projectedChannelMessages,
       participants: channel.participants,
-      ...(hasPagination ? { hasMore, nextCursor } : {}),
+      deleteForEveryoneWindowMs: DELETE_FOR_EVERYONE_WINDOW_MS,
+      ...(hasPagination || hasAround
+        ? { hasMore, hasMoreNewer, nextCursor, newerCursor }
+        : {}),
     });
   } catch (error) {
     console.error("Error fetching channel messages:", error);
@@ -1741,6 +1960,9 @@ const getRecentChats = async (req, res) => {
         $match: {
           users: myUsername,
           parentMessageId: null,
+          isDeleted: { $ne: true },
+          isDeletedForEveryone: { $ne: true },
+          "deletedFor.userId": { $ne: String(userId) },
           createdAt: { $gte: fortyEightHoursAgo },
           $and: [
             { $or: [{ chat: { $exists: false } }, { chat: null }] },
@@ -1807,6 +2029,9 @@ const getRecentChats = async (req, res) => {
         {
           $match: {
             chat: { $in: groupIds },
+            isDeleted: { $ne: true },
+            isDeletedForEveryone: { $ne: true },
+            "deletedFor.userId": { $ne: String(userId) },
             createdAt: { $gte: fortyEightHoursAgo },
           },
         },
@@ -2373,6 +2598,8 @@ const getAdminConversationMessages = async (req, res) => {
         messageType: 1,
         call: 1,
         isDeleted: 1,
+        isDeletedForEveryone: 1,
+        deletedAt: 1,
         editedAt: 1,
       })
       .lean();
@@ -2468,17 +2695,20 @@ const getAdminConversationMessages = async (req, res) => {
         const senderAvatar = resolved?.avatar || "";
         const senderRole = resolved?.role || "";
 
+        const deleted = isMessageDeletedForEveryone(msg);
         return {
           id: msg._id,
           senderName,
           senderAvatar,
           senderRole,
-          message: await signSpacesUrl(msg.message?.text || ""),
-          messageDetails: msg.messageDetails || null,
-          messageType: msg.messageType || "text",
-          call: msg.call || null,
+          message: deleted ? "Message deleted by sender" : await signSpacesUrl(msg.message?.text || ""),
+          messageDetails: deleted ? null : msg.messageDetails || null,
+          messageType: deleted ? "text" : msg.messageType || "text",
+          call: deleted ? null : msg.call || null,
           date: msg.createdAt,
-          isDeleted: Boolean(msg.isDeleted),
+          isDeleted: deleted,
+          isDeletedForEveryone: deleted,
+          deletedAt: msg.deletedAt || null,
           editedAt: msg.editedAt || null,
         };
       })
@@ -2592,6 +2822,688 @@ const toggleMessageReaction = async (req, res) => {
   }
 };
 
+const downloadMessageFile = async (req, res) => {
+  try {
+    const { messageId } = req.params;
+    if (!mongoose.isValidObjectId(messageId)) {
+      return res.status(400).json({ status: false, msg: "Invalid message id" });
+    }
+
+    const subjectId = String(req.identity?.subjectId || "");
+    const msg = await Messages.findById(messageId).lean();
+    if (
+      !msg ||
+      isMessageDeletedForEveryone(msg) ||
+      (msg.deletedFor || []).some((d) => String(d.userId) === subjectId)
+    ) {
+      return res.status(404).json({ status: false, msg: "File message not found" });
+    }
+
+    const auth = await authorizeMessageConversation(msg, req.identity);
+    if (!auth.allowed) {
+      return res.status(auth.status || 403).json({ status: false, msg: auth.msg || "Forbidden" });
+    }
+
+    const storedUrl = String(msg.message?.text || "").trim();
+    if (!/^https?:\/\//i.test(storedUrl)) {
+      return res.status(400).json({ status: false, msg: "Message does not contain a downloadable file" });
+    }
+
+    let fallbackName = "file";
+    try {
+      fallbackName = path.basename(new URL(storedUrl).pathname) || "file";
+    } catch {
+      fallbackName = "file";
+    }
+
+    const fileName =
+      msg.messageDetails?.fileName ||
+      msg.messageDetails?.files?.name ||
+      fallbackName;
+    const size = Number(
+      msg.messageDetails?.fileSize || msg.messageDetails?.files?.size || 0
+    );
+    const isInline = req.query.disposition === "inline";
+
+    const signedUrl = await signSpacesUrl(storedUrl, {
+      expiresInSeconds: 90,
+      downloadName: fileName,
+      inline: isInline,
+    });
+
+    return res.status(200).json({
+      status: true,
+      url: signedUrl,
+      fileName,
+      size,
+    });
+  } catch (error) {
+    console.error("downloadMessageFile error:", error.message);
+    return res.status(500).json({ status: false, msg: "Failed to prepare download" });
+  }
+};
+
+const deleteMessage = async (req, res) => {
+  try {
+    const { messageId } = req.params;
+    const scope =
+      req.body?.scope === "everyone" || req.query?.scope === "everyone"
+        ? "everyone"
+        : "me";
+    const subjectId = String(req.identity?.subjectId || "");
+
+    if (!subjectId || !mongoose.isValidObjectId(messageId)) {
+      return res.status(400).json({ status: false, msg: "Valid messageId is required" });
+    }
+
+    const msg = await Messages.findById(messageId).lean();
+    if (!msg) {
+      return res.status(404).json({ status: false, msg: "Message not found" });
+    }
+
+    const auth = await authorizeMessageConversation(msg, req.identity);
+    if (!auth.allowed) {
+      return res.status(auth.status || 403).json({ status: false, msg: auth.msg || "Forbidden" });
+    }
+
+    const conversationType = msg.chat ? "group" : msg.channels ? "channel" : "dm";
+    const conversationId = msg.chat
+      ? String(msg.chat)
+      : msg.channels
+      ? String(msg.channels)
+      : "";
+
+    const io = req.app?.get("io");
+
+    if (scope === "me") {
+      await Messages.updateOne(
+        { _id: messageId, "deletedFor.userId": { $ne: subjectId } },
+        { $push: { deletedFor: { userId: subjectId, at: new Date() } } }
+      );
+      if (io) {
+        io.to(`user:${subjectId}`).emit("message-deleted", {
+          messageId: String(messageId),
+          scope: "me",
+          conversationType,
+          conversationId,
+        });
+      }
+      return res.status(200).json({
+        status: true,
+        messageId: String(messageId),
+        scope: "me",
+      });
+    }
+
+    const actor = await findHrmsUserById(subjectId);
+    const actorNameLower = String(actor?.username || req.identity?.name || "")
+      .trim()
+      .toLowerCase();
+    const isSender =
+      String(msg.sender || "") === subjectId ||
+      (actorNameLower && String(msg.sender || "").trim().toLowerCase() === actorNameLower);
+
+    if (!isSender) {
+      return res.status(403).json({
+        status: false,
+        msg: "You can only delete your own messages for everyone",
+      });
+    }
+
+    const ageMs = Date.now() - new Date(msg.createdAt).getTime();
+    if (ageMs > DELETE_FOR_EVERYONE_WINDOW_MS) {
+      return res.status(403).json({
+        status: false,
+        msg: "Delete for everyone window has expired",
+      });
+    }
+
+    const deletedAt = msg.deletedAt || new Date();
+    if (!isMessageDeletedForEveryone(msg)) {
+      await Messages.updateOne(
+        { _id: messageId },
+        {
+          $set: {
+            isDeleted: true,
+            isDeletedForEveryone: true,
+            deletedAt,
+            deletedBy: subjectId,
+            "message.text": "",
+            messageDetails: null,
+            call: null,
+            reactions: [],
+          },
+        }
+      );
+    }
+
+    const payload = {
+      messageId: String(messageId),
+      scope: "everyone",
+      conversationType,
+      conversationId,
+      deletedAt,
+      deletedBy: subjectId,
+    };
+
+    if (io) {
+      if (msg.chat) {
+        io.to(String(msg.chat)).emit("message-deleted", payload);
+      } else if (msg.channels) {
+        io.to(String(msg.channels)).emit("message-deleted", payload);
+      } else if (Array.isArray(msg.users)) {
+        const orgUsers = await listAuthorizedChatUsers({
+          excludeId: null,
+          orgId: req.identity?.orgId || "",
+          isGlobalSuper: req.identity?.globalRole === "super_admin",
+        });
+        const byName = new Map(
+          (orgUsers || []).map((u) => [String(u.username || "").trim().toLowerCase(), String(u._id)])
+        );
+        for (const uname of msg.users) {
+          const uid = byName.get(String(uname || "").trim().toLowerCase());
+          if (uid) {
+            io.to(`user:${uid}`).emit("message-deleted", payload);
+          } else if (global.onlineUsers?.get(uname)) {
+            io.to(global.onlineUsers.get(uname)).emit("message-deleted", payload);
+          }
+        }
+      }
+    }
+
+    return res.status(200).json({ status: true, ...payload });
+  } catch (error) {
+    console.error("deleteMessage error:", error.message);
+    return res.status(500).json({ status: false, msg: "Failed to delete message" });
+  }
+};
+
+const searchConversationMessages = async (req, res) => {
+  try {
+    const subjectId = String(req.identity?.subjectId || "");
+    const orgId = req.identity?.orgId ? String(req.identity.orgId) : "";
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+
+    const conversationType = String(req.query.conversationType || "").trim().toLowerCase();
+    const conversationId = String(req.query.conversationId || "").trim();
+    const rawQ = String(req.query.q || "").trim().slice(0, 100);
+    const filterType = String(req.query.type || "all").trim().toLowerCase();
+    const fromFilter = String(req.query.from || "").trim();
+    const rawBefore = String(req.query.before || "").trim();
+    const safeLimit = Math.max(1, Math.min(50, parseInt(req.query.limit, 10) || 20));
+
+    if (!subjectId || !["dm", "group", "channel"].includes(conversationType) || !conversationId) {
+      return res.status(400).json({ status: false, msg: "Valid conversationType and conversationId are required" });
+    }
+    if (rawQ.length < 2 && filterType === "all" && (!fromFilter || fromFilter === "all")) {
+      return res.status(200).json({ status: true, data: [], hasMore: false, nextCursor: null });
+    }
+
+    const actor = await findHrmsUserById(subjectId);
+    if (!actor?.username) {
+      return res.status(401).json({ status: false, msg: "Unauthorized" });
+    }
+
+    let baseFilter;
+    if (conversationType === "dm") {
+      if (!mongoose.isValidObjectId(conversationId)) {
+        return res.status(400).json({ status: false, msg: "Invalid user id" });
+      }
+      const peer = await findHrmsUserById(conversationId);
+      if (!peer?.username) {
+        return res.status(404).json({ status: false, msg: "Conversation user not found" });
+      }
+      if (!isGlobalSuper && orgId && peer.orgId && String(peer.orgId) !== orgId) {
+        return res.status(403).json({ status: false, msg: "Forbidden: Cross-organization access denied" });
+      }
+      baseFilter = {
+        users: { $all: [actor.username, peer.username] },
+        $and: [
+          { $or: [{ chat: { $exists: false } }, { chat: null }] },
+          { $or: [{ channels: { $exists: false } }, { channels: null }] },
+        ],
+      };
+    } else if (conversationType === "group") {
+      if (!mongoose.isValidObjectId(conversationId)) {
+        return res.status(400).json({ status: false, msg: "Invalid group id" });
+      }
+      const chat = await Chat.findById(conversationId).select("isGroupChat users groupAdmin").lean();
+      if (!chat || !chat.isGroupChat) {
+        return res.status(404).json({ status: false, msg: "Group not found" });
+      }
+      const member = (chat.users || []).find((u) => String(u?.userId) === subjectId);
+      if (!member || member.status === "left") {
+        return res.status(403).json({ status: false, msg: "Forbidden: Not a group member" });
+      }
+      baseFilter = { chat: conversationId };
+    } else {
+      if (!mongoose.isValidObjectId(conversationId)) {
+        return res.status(400).json({ status: false, msg: "Invalid channel id" });
+      }
+      const channel = await Channel.findById(conversationId).select("isChannel participants privacy status createdBy").lean();
+      if (!channel || !channel.isChannel) {
+        return res.status(404).json({ status: false, msg: "Channel not found" });
+      }
+      const isParticipant = (channel.participants || []).some(
+        (p) => String(p?.user?._id || p?.user || "") === subjectId
+      );
+      const isApprovedPublic = channel.privacy === "public" && channel.status === "approved";
+      if (!isParticipant && !isApprovedPublic && !isGlobalSuper) {
+        return res.status(403).json({ status: false, msg: "Forbidden: Not a channel member" });
+      }
+      baseFilter = { channels: conversationId };
+    }
+
+    const andClauses = [
+      ...(baseFilter.$and || []),
+      { isDeleted: { $ne: true } },
+      { isDeletedForEveryone: { $ne: true } },
+      { "deletedFor.userId": { $ne: subjectId } },
+      { messageType: { $ne: "call" } },
+      { $or: [{ call: null }, { call: { $exists: false } }] },
+    ];
+
+    if (rawQ.length >= 2) {
+      const escaped = rawQ.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const rx = new RegExp(escaped, "i");
+      andClauses.push({
+        $or: [
+          { "message.text": rx },
+          { "messageDetails.fileName": rx },
+          { "replyTo.snippet": rx },
+        ],
+      });
+    }
+
+    if (filterType === "files") {
+      andClauses.push({
+        $or: [
+          { "messageDetails.fileName": { $exists: true, $nin: ["", null] } },
+          { "message.text": { $regex: /^https?:\/\/[^ ]*\.(pdf|docx?|xlsx?|png|jpe?g|webp|webm|mp3|wav)/i } },
+        ],
+      });
+    } else if (filterType === "links") {
+      andClauses.push({
+        "message.text": { $regex: /https?:\/\//i },
+        $or: [
+          { "messageDetails.fileName": { $exists: false } },
+          { "messageDetails.fileName": "" },
+          { "messageDetails.fileName": null },
+        ],
+      });
+    }
+
+    if (fromFilter && fromFilter !== "all") {
+      const targetUserId = fromFilter === "me" ? subjectId : fromFilter;
+      if (mongoose.isValidObjectId(targetUserId)) {
+        const targetUser =
+          targetUserId === subjectId ? actor : await findHrmsUserById(targetUserId);
+        if (targetUser) {
+          andClauses.push({
+            sender: { $in: [String(targetUser._id), targetUser.username] },
+          });
+        }
+      }
+    }
+
+    const finalFilter = { ...baseFilter, $and: andClauses };
+    if (rawBefore && mongoose.isValidObjectId(rawBefore)) {
+      finalFilter._id = { $lt: rawBefore };
+    }
+
+    const docs = await Messages.find(finalFilter)
+      .sort({ _id: -1 })
+      .limit(safeLimit + 1)
+      .select({
+        _id: 1,
+        parentMessageId: 1,
+        sender: 1,
+        senderName: 1,
+        "message.text": 1,
+        "messageDetails.fileName": 1,
+        messageType: 1,
+        createdAt: 1,
+      })
+      .lean();
+
+    const hasMore = docs.length > safeLimit;
+    const pageDocs = docs.slice(0, safeLimit);
+
+    const orgUsers = await listAuthorizedChatUsers({
+      excludeId: null,
+      orgId,
+      isGlobalSuper,
+    });
+    const byId = new Map((orgUsers || []).map((u) => [String(u._id), u]));
+    const byName = new Map(
+      (orgUsers || []).map((u) => [String(u.username || "").trim().toLowerCase(), u])
+    );
+    byId.set(String(actor._id), actor);
+    byName.set(String(actor.username || "").trim().toLowerCase(), actor);
+
+    const results = pageDocs.map((d) => {
+      const rawSender = String(d.sender || "").trim();
+      const matched =
+        byId.get(rawSender) ||
+        byName.get(rawSender.toLowerCase()) ||
+        byName.get(String(d.senderName || "").trim().toLowerCase()) ||
+        null;
+      const rawText = String(d.message?.text || "");
+      const fileName = d.messageDetails?.fileName || "";
+      const isUrl = /^https?:\/\//i.test(rawText);
+      const snippet = fileName
+        ? `File: ${fileName}`
+        : isUrl && rawText.includes("digitaloceanspaces.com")
+        ? "Attachment"
+        : rawText.slice(0, 140);
+
+      return {
+        id: String(d._id),
+        parentMessageId: d.parentMessageId ? String(d.parentMessageId) : null,
+        sender: {
+          id: matched?._id ? String(matched._id) : "",
+          name: matched?.username || "Former User",
+          avatar: matched?.profilePicture || "",
+        },
+        snippet,
+        fileName,
+        messageType: d.messageType || (fileName ? "file" : "text"),
+        createdAt: d.createdAt,
+      };
+    });
+
+    const nextCursor = results.length > 0 ? results[results.length - 1].id : null;
+    return res.status(200).json({ status: true, data: results, hasMore, nextCursor });
+  } catch (error) {
+    console.error("searchConversationMessages error:", error.message);
+    return res.status(500).json({ status: false, msg: "Failed to search messages" });
+  }
+};
+
+const BULK_DELETE_MAX = 100;
+
+const bulkDeleteMessages = async (req, res) => {
+  try {
+    const subjectId = String(req.identity?.subjectId || "");
+    const conversationType = String(req.body?.conversationType || "")
+      .trim()
+      .toLowerCase();
+    const conversationId = String(req.body?.conversationId || "").trim();
+    const scope = req.body?.scope === "everyone" ? "everyone" : "me";
+    const rawIds = Array.isArray(req.body?.messageIds) ? req.body.messageIds : [];
+
+    if (!subjectId) {
+      return res.status(401).json({ status: false, msg: "Unauthorized" });
+    }
+    if (
+      !["dm", "group", "channel"].includes(conversationType) ||
+      !conversationId
+    ) {
+      return res.status(400).json({
+        status: false,
+        msg: "Valid conversationType and conversationId are required",
+      });
+    }
+
+    const dedupedIds = [];
+    const seen = new Set();
+    for (const raw of rawIds) {
+      const idStr = String(raw || "").trim();
+      if (!idStr || seen.has(idStr)) continue;
+      seen.add(idStr);
+      dedupedIds.push(idStr);
+    }
+
+    if (dedupedIds.length === 0) {
+      return res
+        .status(400)
+        .json({ status: false, msg: "messageIds array is required" });
+    }
+    if (dedupedIds.length > BULK_DELETE_MAX) {
+      return res.status(400).json({
+        status: false,
+        msg: `Maximum ${BULK_DELETE_MAX} messages can be deleted at once`,
+      });
+    }
+
+    const orgId = req.identity?.orgId ? String(req.identity.orgId) : "";
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+    const actor = await findHrmsUserById(subjectId);
+    const actorNameLower = String(actor?.username || req.identity?.name || "")
+      .trim()
+      .toLowerCase();
+
+    let peerUser = null;
+    if (conversationType === "group") {
+      if (!mongoose.isValidObjectId(conversationId)) {
+        return res.status(400).json({ status: false, msg: "Invalid group id" });
+      }
+      const chat = await Chat.findById(conversationId)
+        .select("isGroupChat users")
+        .lean();
+      if (!chat || !chat.isGroupChat) {
+        return res.status(404).json({ status: false, msg: "Group not found" });
+      }
+      const isMember = (chat.users || []).some(
+        (u) => String(u.userId || "") === subjectId
+      );
+      if (!isMember) {
+        return res
+          .status(403)
+          .json({ status: false, msg: "Not a member of this group" });
+      }
+    } else if (conversationType === "channel") {
+      if (!mongoose.isValidObjectId(conversationId)) {
+        return res
+          .status(400)
+          .json({ status: false, msg: "Invalid channel id" });
+      }
+      const channel = await Channel.findById(conversationId)
+        .select("isChannel participants")
+        .lean();
+      if (!channel || !channel.isChannel) {
+        return res
+          .status(404)
+          .json({ status: false, msg: "Channel not found" });
+      }
+      const isMember = (channel.participants || []).some(
+        (p) => String(p.userId || "") === subjectId
+      );
+      if (!isMember) {
+        return res
+          .status(403)
+          .json({ status: false, msg: "Not a participant of this channel" });
+      }
+    } else {
+      if (!actor?.username) {
+        return res.status(401).json({ status: false, msg: "Unauthorized" });
+      }
+      const orgUsers = await listAuthorizedChatUsers({
+        excludeId: null,
+        orgId,
+        isGlobalSuper,
+      });
+      peerUser = (orgUsers || []).find(
+        (u) =>
+          String(u?._id || "") === conversationId ||
+          String(u?.username || "").trim().toLowerCase() ===
+            conversationId.toLowerCase()
+      );
+      if (!peerUser?.username) {
+        return res.status(403).json({
+          status: false,
+          msg: "Forbidden: Conversation not accessible in your organization",
+        });
+      }
+    }
+
+    const validIds = dedupedIds.filter((id) => mongoose.isValidObjectId(id));
+    const docs =
+      validIds.length > 0
+        ? await Messages.find({ _id: { $in: validIds } })
+            .select(
+              "_id sender createdAt chat channels users isDeleted isDeletedForEveryone deletedAt deletedBy deletedFor"
+            )
+            .lean()
+        : [];
+
+    const docMap = new Map(docs.map((d) => [String(d._id), d]));
+    const peerNameLower = String(peerUser?.username || "")
+      .trim()
+      .toLowerCase();
+    const now = new Date();
+    const nowMs = now.getTime();
+
+    const bulkOps = [];
+    const results = [];
+    const deletedIds = [];
+
+    for (const id of dedupedIds) {
+      if (!mongoose.isValidObjectId(id)) {
+        results.push({ id, status: "skipped", reason: "invalid_id" });
+        continue;
+      }
+
+      const doc = docMap.get(id);
+      if (!doc) {
+        results.push({ id, status: "skipped", reason: "not_found" });
+        continue;
+      }
+
+      let inConversation = false;
+      if (conversationType === "group") {
+        inConversation = String(doc.chat || "") === conversationId;
+      } else if (conversationType === "channel") {
+        inConversation = String(doc.channels || "") === conversationId;
+      } else {
+        const usersLower = Array.isArray(doc.users)
+          ? doc.users.map((u) => String(u || "").trim().toLowerCase())
+          : [];
+        inConversation =
+          !doc.chat &&
+          !doc.channels &&
+          usersLower.includes(actorNameLower) &&
+          usersLower.includes(peerNameLower);
+      }
+
+      if (!inConversation) {
+        results.push({ id, status: "skipped", reason: "wrong_conversation" });
+        continue;
+      }
+
+      if (scope === "me") {
+        const already = (doc.deletedFor || []).some(
+          (d) => String(d.userId) === subjectId
+        );
+        if (already) {
+          results.push({ id, status: "deleted", reason: "already_deleted" });
+          deletedIds.push(id);
+          continue;
+        }
+        bulkOps.push({
+          updateOne: {
+            filter: { _id: doc._id, "deletedFor.userId": { $ne: subjectId } },
+            update: { $push: { deletedFor: { userId: subjectId, at: now } } },
+          },
+        });
+        results.push({ id, status: "deleted", reason: null });
+        deletedIds.push(id);
+        continue;
+      }
+
+      if (isMessageDeletedForEveryone(doc)) {
+        results.push({ id, status: "deleted", reason: "already_deleted" });
+        deletedIds.push(id);
+        continue;
+      }
+
+      const isSender =
+        String(doc.sender || "") === subjectId ||
+        (actorNameLower &&
+          String(doc.sender || "").trim().toLowerCase() === actorNameLower);
+
+      if (!isSender) {
+        results.push({ id, status: "skipped", reason: "not_sender" });
+        continue;
+      }
+
+      const ageMs = nowMs - new Date(doc.createdAt).getTime();
+      if (ageMs > DELETE_FOR_EVERYONE_WINDOW_MS) {
+        results.push({ id, status: "skipped", reason: "window_expired" });
+        continue;
+      }
+
+      bulkOps.push({
+        updateOne: {
+          filter: { _id: doc._id },
+          update: {
+            $set: {
+              isDeleted: true,
+              isDeletedForEveryone: true,
+              deletedAt: now,
+              deletedBy: subjectId,
+              "message.text": "",
+              messageDetails: null,
+              call: null,
+              reactions: [],
+            },
+          },
+        },
+      });
+      results.push({ id, status: "deleted", reason: null });
+      deletedIds.push(id);
+    }
+
+    if (bulkOps.length > 0) {
+      await Messages.bulkWrite(bulkOps, { ordered: false });
+    }
+
+    const io = req.app?.get("io");
+    if (io && deletedIds.length > 0) {
+      const payload = {
+        messageIds: deletedIds,
+        scope,
+        conversationType,
+        conversationId,
+        deletedAt: now,
+        deletedBy: subjectId,
+      };
+      if (scope === "me") {
+        io.to(`user:${subjectId}`).emit("messages-deleted", payload);
+      } else if (conversationType === "group" || conversationType === "channel") {
+        io.to(String(conversationId)).emit("messages-deleted", payload);
+      } else if (peerUser) {
+        io.to(`user:${subjectId}`).emit("messages-deleted", payload);
+        const peerId = String(peerUser._id || "");
+        if (peerId && peerId !== subjectId) {
+          io.to(`user:${peerId}`).emit("messages-deleted", payload);
+        } else if (global.onlineUsers?.get(peerUser.username)) {
+          io.to(global.onlineUsers.get(peerUser.username)).emit(
+            "messages-deleted",
+            payload
+          );
+        }
+      }
+    }
+
+    return res.status(200).json({
+      status: true,
+      scope,
+      conversationType,
+      conversationId,
+      deletedIds,
+      deletedCount: deletedIds.length,
+      skippedCount: results.length - deletedIds.length,
+      results,
+    });
+  } catch (error) {
+    console.error("bulkDeleteMessages error:", error.message);
+    return res
+      .status(500)
+      .json({ status: false, msg: "Failed to bulk delete messages" });
+  }
+};
+
 module.exports = {
   addMessage,
   getallMessage,
@@ -2603,6 +3515,10 @@ module.exports = {
   getAdminConversations,
   getAdminConversationMessages,
   toggleMessageReaction,
+  downloadMessageFile,
+  deleteMessage,
+  bulkDeleteMessages,
+  searchConversationMessages,
   getUploadFile,
   getUploadFileUrl,
   sendMessageToGroup,

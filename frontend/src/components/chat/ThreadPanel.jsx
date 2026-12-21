@@ -10,10 +10,11 @@ import {
   Trash2,
   Check,
 } from "lucide-react";
-import { threadsRoute } from "../../utilis/APIRoutes";
-import { DownloadProgressButton } from "../../utilis/downloadFile";
+import { threadsRoute, deleteMessageRoute } from "../../utilis/APIRoutes";
+import { DownloadProgressButton, openInlineFile } from "../../utilis/downloadFile";
 import ReadableBytes from "../../utilis/ReadableBytes";
 import { Avatar, IconButton, Spinner, AudioPlayer, EmptyState } from "../ui";
+import { DeleteMessageDialog } from "./DeleteMessageDialog";
 
 function formatTime(ts) {
   if (!ts) return "";
@@ -28,7 +29,7 @@ function formatTime(ts) {
   });
 }
 
-function renderReplyContent(msg) {
+function renderReplyContent(msg, replyId = "") {
   const text = msg?.message || "";
   const isUrl = typeof text === "string" && text.startsWith("http");
   let pathname = "";
@@ -72,7 +73,7 @@ function renderReplyContent(msg) {
       <div className="mt-1 inline-flex items-center gap-2.5 rounded-lg border border-rq-line bg-rq-elevated px-3 py-2 max-w-full">
         <button
           type="button"
-          onClick={() => window.open(text, "_blank")}
+          onClick={() => openInlineFile(replyId, text)}
           className="inline-flex items-center gap-2 text-left hover:opacity-85 transition min-w-0 flex-1"
         >
           {isPdf ? (
@@ -87,7 +88,13 @@ function renderReplyContent(msg) {
             )}
           </div>
         </button>
-        <DownloadProgressButton url={text} fileName={fileName} fileSize={fileSize} compact />
+        <DownloadProgressButton
+          messageId={replyId}
+          url={text}
+          fileName={fileName}
+          fileSize={fileSize}
+          compact
+        />
       </div>
     );
   }
@@ -123,6 +130,8 @@ export default function ThreadPanel({
   const [sending, setSending] = useState(false);
   const [editingId, setEditingId] = useState(null);
   const [editValue, setEditValue] = useState("");
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [isDeleting, setIsDeleting] = useState(false);
 
   const fileInputRef = useRef(null);
   const bottomRef = useRef(null);
@@ -220,22 +229,49 @@ export default function ThreadPanel({
       }
     };
 
+    const handleMessageDeleted = ({ messageId, scope }) => {
+      const targetId = String(messageId || "");
+      if (!targetId) return;
+      if (scope === "me") {
+        setReplies((prev) =>
+          prev.filter((r) => String(r.id || r.Id || "") !== targetId)
+        );
+      } else {
+        setReplies((prev) =>
+          prev.map((r) =>
+            String(r.id || r.Id || "") === targetId
+              ? {
+                  ...r,
+                  isDeleted: true,
+                  isDeletedForEveryone: true,
+                  message: "This message was deleted",
+                  messageDetails: null,
+                }
+              : r
+          )
+        );
+      }
+    };
+
     sock.on("thread-reply-received", handleReplyReceived);
     sock.on("thread-reply-updated", handleReplyUpdated);
     sock.on("thread-reply-deleted", handleReplyDeleted);
+    sock.on("message-deleted", handleMessageDeleted);
 
     return () => {
       sock.off("thread-reply-received", handleReplyReceived);
       sock.off("thread-reply-updated", handleReplyUpdated);
       sock.off("thread-reply-deleted", handleReplyDeleted);
+      sock.off("message-deleted", handleMessageDeleted);
     };
   }, [socket, socketStatus, socketReconnectKey, parentId, mergeReplies, onParentUpdated]);
 
   const handleSendReply = async (e) => {
     e?.preventDefault();
     if (sending || !parentId) return;
-    const trimmed = replyText.trim();
-    if (!trimmed && !selectedFile) return;
+    const trimmed = replyText.replace(/^[\s\u200B\u200C\u200D\uFEFF]+|[\s\u200B\u200C\u200D\uFEFF]+$/g, "");
+    const hasText = trimmed.replace(/[\s\u200B\u200C\u200D\uFEFF]/g, "").length > 0;
+    if (!hasText && !selectedFile) return;
 
     setSending(true);
     try {
@@ -294,23 +330,37 @@ export default function ThreadPanel({
     }
   };
 
-  const handleDeleteReply = async (replyId) => {
+  const handleDeleteReply = async (scope) => {
+    const target = deleteTarget;
+    const replyId = String(target?.id || target?.Id || "");
+    if (!replyId || isDeleting) return;
+    setIsDeleting(true);
     try {
-      const res = await axios.delete(`${threadsRoute}/reply/${replyId}`);
-      if (res.data?.status) {
+      await axios.delete(deleteMessageRoute(replyId), { data: { scope } });
+      if (scope === "me") {
+        setReplies((prev) =>
+          prev.filter((r) => String(r.id || r.Id || "") !== replyId)
+        );
+      } else {
         setReplies((prev) =>
           prev.map((r) =>
-            String(r.id || r.Id) === String(replyId)
-              ? { ...r, isDeleted: true, message: "This message was deleted", messageDetails: null }
+            String(r.id || r.Id || "") === replyId
+              ? {
+                  ...r,
+                  isDeleted: true,
+                  isDeletedForEveryone: true,
+                  message: "This message was deleted",
+                  messageDetails: null,
+                }
               : r
           )
         );
-        if (res.data.parentUpdate) {
-          onParentUpdated?.(res.data.parentUpdate);
-        }
       }
+      setDeleteTarget(null);
     } catch (err) {
       setError(err?.response?.data?.msg || "Failed to delete reply");
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -356,7 +406,7 @@ export default function ThreadPanel({
                   {formatTime(parent?.date)}
                 </span>
               </div>
-              {renderReplyContent(parent)}
+              {renderReplyContent(parent, parentId)}
             </div>
           </div>
         </div>
@@ -429,9 +479,9 @@ export default function ThreadPanel({
                         )}
                       </div>
 
-                      {r.fromSelf && !r.isDeleted && !isEditing && (
+                      {!isEditing && (
                         <div className="opacity-0 group-hover:opacity-100 flex items-center gap-1 transition">
-                          {!String(r.message || "").startsWith("http") && (
+                          {r.fromSelf && !r.isDeleted && !String(r.message || "").startsWith("http") && (
                             <button
                               type="button"
                               onClick={() => {
@@ -446,7 +496,7 @@ export default function ThreadPanel({
                           )}
                           <button
                             type="button"
-                            onClick={() => handleDeleteReply(rid)}
+                            onClick={() => setDeleteTarget(r)}
                             className="p-1 rounded text-rq-muted hover:text-red-500 hover:bg-rq-elevated"
                             title="Delete reply"
                           >
@@ -479,7 +529,7 @@ export default function ThreadPanel({
                         </button>
                       </div>
                     ) : (
-                      renderReplyContent(r)
+                      renderReplyContent(r, rid)
                     )}
                   </div>
                 </div>
@@ -542,6 +592,19 @@ export default function ThreadPanel({
           </button>
         </div>
       </form>
+
+      <DeleteMessageDialog
+        open={Boolean(deleteTarget)}
+        canDeleteForEveryone={Boolean(
+          deleteTarget?.fromSelf &&
+            !(deleteTarget?.isDeletedForEveryone || deleteTarget?.isDeleted) &&
+            deleteTarget?.date &&
+            Date.now() - new Date(deleteTarget.date).getTime() <= 48 * 60 * 60 * 1000
+        )}
+        loading={isDeleting}
+        onConfirm={handleDeleteReply}
+        onClose={() => setDeleteTarget(null)}
+      />
     </aside>
   );
 }

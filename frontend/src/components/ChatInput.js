@@ -20,6 +20,8 @@ const ChatInput = ({
   isUploadingFile = false,
   replyingTo = null,
   onCancelReply,
+  onTypingStart,
+  onTypingStop,
 }) => {
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [msg, setMsg] = useState("");
@@ -33,6 +35,26 @@ const ChatInput = ({
   const attachButtonRef = useRef(null);
   const emojiPickerRef = useRef(null);
   const emojiButtonRef = useRef(null);
+  const typingActiveRef = useRef(false);
+  const lastTypingEmitRef = useRef(0);
+  const typingStopTimerRef = useRef(null);
+
+  const stopTypingNow = React.useCallback(() => {
+    if (typingStopTimerRef.current) {
+      clearTimeout(typingStopTimerRef.current);
+      typingStopTimerRef.current = null;
+    }
+    if (typingActiveRef.current) {
+      typingActiveRef.current = false;
+      onTypingStop?.();
+    }
+  }, [onTypingStop]);
+
+  useEffect(() => {
+    return () => {
+      stopTypingNow();
+    };
+  }, [currentChat?._id, stopTypingNow]);
 
   useEffect(() => {
     if (replyingTo) {
@@ -124,23 +146,27 @@ const ChatInput = ({
   };
 
  // Message handling logic based on current chat type
+const cleanMessageText = (val) =>
+  String(val || "").replace(/^[\s\u200B\u200C\u200D\uFEFF]+|[\s\u200B\u200C\u200D\uFEFF]+$/g, "");
+
+const hasVisibleMessageText = (val) =>
+  String(val || "").replace(/[\s\u200B\u200C\u200D\uFEFF]/g, "").length > 0;
+
 const sendChat = (event) => {
   event.preventDefault();
+  const trimmed = cleanMessageText(msg);
+  if (!hasVisibleMessageText(trimmed)) return;
 
-  if (msg.length > 0) {
-    if (currentChat.isGroupChat) {
-      // If it's a group chat, use handleSendMsg
-      handleSendMsg(msg);
-    } else if (currentChat.isChannel) {
-      // If it's a channel, use handleChannelMsg
-      handleChannelMsg(msg);
-    } else {
-      // Default: use handleSendMsg for one-to-one chat
-      handleSendMsg(msg);
-    }
-    setMsg(""); // Clear the input field
-    setShowEmojiPicker(false);
+  if (currentChat.isGroupChat) {
+    handleSendMsg(trimmed);
+  } else if (currentChat.isChannel) {
+    handleChannelMsg(trimmed);
+  } else {
+    handleSendMsg(trimmed);
   }
+  stopTypingNow();
+  setMsg(""); // Clear the input field
+  setShowEmojiPicker(false);
 };
 
 // const sendFile = () => {
@@ -258,9 +284,27 @@ setModal(false);
           placeholder={placeholderText}
           value={msg}
           onChange={(e) => {
-            setMsg(e.target.value);
-            setGrpMsgs(e.target.value);
+            const nextVal = e.target.value;
+            setMsg(nextVal);
+            setGrpMsgs(nextVal);
+            if (hasVisibleMessageText(nextVal)) {
+              const now = Date.now();
+              if (!typingActiveRef.current || now - lastTypingEmitRef.current >= 2500) {
+                typingActiveRef.current = true;
+                lastTypingEmitRef.current = now;
+                onTypingStart?.();
+              }
+              if (typingStopTimerRef.current) {
+                clearTimeout(typingStopTimerRef.current);
+              }
+              typingStopTimerRef.current = setTimeout(() => {
+                stopTypingNow();
+              }, 3000);
+            } else {
+              stopTypingNow();
+            }
           }}
+          onBlur={stopTypingNow}
           className="w-full bg-transparent text-sm text-rq-text placeholder:text-rq-faint px-4 py-3 focus:outline-none"
         />
 
@@ -296,7 +340,7 @@ setModal(false);
 
           <button
             type="submit"
-            disabled={msg.length === 0 || isSending}
+            disabled={!hasVisibleMessageText(msg) || isSending}
             aria-label="Send message"
             className="inline-flex items-center justify-center bg-rq-accent hover:bg-[#115E59] text-white rounded-lg px-3 py-1.5 text-xs font-medium disabled:bg-rq-line disabled:text-rq-faint dark:disabled:bg-rq-accent dark:disabled:text-white dark:disabled:opacity-40 disabled:cursor-not-allowed transition"
           >

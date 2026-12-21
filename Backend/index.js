@@ -359,7 +359,117 @@ io.on("connection", (socket) => {
     }
   });
 
+  socket.on("typing:start", (data = {}) => {
+    const uid = socket.identity?.subjectId;
+    const uname = socket.identity?.username;
+    const type = data?.conversationType;
+    const convId = String(data?.conversationId || "").trim();
+    if (!uid || !uname || !["dm", "group", "channel"].includes(type)) return;
+
+    const rateKey = `${type}:${convId || data?.toUsername || ""}`;
+    if (!socket.typingRates) socket.typingRates = new Map();
+    const now = Date.now();
+    const prevAt = socket.typingRates.get(rateKey) || 0;
+    if (now - prevAt < 900) return;
+    socket.typingRates.set(rateKey, now);
+
+    if (!socket.typingActive) socket.typingActive = new Map();
+
+    if (type === "dm") {
+      const toUsername = String(data?.toUsername || "").trim();
+      if (!toUsername || toUsername.toLowerCase() === uname.toLowerCase()) return;
+      const targets = getTargetSocketIds(toUsername).filter((sid) =>
+        isSameOrgTarget(socket, sid)
+      );
+      if (targets.length === 0) return;
+      socket.typingActive.set(`dm:${toUsername}`, {
+        conversationType: "dm",
+        toUsername,
+      });
+      const payload = {
+        conversationType: "dm",
+        conversationId: String(uid),
+        user: { id: String(uid), name: uname },
+      };
+      for (const sid of targets) {
+        socket.to(sid).emit("typing:start", payload);
+      }
+      return;
+    }
+
+    if (!convId || !mongoose.isValidObjectId(convId) || !socket.rooms.has(convId)) {
+      return;
+    }
+    socket.typingActive.set(`${type}:${convId}`, {
+      conversationType: type,
+      conversationId: convId,
+    });
+    socket.to(convId).emit("typing:start", {
+      conversationType: type,
+      conversationId: convId,
+      user: { id: String(uid), name: uname },
+    });
+  });
+
+  socket.on("typing:stop", (data = {}) => {
+    const uid = socket.identity?.subjectId;
+    const uname = socket.identity?.username;
+    const type = data?.conversationType;
+    const convId = String(data?.conversationId || "").trim();
+    if (!uid || !uname || !["dm", "group", "channel"].includes(type)) return;
+
+    if (type === "dm") {
+      const toUsername = String(data?.toUsername || "").trim();
+      if (!toUsername) return;
+      socket.typingActive?.delete(`dm:${toUsername}`);
+      const targets = getTargetSocketIds(toUsername).filter((sid) =>
+        isSameOrgTarget(socket, sid)
+      );
+      const payload = {
+        conversationType: "dm",
+        conversationId: String(uid),
+        user: { id: String(uid), name: uname },
+      };
+      for (const sid of targets) {
+        socket.to(sid).emit("typing:stop", payload);
+      }
+      return;
+    }
+
+    if (!convId || !socket.rooms.has(convId)) return;
+    socket.typingActive?.delete(`${type}:${convId}`);
+    socket.to(convId).emit("typing:stop", {
+      conversationType: type,
+      conversationId: convId,
+      user: { id: String(uid), name: uname },
+    });
+  });
+
   socket.on("disconnect", () => {
+    if (socket.typingActive && socket.typingActive.size > 0 && socket.identity?.subjectId) {
+      const uid = String(socket.identity.subjectId);
+      const uname = socket.identity.username || "User";
+      for (const entry of socket.typingActive.values()) {
+        if (entry.conversationType === "dm" && entry.toUsername) {
+          for (const sid of getTargetSocketIds(entry.toUsername)) {
+            if (isSameOrgTarget(socket, sid)) {
+              socket.to(sid).emit("typing:stop", {
+                conversationType: "dm",
+                conversationId: uid,
+                user: { id: uid, name: uname },
+              });
+            }
+          }
+        } else if (entry.conversationId) {
+          socket.to(entry.conversationId).emit("typing:stop", {
+            conversationType: entry.conversationType,
+            conversationId: entry.conversationId,
+            user: { id: uid, name: uname },
+          });
+        }
+      }
+      socket.typingActive.clear();
+    }
     const userId = socket.identity?.username || [...onlineUsers].find(
       ([, sockId]) => sockId === socket.id
     )?.[0];
@@ -441,7 +551,8 @@ io.on("connection", (socket) => {
   //Messages (derive sender from socket.identity, support multi-tab delivery)
   socket.on("send-msg", (data, ack) => {
     const verifiedFrom = socket.identity?.username;
-    if (!verifiedFrom || !data?.to) {
+    const cleanText = String(data?.message || "").replace(/[\s\u200B\u200C\u200D\uFEFF]/g, "");
+    if (!verifiedFrom || !data?.to || !cleanText) {
       if (typeof ack === "function") ack({ ok: false, delivered: false });
       return;
     }
@@ -529,8 +640,9 @@ io.on("connection", (socket) => {
   socket.on("send-group-msg", (data, ack) => {
     const { chatId, message, chatName, id, date } = data || {};
     const room = String(chatId || "");
-    if (!room || !socket.rooms.has(room)) {
-      if (typeof ack === "function") ack({ ok: false, error: "Unauthorized room" });
+    const cleanText = String(message || "").replace(/[\s\u200B\u200C\u200D\uFEFF]/g, "");
+    if (!room || !socket.rooms.has(room) || !cleanText) {
+      if (typeof ack === "function") ack({ ok: false, error: "Invalid message or unauthorized room" });
       return;
     }
     const verifiedUsername = socket.identity?.username || "Unknown";
@@ -860,8 +972,9 @@ io.on("connection", (socket) => {
   socket.on("send-channel-msg", (data, ack) => {
     const { channelId, message, id, date } = data || {};
     const room = String(channelId || "");
-    if (!room || !socket.rooms.has(room)) {
-      if (typeof ack === "function") ack({ ok: false, error: "Unauthorized channel room" });
+    const cleanText = String(message || "").replace(/[\s\u200B\u200C\u200D\uFEFF]/g, "");
+    if (!room || !socket.rooms.has(room) || !cleanText) {
+      if (typeof ack === "function") ack({ ok: false, error: "Invalid message or unauthorized channel room" });
       return;
     }
     const verifiedUsername = socket.identity?.username || "Unknown";

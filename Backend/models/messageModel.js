@@ -96,6 +96,30 @@ const MessageSchema = mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    isDeletedForEveryone: {
+      type: Boolean,
+      default: false,
+    },
+    deletedAt: {
+      type: Date,
+      default: null,
+    },
+    deletedBy: {
+      type: String,
+      default: "",
+    },
+    deletedFor: {
+      type: [
+        new mongoose.Schema(
+          {
+            userId: { type: String, required: true },
+            at: { type: Date, default: Date.now },
+          },
+          { _id: false }
+        ),
+      ],
+      default: [],
+    },
     editedAt: {
       type: Date,
       default: null,

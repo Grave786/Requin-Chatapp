@@ -71,7 +71,13 @@ const getSavedItems = async (req, res) => {
     const enriched = [];
     for (const saved of allSaved) {
       const msg = msgMap.get(String(saved.messageId));
-      const unavailable = !msg || Boolean(msg.isDeleted);
+      const deletedForMe = Boolean(
+        msg && (msg.deletedFor || []).some((d) => String(d.userId) === ownerId)
+      );
+      const deletedForEveryone = Boolean(
+        msg && (msg.isDeletedForEveryone || msg.isDeleted)
+      );
+      const unavailable = !msg || deletedForMe || deletedForEveryone;
 
       let senderName = "Unknown";
       let senderAvatar = "";

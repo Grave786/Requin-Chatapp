@@ -1,4 +1,4 @@
-const {addMessage, getallMessage, getRecentChats, markMessagesDelivered, markMessagesRead, finalizeCallMessage, getMsgHistory, getAdminConversations, getAdminConversationMessages, toggleMessageReaction, getUploadFile, getUploadFileUrl,startCall,startVideoCall, getaudioUrl, sendMessageToGroup, getGroupMessages, getUploadFileForGroup, getAudioUrlForGroup, startGroupCall, startGroupVideoCall, sendMessageToChannel, getChannelMessages, getUploadFileForChannel, getAudioForChannel } = require("../controllers/messagesController");
+const {addMessage, getallMessage, getRecentChats, markMessagesDelivered, markMessagesRead, finalizeCallMessage, getMsgHistory, getAdminConversations, getAdminConversationMessages, toggleMessageReaction, downloadMessageFile, deleteMessage, bulkDeleteMessages, searchConversationMessages, getUploadFile, getUploadFileUrl,startCall,startVideoCall, getaudioUrl, sendMessageToGroup, getGroupMessages, getUploadFileForGroup, getAudioUrlForGroup, startGroupCall, startGroupVideoCall, sendMessageToChannel, getChannelMessages, getUploadFileForChannel, getAudioForChannel } = require("../controllers/messagesController");
 const { getThreadReplies, createThreadReply, updateThreadReply, deleteThreadReply, listUserThreads } = require("../controllers/threadController");
 const { verifyToken, requireSuperAdmin, requirePermission } = require("../middleware/authMiddleware");
 const { uploadRateLimiter } = require("../middleware/rateLimitMiddleware");
@@ -9,10 +9,14 @@ const router = express.Router();
 router.use(verifyToken);
 
 router.get("/recent", requirePermission("chat:read"), getRecentChats);
+router.get("/search", uploadRateLimiter, requirePermission("chat:read"), searchConversationMessages);
 router.post("/mark-delivered", requirePermission("chat:read"), markMessagesDelivered);
 router.post("/mark-read", requirePermission("chat:read"), markMessagesRead);
 router.put("/call/:id/finalize", requirePermission("chat:read"), finalizeCallMessage);
 router.post("/:messageId/react", requirePermission("chat:read"), toggleMessageReaction);
+router.get("/:messageId/download", requirePermission("chat:read"), downloadMessageFile);
+router.post("/bulk-delete", uploadRateLimiter, requirePermission("chat:read"), bulkDeleteMessages);
+router.delete("/:messageId", uploadRateLimiter, requirePermission("chat:read"), deleteMessage);
 router.get("/threads/list", requirePermission("chat:read"), listUserThreads);
 router.get("/threads/:parentMessageId", requirePermission("chat:read"), getThreadReplies);
 router.post("/threads/:parentMessageId/reply", requirePermission("chat:send"), uploadRateLimiter, createThreadReply);

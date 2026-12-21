@@ -19,6 +19,7 @@ export default function RecentSection({
   channels = [],
   notifications = [],
   onlineUsers = [],
+  typingByConv = {},
   currentChat,
   changeChat,
   changeChannel,
@@ -155,11 +156,19 @@ export default function RecentSection({
             );
 
             if (type === "group") {
+              const isTyping = Object.keys(typingByConv[`group:${item._id}`] || {}).length > 0;
               return (
                 <SidebarItem
                   key={`group-${item._id}`}
                   icon={Users}
                   label={item.chatName}
+                  trailing={
+                    isTyping ? (
+                      <span className="text-[11px] font-medium text-rq-accent animate-pulse truncate">
+                        typing...
+                      </span>
+                    ) : null
+                  }
                   active={isActive}
                   onClick={() => changeChat?.(item)}
                 />
@@ -167,11 +176,19 @@ export default function RecentSection({
             }
 
             if (type === "channel") {
+              const isTyping = Object.keys(typingByConv[`channel:${item._id}`] || {}).length > 0;
               return (
                 <SidebarItem
                   key={`channel-${item._id}`}
                   icon={Hash}
                   label={item.name || "Unnamed channel"}
+                  trailing={
+                    isTyping ? (
+                      <span className="text-[11px] font-medium text-rq-accent animate-pulse truncate">
+                        typing...
+                      </span>
+                    ) : null
+                  }
                   active={isActive}
                   onClick={() => (changeChannel ? changeChannel(item) : changeChat?.(item))}
                 />
@@ -185,6 +202,7 @@ export default function RecentSection({
             const isOnline = onlineUsers?.some(
               (user) => user?.userId === item.username
             );
+            const isTyping = Object.keys(typingByConv[`dm:${item._id}`] || {}).length > 0;
             const presenceMeta = getPresenceMeta(item?.presence);
             const customText = formatCustomStatusText(item);
 
@@ -202,7 +220,11 @@ export default function RecentSection({
                 }
                 label={item.username}
                 trailing={
-                  !unreadCount && customText ? (
+                  isTyping ? (
+                    <span className="text-[11px] font-medium text-rq-accent animate-pulse truncate max-w-[80px] min-w-0">
+                      typing...
+                    </span>
+                  ) : !unreadCount && customText ? (
                     <span
                       className={`text-[11px] truncate max-w-[80px] min-w-0 ${
                         isActive

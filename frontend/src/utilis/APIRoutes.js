@@ -59,3 +59,7 @@ export const adminUsersRoute = `${host}/api/auth/admin/users`
 export const adminChatHistoryRoute = `${host}/api/messages/admin/conversations`
 export const messageReactRoute = (messageId) => `${host}/api/messages/${messageId}/react`
 export const iceServersRoute = `${host}/api/calls/ice-servers`
+export const messageDownloadRoute = (messageId) => `${host}/api/messages/${messageId}/download`
+export const deleteMessageRoute = (messageId) => `${host}/api/messages/${messageId}`
+export const bulkDeleteMessagesRoute = `${host}/api/messages/bulk-delete`
+export const searchMessagesRoute = `${host}/api/messages/search`

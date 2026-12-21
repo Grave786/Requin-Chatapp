@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { getAllMessageHistory } from '../utilis/APIRoutes';
 import ReadableBytes from '../utilis/ReadableBytes';
-import { DownloadProgressButton } from '../utilis/downloadFile';
+import { DownloadProgressButton, openInlineFile } from '../utilis/downloadFile';
 import PreviewPdf from './PreviewPdf';
 import PreviewImages from './PreviewImages';
 import { EmptyState, ModalShell, Spinner } from './ui';
@@ -100,7 +100,7 @@ const SharedFiles = ({ currentUser }) => {
       setMsgId(item._id);
       setOpenPdfFile(true);
     } else if (item.url) {
-      window.open(item.url, '_blank', 'noopener,noreferrer');
+      openInlineFile(item._id, item.url);
     }
   };
 
@@ -278,6 +278,7 @@ const SharedFiles = ({ currentUser }) => {
                       <span>Open</span>
                     </button>
                     <DownloadProgressButton
+                      messageId={item._id}
                       url={item.url}
                       fileName={item.fileName}
                       fileSize={item.fileSize || 0}

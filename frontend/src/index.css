@@ -314,6 +314,28 @@ body {
   animation: rqShimmer 1.4s ease-in-out infinite;
 }
 
+@keyframes rqTypingBounce {
+  0%, 60%, 100% {
+    transform: translateY(0);
+    opacity: 0.45;
+  }
+  30% {
+    transform: translateY(-4px);
+    opacity: 1;
+  }
+}
+
+.rq-typing-dot {
+  animation: rqTypingBounce 1.2s infinite ease-in-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rq-typing-dot {
+    animation: none;
+    opacity: 0.7;
+  }
+}
+
 :root {
   --rq-app: #F4F3EE;
   --rq-sidebar: #EAE8E1;

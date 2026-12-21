@@ -67,17 +67,21 @@ function projectThreadMessage(doc, identity, hrmsById = new Map(), hrmsByName = 
     String(doc.sender || "") === subjectId ||
     String(doc.sender || "").trim().toLowerCase() === usernameLower;
 
+  const deleted = Boolean(doc.isDeletedForEveryone || doc.isDeleted);
   return {
     id: doc._id,
     Id: doc._id,
     parentMessageId: doc.parentMessageId || null,
-    message: doc.isDeleted ? "This message was deleted" : doc.message?.text || "",
-    messageDetails: doc.isDeleted ? null : doc.messageDetails || null,
-    messageType: doc.messageType || "text",
-    call: doc.call || null,
+    message: deleted ? "This message was deleted" : doc.message?.text || "",
+    messageDetails: deleted ? null : doc.messageDetails || null,
+    messageType: deleted ? "text" : doc.messageType || "text",
+    call: deleted ? null : doc.call || null,
     date: doc.createdAt,
     editedAt: doc.editedAt || null,
-    isDeleted: Boolean(doc.isDeleted),
+    isDeleted: deleted,
+    isDeletedForEveryone: deleted,
+    deletedAt: doc.deletedAt || null,
+    deletedBy: doc.deletedBy || "",
     replyCount: Number(doc.replyCount || 0),
     lastReplyAt: doc.lastReplyAt || null,
     lastReplySenderName: doc.lastReplySenderName || "",
@@ -119,7 +123,10 @@ const getThreadReplies = async (req, res) => {
     const rawLimit = Math.max(1, Math.min(100, Number(req.query.limit) || 50));
     const rawBefore = req.query.before;
 
-    const query = { parentMessageId: parentDoc._id };
+    const query = {
+      parentMessageId: parentDoc._id,
+      "deletedFor.userId": { $ne: String(req.identity.subjectId) },
+    };
     if (rawBefore) {
       const beforeDate = new Date(rawBefore);
       if (!isNaN(beforeDate.getTime())) {

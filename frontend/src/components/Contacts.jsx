@@ -15,6 +15,7 @@ const Contacts = ({
   userDetails,
   changeChat,
   onlineUsers,
+  typingByConv = {},
   notifications,
   showChat,
   handleShowChat,
@@ -167,18 +168,28 @@ const Contacts = ({
           />
         ) : (
           <>
-            {groupChats?.map((group, index) => (
-              <SidebarItem
-                key={group._id}
-                icon={Users}
-                label={group.chatName}
-                active={currentChat?._id === group._id || index === currentSelectedGroup}
-                onClick={() => {
-                  setCurrentSelectedGroup(index);
-                  handleChangeGroupChat(index, group);
-                }}
-              />
-            ))}
+            {groupChats?.map((group, index) => {
+              const isTyping = Object.keys(typingByConv[`group:${group._id}`] || {}).length > 0;
+              return (
+                <SidebarItem
+                  key={group._id}
+                  icon={Users}
+                  label={group.chatName}
+                  trailing={
+                    isTyping ? (
+                      <span className="text-[11px] font-medium text-rq-accent animate-pulse truncate">
+                        typing...
+                      </span>
+                    ) : null
+                  }
+                  active={currentChat?._id === group._id || index === currentSelectedGroup}
+                  onClick={() => {
+                    setCurrentSelectedGroup(index);
+                    handleChangeGroupChat(index, group);
+                  }}
+                />
+              );
+            })}
             {hasMoreGroups && (
               <button
                 type="button"
@@ -222,6 +233,7 @@ const Contacts = ({
               const isOnline = onlineUsers?.some(
                 (user) => user?.userId === contact.username
               );
+              const isTyping = Object.keys(typingByConv[`dm:${contact._id}`] || {}).length > 0;
               const presenceMeta = getPresenceMeta(contact?.presence);
               const customText = formatCustomStatusText(contact);
 
@@ -239,7 +251,11 @@ const Contacts = ({
                   }
                   label={contact.username}
                   trailing={
-                    !thisUserNotifications?.length && customText ? (
+                    isTyping ? (
+                      <span className="text-[11px] font-medium text-rq-accent animate-pulse truncate max-w-[80px] min-w-0">
+                        typing...
+                      </span>
+                    ) : !thisUserNotifications?.length && customText ? (
                       <span className="text-[11px] text-rq-muted truncate max-w-[88px]">
                         {customText}
                       </span>

@@ -19,6 +19,8 @@ import {
   markReadRoute,
   threadsRoute,
   messageReactRoute,
+  deleteMessageRoute,
+  bulkDeleteMessagesRoute,
 } from "../utilis/APIRoutes";
 import { getPresenceMeta, formatCustomStatusText } from "../utilis/userStatus";
 import { toast } from "react-toastify";
@@ -26,10 +28,14 @@ import VoiceCall from "./VoiceCall";
 import VideoCall from "./VideoCall";
 import { IoMdNotifications } from "react-icons/io";
 import { BsFillFilePdfFill } from "react-icons/bs";
-import { Users, Hash, Info, MessageSquare, Menu, RefreshCw, ArrowDown } from "lucide-react";
+import { Users, Hash, Info, MessageSquare, Menu, RefreshCw, ArrowDown, Search } from "lucide-react";
 import { Avatar, IconButton, EmptyState, Skeleton } from "./ui";
 import { MessageRow } from "./chat/MessageRow";
 import { DateDivider } from "./chat/DateDivider";
+import { DeleteMessageDialog } from "./chat/DeleteMessageDialog";
+import { TypingIndicator } from "./chat/TypingIndicator";
+import { ChatSearchBar } from "./chat/ChatSearchBar";
+import { SelectionBar } from "./chat/SelectionBar";
 import { touchRecent } from "../utilis/recentChats";
 
 const ThreadPanel = lazyWithRetry(() => import("./chat/ThreadPanel"));
@@ -37,6 +43,44 @@ const ContactChatDetails = lazyWithRetry(() => import("./ContactChatDetails"));
 const UpdateGroupDetails = lazyWithRetry(() => import("./UpdateGroupDetails"));
 
 const MESSAGE_PAGE_SIZE = 30;
+const MAX_BULK_SELECT = 100;
+
+function applyDeletedIdsToList(prev, ids, scope, deletedAt, deletedBy) {
+  const idSet = new Set((ids || []).map((id) => String(id || "")));
+  if (idSet.size === 0) return prev;
+  if (scope === "me") {
+    return prev.filter((m) => !idSet.has(String(m.id || m.Id || m._id || "")));
+  }
+  const ts = deletedAt || new Date().toISOString();
+  return prev.map((m) => {
+    const mid = String(m.id || m.Id || m._id || "");
+    if (idSet.has(mid)) {
+      return {
+        ...m,
+        isDeleted: true,
+        isDeletedForEveryone: true,
+        deletedAt: ts,
+        deletedBy: deletedBy || "",
+        message: "",
+        messageDetails: null,
+        call: null,
+        reactions: [],
+      };
+    }
+    if (m.replyTo && idSet.has(String(m.replyTo.messageId))) {
+      return {
+        ...m,
+        replyTo: {
+          ...m.replyTo,
+          type: "deleted",
+          snippet: "Message deleted",
+          thumbnailUrl: "",
+        },
+      };
+    }
+    return m;
+  });
+}
 
 const SKELETON_ROWS = [
   { w1: "w-3/4", w2: "w-1/2" },
@@ -89,7 +133,7 @@ function mergeUniqueMessages(existing, incoming, { prepend = false } = {}) {
   return result;
 }
 
-function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUsers, onOpenSidebar, socketStatus = "connected", socketReconnectKey = 0, onStartVoiceCall, onStartVideoCall, isCallCoveringChat = false, savedMessageIds, onToggleSave, initialThreadParentId = null, onClearInitialThread, jumpToMessageId = null, onClearJumpToMessage }) {
+function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUsers, typingUsers = [], onOpenSidebar, socketStatus = "connected", socketReconnectKey = 0, onStartVoiceCall, onStartVideoCall, isCallCoveringChat = false, savedMessageIds, onToggleSave, initialThreadParentId = null, onClearInitialThread, jumpToMessageId = null, onClearJumpToMessage }) {
   const [messages, setMessages] = useState([]);
   const [arrivalMessage, setArrivalMessage] = useState(null);
   const [OpenContactDetails, setOpenContactDetails] = useState(false);
@@ -98,16 +142,29 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
   const [users, setUsers] = useState([]);
   const [isInitialLoading, setIsInitialLoading] = useState(true);
   const [isLoadingOlder, setIsLoadingOlder] = useState(false);
+  const [isLoadingNewer, setIsLoadingNewer] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [isUploadingFile, setIsUploadingFile] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [nextCursor, setNextCursor] = useState(null);
+  const [hasMoreNewer, setHasMoreNewer] = useState(false);
+  const [newerCursor, setNewerCursor] = useState(null);
+  const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [activeSearchHitId, setActiveSearchHitId] = useState(null);
   const [activeThreadParent, setActiveThreadParent] = useState(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState(null);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [replyingTo, setReplyingTo] = useState(null);
   const [activePopoverId, setActivePopoverId] = useState(null);
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState(() => new Set());
+  const [isBulkDeleteOpen, setIsBulkDeleteOpen] = useState(false);
+  const [isDeletingMsg, setIsDeletingMsg] = useState(false);
+  const [deleteWindowMs, setDeleteWindowMs] = useState(48 * 60 * 60 * 1000);
+  const lastSelectedIdRef = useRef(null);
 
   const messagesContainerRef = useRef(null);
   const topSentinelRef = useRef(null);
@@ -118,6 +175,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
   const scrollSnapshotRef = useRef(null);
   const activeAbortRef = useRef(null);
   const olderInFlightRef = useRef(false);
+  const newerInFlightRef = useRef(false);
   const refreshInFlightRef = useRef(false);
   const pendingStatusUpdatesRef = useRef(new Map());
 
@@ -129,14 +187,19 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
   };
 
   const fetchMessagesPage = useCallback(
-    async ({ before = null, mode = "initial", signal } = {}) => {
+    async ({ before = null, after = null, around = null, mode = "initial", signal } = {}) => {
       if (!currentChat || !userDetails?._id) return null;
 
       if (currentChat.isChannel) {
         const response = await axios.get(
           `${getChannelMessagesRoute}/${currentChat._id}/${userDetails._id}`,
           {
-            params: { limit: MESSAGE_PAGE_SIZE, ...(before ? { before } : {}) },
+            params: {
+              limit: MESSAGE_PAGE_SIZE,
+              ...(before ? { before } : {}),
+              ...(after ? { after } : {}),
+              ...(around ? { around } : {}),
+            },
             signal,
           }
         );
@@ -155,7 +218,9 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
             typeof response.data.hasMore === "boolean"
               ? response.data.hasMore
               : (response.data.data || []).length === MESSAGE_PAGE_SIZE,
+          hasMoreNewer: Boolean(response.data.hasMoreNewer),
           nextCursor: response.data.nextCursor || null,
+          newerCursor: response.data.newerCursor || null,
         };
       }
 
@@ -163,7 +228,12 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
         const response = await axios.get(
           `${getGroupMessagesRoute}/${currentChat._id}/${userDetails._id}`,
           {
-            params: { limit: MESSAGE_PAGE_SIZE, ...(before ? { before } : {}) },
+            params: {
+              limit: MESSAGE_PAGE_SIZE,
+              ...(before ? { before } : {}),
+              ...(after ? { after } : {}),
+              ...(around ? { around } : {}),
+            },
             signal,
           }
         );
@@ -181,13 +251,18 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
             socket.current?.emit("join chat", currentChat._id, userDetails._id);
           }
         }
+        if (response.data?.deleteForEveryoneWindowMs) {
+          setDeleteWindowMs(Number(response.data.deleteForEveryoneWindowMs));
+        }
         return {
           items: response.data.data || [],
           hasMore:
             typeof response.data.hasMore === "boolean"
               ? response.data.hasMore
               : (response.data.data || []).length === MESSAGE_PAGE_SIZE,
+          hasMoreNewer: Boolean(response.data.hasMoreNewer),
           nextCursor: response.data.nextCursor || null,
+          newerCursor: response.data.newerCursor || null,
         };
       }
 
@@ -198,9 +273,16 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
           to: currentChat.username,
           limit: MESSAGE_PAGE_SIZE,
           ...(before ? { before } : {}),
+          ...(after ? { after } : {}),
+          ...(around ? { around } : {}),
         },
         { signal }
       );
+      if (response.data?.deleteForEveryoneWindowMs) {
+        setDeleteWindowMs(Number(response.data.deleteForEveryoneWindowMs));
+      } else if (response.headers?.["x-delete-window-ms"]) {
+        setDeleteWindowMs(Number(response.headers["x-delete-window-ms"]));
+      }
       const list = Array.isArray(response.data)
         ? response.data
         : response.data?.data || [];
@@ -210,7 +292,9 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
           typeof response.data?.hasMore === "boolean"
             ? response.data.hasMore
             : list.length === MESSAGE_PAGE_SIZE,
+        hasMoreNewer: Boolean(response.data?.hasMoreNewer),
         nextCursor: response.data?.nextCursor || null,
+        newerCursor: response.data?.newerCursor || null,
       };
     },
     [currentChat, userDetails?._id, userDetails?.username, socket]
@@ -228,6 +312,15 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
     setIsInitialLoading(true);
     setHasMore(false);
     setNextCursor(null);
+    setHasMoreNewer(false);
+    setNewerCursor(null);
+    setIsSearchOpen(false);
+    setSearchQuery("");
+    setActiveSearchHitId(null);
+    setSelectMode(false);
+    setSelectedIds(new Set());
+    setIsBulkDeleteOpen(false);
+    lastSelectedIdRef.current = null;
     scrollModeRef.current = "initial";
 
     fetchMessagesPage({ mode: "initial", signal: controller.signal })
@@ -236,6 +329,8 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
         setMessages(res.items);
         setHasMore(res.hasMore);
         setNextCursor(res.nextCursor);
+        setHasMoreNewer(false);
+        setNewerCursor(null);
       })
       .catch((error) => {
         if (error?.name === "CanceledError" || error?.code === "ERR_CANCELED") return;
@@ -287,6 +382,122 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
     }
   }, [hasMore, nextCursor, isInitialLoading, messages, fetchMessagesPage]);
 
+  const loadNewerMessages = useCallback(async () => {
+    if (!hasMoreNewer || newerInFlightRef.current || isInitialLoading || messages.length === 0) return;
+    const newest = messages[messages.length - 1];
+    const afterCursor =
+      newerCursor || newest?.Id || newest?.id || newest?._id || null;
+    if (!afterCursor) return;
+
+    newerInFlightRef.current = true;
+    setIsLoadingNewer(true);
+    scrollModeRef.current = "none";
+
+    try {
+      const res = await fetchMessagesPage({ after: afterCursor, mode: "newer" });
+      if (res) {
+        setMessages((prev) => mergeUniqueMessages(prev, res.items, { prepend: false }));
+        setHasMoreNewer(res.hasMoreNewer);
+        setNewerCursor(res.newerCursor);
+      }
+    } catch (error) {
+      console.error("loadNewerMessages failed", error?.response?.status, error?.message);
+    } finally {
+      newerInFlightRef.current = false;
+      setIsLoadingNewer(false);
+    }
+  }, [hasMoreNewer, newerCursor, isInitialLoading, messages, fetchMessagesPage]);
+
+  const handleJumpToSearchHit = useCallback(
+    async (hit) => {
+      if (!hit?.id) return;
+      const targetId = String(hit.parentMessageId || hit.id);
+      setActiveSearchHitId(String(hit.id));
+
+      const focusMessageEl = (idStr) => {
+        const el = document.getElementById(`msg-${idStr}`);
+        if (el) {
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+          setHighlightedMessageId(idStr);
+          setTimeout(() => setHighlightedMessageId(null), 2400);
+          return true;
+        }
+        return false;
+      };
+
+      const existingMsg = messages.find(
+        (m) => String(m.id || m.Id || m._id || "") === targetId
+      );
+      if (existingMsg && focusMessageEl(targetId)) {
+        if (hit.parentMessageId) {
+          setActiveThreadParent(existingMsg);
+        }
+        return;
+      }
+
+      try {
+        scrollModeRef.current = "none";
+        const res = await fetchMessagesPage({ around: targetId, mode: "around" });
+        if (!res) return;
+        setMessages(res.items);
+        setHasMore(res.hasMore);
+        setNextCursor(res.nextCursor);
+        setHasMoreNewer(res.hasMoreNewer);
+        setNewerCursor(res.newerCursor);
+
+        if (hit.parentMessageId) {
+          const parentMsg = (res.items || []).find(
+            (m) => String(m.id || m.Id || m._id || "") === targetId
+          );
+          if (parentMsg) setActiveThreadParent(parentMsg);
+        }
+
+        requestAnimationFrame(() => {
+          setTimeout(() => {
+            focusMessageEl(targetId);
+          }, 60);
+        });
+      } catch (err) {
+        toast.error("Could not jump to message", { toastId: "search-jump-error" });
+      }
+    },
+    [messages, fetchMessagesPage]
+  );
+
+  const handleJumpToLatest = useCallback(async () => {
+    if (hasMoreNewer) {
+      scrollModeRef.current = "initial";
+      try {
+        const res = await fetchMessagesPage({ mode: "initial" });
+        if (res) {
+          setMessages(res.items);
+          setHasMore(res.hasMore);
+          setNextCursor(res.nextCursor);
+          setHasMoreNewer(false);
+          setNewerCursor(null);
+        }
+      } catch {
+        toast.error("Could not load latest messages", { toastId: "jump-latest-error" });
+      }
+    } else {
+      bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+    setShowJumpToLatest(false);
+  }, [hasMoreNewer, fetchMessagesPage]);
+
+  useEffect(() => {
+    if (!currentChat?._id) return;
+    const onKeyDown = (e) => {
+      if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "f") return;
+      const activeEl = document.activeElement;
+      if (activeEl?.closest('[role="dialog"], [aria-modal="true"]')) return;
+      e.preventDefault();
+      setIsSearchOpen(true);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [currentChat?._id]);
+
   const handleRefreshMessages = useCallback(async () => {
     if (!currentChat || refreshInFlightRef.current || isInitialLoading) return;
     refreshInFlightRef.current = true;
@@ -326,7 +537,15 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
     if (container.scrollTop < 120 && hasMore && !olderInFlightRef.current && !isInitialLoading) {
       loadOlderMessages();
     }
-  }, [hasMore, isInitialLoading, loadOlderMessages]);
+    if (
+      distanceFromBottom < 120 &&
+      hasMoreNewer &&
+      !newerInFlightRef.current &&
+      !isInitialLoading
+    ) {
+      loadNewerMessages();
+    }
+  }, [hasMore, hasMoreNewer, isInitialLoading, loadOlderMessages, loadNewerMessages]);
 
   useEffect(() => {
     return () => {
@@ -385,6 +604,9 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
 
   // sending messages to one to one chat and group chat 
   const handleSendMsg = async (msg) => {
+    const trimmed = String(msg || "").replace(/^[\s\u200B\u200C\u200D\uFEFF]+|[\s\u200B\u200C\u200D\uFEFF]+$/g, "");
+    if (!trimmed.replace(/[\s\u200B\u200C\u200D\uFEFF]/g, "").length) return;
+    msg = trimmed;
     setIsSending(true);
     const activeReply = replyingTo;
     try {
@@ -543,6 +765,9 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
 
   // Sending messages to channels
   const handleChannelMsg = async (msg) => {
+    const trimmed = String(msg || "").replace(/^[\s\u200B\u200C\u200D\uFEFF]+|[\s\u200B\u200C\u200D\uFEFF]+$/g, "");
+    if (!trimmed.replace(/[\s\u200B\u200C\u200D\uFEFF]/g, "").length) return;
+    msg = trimmed;
     setIsSending(true);
     const activeReply = replyingTo;
     try {
@@ -1084,10 +1309,29 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       );
     };
 
+    const handleMessageDeleted = ({ messageId, scope, deletedAt, deletedBy }) => {
+      const targetId = String(messageId || "");
+      if (!targetId) return;
+      scrollModeRef.current = "none";
+      setMessages((prev) =>
+        applyDeletedIdsToList(prev, [targetId], scope, deletedAt, deletedBy)
+      );
+    };
+
+    const handleMessagesDeleted = ({ messageIds, scope, deletedAt, deletedBy }) => {
+      if (!Array.isArray(messageIds) || messageIds.length === 0) return;
+      scrollModeRef.current = "none";
+      setMessages((prev) =>
+        applyDeletedIdsToList(prev, messageIds, scope, deletedAt, deletedBy)
+      );
+    };
+
     socket.current?.on("messages:status", handleMessagesStatus);
     socket.current?.on("messages:call-updated", handleCallUpdated);
     socket.current?.on("thread-reply-count-updated", handleThreadCountUpdated);
     socket.current?.on("message-reaction-updated", handleReactionUpdated);
+    socket.current?.on("message-deleted", handleMessageDeleted);
+    socket.current?.on("messages-deleted", handleMessagesDeleted);
 
     return () => {
       if (socket.current) {
@@ -1101,6 +1345,8 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
         socket.current.off("messages:call-updated", handleCallUpdated);
         socket.current.off("thread-reply-count-updated", handleThreadCountUpdated);
         socket.current.off("message-reaction-updated", handleReactionUpdated);
+        socket.current.off("message-deleted", handleMessageDeleted);
+        socket.current.off("messages-deleted", handleMessagesDeleted);
       }
     };
   }, [socket, socketStatus, socketReconnectKey, currentChat, users, userDetails?._id]);
@@ -1515,6 +1761,317 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
     }
   }, []);
 
+  const exitSelectMode = useCallback(() => {
+    setSelectMode(false);
+    setSelectedIds(new Set());
+    setIsBulkDeleteOpen(false);
+    lastSelectedIdRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (!selectMode || isBulkDeleteOpen) return;
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        exitSelectMode();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectMode, isBulkDeleteOpen, exitSelectMode]);
+
+  const handleEnterSelectMode = useCallback((message) => {
+    const mid = String(message?.id || message?.Id || message?._id || "");
+    if (!mid || mid.startsWith("temp-") || message?.isDeletedForEveryone || message?.isDeleted) {
+      return;
+    }
+    setActivePopoverId(null);
+    setSelectMode(true);
+    setSelectedIds(new Set([mid]));
+    lastSelectedIdRef.current = mid;
+  }, []);
+
+  const handleToggleSelect = useCallback(
+    (message, isShift = false) => {
+      const mid = String(message?.id || message?.Id || message?._id || "");
+      if (!mid || mid.startsWith("temp-") || message?.isDeletedForEveryone || message?.isDeleted) {
+        return;
+      }
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (isShift && lastSelectedIdRef.current) {
+          const idxA = messages.findIndex(
+            (m) => String(m.id || m.Id || m._id || "") === lastSelectedIdRef.current
+          );
+          const idxB = messages.findIndex(
+            (m) => String(m.id || m.Id || m._id || "") === mid
+          );
+          if (idxA !== -1 && idxB !== -1) {
+            const [start, end] = idxA < idxB ? [idxA, idxB] : [idxB, idxA];
+            let hitLimit = false;
+            for (let i = start; i <= end; i++) {
+              const item = messages[i];
+              const itemId = String(item?.id || item?.Id || item?._id || "");
+              if (
+                !itemId ||
+                itemId.startsWith("temp-") ||
+                item?.isDeletedForEveryone ||
+                item?.isDeleted
+              ) {
+                continue;
+              }
+              if (!next.has(itemId)) {
+                if (next.size >= MAX_BULK_SELECT) {
+                  hitLimit = true;
+                  break;
+                }
+                next.add(itemId);
+              }
+            }
+            if (hitLimit) {
+              toast.info(`You can select up to ${MAX_BULK_SELECT} messages at a time`, {
+                toastId: "bulk-select-limit",
+              });
+            }
+            lastSelectedIdRef.current = mid;
+            return next;
+          }
+        }
+
+        if (next.has(mid)) {
+          next.delete(mid);
+        } else {
+          if (next.size >= MAX_BULK_SELECT) {
+            toast.info(`You can select up to ${MAX_BULK_SELECT} messages at a time`, {
+              toastId: "bulk-select-limit",
+            });
+            return prev;
+          }
+          next.add(mid);
+        }
+        lastSelectedIdRef.current = mid;
+        return next;
+      });
+    },
+    [messages]
+  );
+
+  const selectableLoadedIds = React.useMemo(
+    () =>
+      messages
+        .filter((m) => {
+          const mid = String(m?.id || m?.Id || m?._id || "");
+          return (
+            Boolean(mid) &&
+            !mid.startsWith("temp-") &&
+            !m?.isDeletedForEveryone &&
+            !m?.isDeleted
+          );
+        })
+        .map((m) => String(m.id || m.Id || m._id || "")),
+    [messages]
+  );
+
+  const allLoadedSelected =
+    selectableLoadedIds.length > 0 &&
+    selectableLoadedIds
+      .slice(0, MAX_BULK_SELECT)
+      .every((id) => selectedIds.has(id));
+
+  const handleSelectAllLoaded = useCallback(() => {
+    if (allLoadedSelected) {
+      setSelectedIds(new Set());
+      lastSelectedIdRef.current = null;
+      return;
+    }
+    if (selectableLoadedIds.length > MAX_BULK_SELECT) {
+      toast.info(`Selected the maximum of ${MAX_BULK_SELECT} messages`, {
+        toastId: "bulk-select-limit",
+      });
+    }
+    setSelectedIds(new Set(selectableLoadedIds.slice(0, MAX_BULK_SELECT)));
+  }, [allLoadedSelected, selectableLoadedIds]);
+
+  const bulkDeleteEligibility = React.useMemo(() => {
+    if (selectedIds.size === 0) {
+      return { canDeleteForEveryone: false, reason: "" };
+    }
+    const now = Date.now();
+    let hasOtherSender = false;
+    let hasExpired = false;
+    for (const m of messages) {
+      const mid = String(m?.id || m?.Id || m?._id || "");
+      if (!selectedIds.has(mid)) continue;
+      if (!m.fromSelf) {
+        hasOtherSender = true;
+      } else if (!m.date || now - new Date(m.date).getTime() > deleteWindowMs) {
+        hasExpired = true;
+      }
+    }
+    if (!hasOtherSender && !hasExpired) {
+      return { canDeleteForEveryone: true, reason: "" };
+    }
+    const reason =
+      hasOtherSender && hasExpired
+        ? '"Delete for everyone" is unavailable because the selection includes messages from others and messages older than 48 hours.'
+        : hasOtherSender
+        ? '"Delete for everyone" is unavailable because the selection includes messages from other participants.'
+        : '"Delete for everyone" is unavailable because some selected messages are older than 48 hours.';
+    return { canDeleteForEveryone: false, reason };
+  }, [selectedIds, messages, deleteWindowMs]);
+
+  const handleConfirmDelete = useCallback(
+    async (scope) => {
+      if (isBulkDeleteOpen) {
+        if (selectedIds.size === 0 || isDeletingMsg || !currentChat?._id) return;
+        const conversationType = currentChat.isGroupChat
+          ? "group"
+          : currentChat.isChannel
+          ? "channel"
+          : "dm";
+        setIsDeletingMsg(true);
+        try {
+          const res = await axios.post(bulkDeleteMessagesRoute, {
+            conversationType,
+            conversationId: currentChat._id,
+            messageIds: Array.from(selectedIds),
+            scope,
+          });
+          const deletedIds = Array.isArray(res.data?.deletedIds)
+            ? res.data.deletedIds
+            : [];
+          const deletedCount = Number(res.data?.deletedCount ?? deletedIds.length);
+          const skippedCount = Number(res.data?.skippedCount ?? 0);
+
+          if (deletedIds.length > 0) {
+            scrollModeRef.current = "none";
+            setMessages((prev) =>
+              applyDeletedIdsToList(
+                prev,
+                deletedIds,
+                scope,
+                new Date().toISOString(),
+                userDetails?._id
+              )
+            );
+          }
+
+          exitSelectMode();
+
+          if (skippedCount > 0) {
+            toast.info(
+              `${deletedCount} deleted, ${skippedCount} could not be deleted${
+                scope === "everyone" ? " for everyone" : ""
+              }`,
+              { toastId: "bulk-delete-partial" }
+            );
+          } else {
+            toast.success(
+              `${deletedCount} message${deletedCount === 1 ? "" : "s"} deleted`,
+              { toastId: "bulk-delete-ok" }
+            );
+          }
+        } catch (err) {
+          toast.error(
+            err?.response?.data?.msg || "Could not delete selected messages",
+            { toastId: "bulk-delete-error" }
+          );
+          setIsBulkDeleteOpen(false);
+        } finally {
+          setIsDeletingMsg(false);
+        }
+        return;
+      }
+
+      const target = deleteTarget;
+      const mid = String(target?.id || target?.Id || target?._id || "");
+      if (!mid || isDeletingMsg) return;
+      setIsDeletingMsg(true);
+      try {
+        await axios.delete(deleteMessageRoute(mid), { data: { scope } });
+        scrollModeRef.current = "none";
+        setMessages((prev) =>
+          applyDeletedIdsToList(
+            prev,
+            [mid],
+            scope,
+            new Date().toISOString(),
+            userDetails?._id
+          )
+        );
+        setDeleteTarget(null);
+      } catch (err) {
+        toast.error(err?.response?.data?.msg || "Could not delete message", {
+          toastId: "delete-msg-error",
+        });
+      } finally {
+        setIsDeletingMsg(false);
+      }
+    },
+    [
+      isBulkDeleteOpen,
+      selectedIds,
+      isDeletingMsg,
+      currentChat,
+      userDetails?._id,
+      exitSelectMode,
+      deleteTarget,
+    ]
+  );
+
+  const prevTypingCountRef = useRef(0);
+  useEffect(() => {
+    const count = Array.isArray(typingUsers) ? typingUsers.length : 0;
+    if (count > 0 && prevTypingCountRef.current === 0 && wasNearBottomRef.current) {
+      bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+    prevTypingCountRef.current = count;
+  }, [typingUsers]);
+
+  const handleTypingStart = useCallback(() => {
+    const sock = socket?.current;
+    if (!sock || !currentChat?._id) return;
+    if (currentChat.isGroupChat) {
+      sock.emit("typing:start", {
+        conversationType: "group",
+        conversationId: currentChat._id,
+      });
+    } else if (currentChat.isChannel) {
+      sock.emit("typing:start", {
+        conversationType: "channel",
+        conversationId: currentChat._id,
+      });
+    } else if (currentChat.username) {
+      sock.emit("typing:start", {
+        conversationType: "dm",
+        conversationId: currentChat._id,
+        toUsername: currentChat.username,
+      });
+    }
+  }, [socket, currentChat]);
+
+  const handleTypingStop = useCallback(() => {
+    const sock = socket?.current;
+    if (!sock || !currentChat?._id) return;
+    if (currentChat.isGroupChat) {
+      sock.emit("typing:stop", {
+        conversationType: "group",
+        conversationId: currentChat._id,
+      });
+    } else if (currentChat.isChannel) {
+      sock.emit("typing:stop", {
+        conversationType: "channel",
+        conversationId: currentChat._id,
+      });
+    } else if (currentChat.username) {
+      sock.emit("typing:stop", {
+        conversationType: "dm",
+        conversationId: currentChat._id,
+        toUsername: currentChat.username,
+      });
+    }
+  }, [socket, currentChat]);
+
   const handleOpenDetails = () => {
     if (currentChat?.isGroupChat) {
       setOpenGroupDetails((prev) => !prev);
@@ -1528,6 +2085,16 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       {currentChat && (
         <div className="flex flex-1 min-h-0 overflow-hidden bg-rq-panel">
         <div className="relative flex flex-1 flex-col min-w-0 min-h-0 bg-rq-panel">
+          {selectMode ? (
+            <SelectionBar
+              selectedCount={selectedIds.size}
+              totalLoadedSelectable={selectableLoadedIds.length}
+              allLoadedSelected={allLoadedSelected}
+              onSelectAll={handleSelectAllLoaded}
+              onDelete={() => setIsBulkDeleteOpen(true)}
+              onCancel={exitSelectMode}
+            />
+          ) : (
           <div className="h-16 px-5 flex items-center justify-between bg-rq-panel border-b border-rq-line shrink-0">
             <div className="flex items-center gap-3 min-w-0">
               {onOpenSidebar && (
@@ -1588,7 +2155,9 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
                       `${currentChat.privacy || "channel"} · ${
                         currentChat.participants?.length || 0
                       } participants`
-                    : (() => {
+                    : typingUsers.length > 0 ? (
+                        <span className="text-rq-accent font-medium">typing...</span>
+                      ) : (() => {
                         const presenceMeta = getPresenceMeta(currentChat?.presence);
                         const customText = formatCustomStatusText(currentChat);
                         const label = isOnline ? presenceMeta.label : "Offline";
@@ -1598,6 +2167,12 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
               </div>
             </div>
             <div className="flex items-center gap-1 shrink-0">
+              <IconButton
+                icon={Search}
+                label="Search in conversation"
+                onClick={() => setIsSearchOpen((prev) => !prev)}
+                className={isSearchOpen ? "text-rq-accent bg-rq-hover" : ""}
+              />
               <IconButton
                 icon={RefreshCw}
                 label="Refresh messages"
@@ -1622,6 +2197,28 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
               )}
             </div>
           </div>
+          )}
+          <ChatSearchBar
+            open={isSearchOpen}
+            onClose={() => setIsSearchOpen(false)}
+            conversationType={
+              currentChat.isGroupChat
+                ? "group"
+                : currentChat.isChannel
+                ? "channel"
+                : "dm"
+            }
+            conversationId={currentChat._id}
+            participants={
+              currentChat.isGroupChat || currentChat.isChannel
+                ? users
+                : [currentChat]
+            }
+            currentUserId={userDetails?._id}
+            onJumpToMessage={handleJumpToSearchHit}
+            activeHitId={activeSearchHitId}
+            onSearchQueryChange={setSearchQuery}
+          />
           <div
             ref={messagesContainerRef}
             onScroll={handleMessagesScroll}
@@ -1779,12 +2376,26 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
                           highlightedMessageId ===
                             String(message.id || message.Id || message._id || "")
                       )}
+                      searchQuery={isSearchOpen ? searchQuery : ""}
+                      isCurrentSearchMatch={Boolean(
+                        isSearchOpen &&
+                          activeSearchHitId &&
+                          activeSearchHitId ===
+                            String(message.id || message.Id || message._id || "")
+                      )}
+                      selectMode={selectMode}
+                      isSelected={selectedIds.has(
+                        String(message.id || message.Id || message._id || "")
+                      )}
+                      onEnterSelectMode={handleEnterSelectMode}
+                      onToggleSelect={handleToggleSelect}
                       currentUserId={userDetails?._id}
                       activePopoverId={activePopoverId}
                       onTogglePopover={setActivePopoverId}
                       onReplyQuote={handleReplyQuote}
                       onJumpToReply={handleJumpToReply}
                       onReact={handleToggleReaction}
+                      onDeleteRequest={(m) => setDeleteTarget(m)}
                       onOpenThread={(m) => setActiveThreadParent(m)}
                       onToggleSave={onToggleSave}
                       onRetrySend={(failedMsg) => {
@@ -1792,6 +2403,11 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
                           prev.filter((m) => m.tempId !== failedMsg.tempId)
                         );
                         handleSendMsg(failedMsg.message);
+                      }}
+                      onDiscardFailed={(failedMsg) => {
+                        setMessages((prev) =>
+                          prev.filter((m) => m.tempId !== failedMsg.tempId)
+                        );
                       }}
                       onCallAgain={
                         !currentChat?.isGroupChat && !currentChat?.isChannel
@@ -1807,17 +2423,26 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
               });
               })()
             )}
+            {isLoadingNewer && (
+              <div className="space-y-2 py-2 rq-fade-in" aria-label="Loading newer messages">
+                {SKELETON_ROWS.slice(0, 2).map((row, idx) => (
+                  <MessageSkeletonRow key={idx} line1={row.w1} line2={row.w2} />
+                ))}
+              </div>
+            )}
+            <TypingIndicator
+              typingUsers={typingUsers}
+              isDm={!currentChat?.isGroupChat && !currentChat?.isChannel}
+              peerAvatar={currentChat?.profilePicture}
+            />
             <div ref={bottomRef} />
           </div>
 
           <div className="relative shrink-0">
-            {showJumpToLatest && (
+            {(showJumpToLatest || hasMoreNewer) && (
               <button
                 type="button"
-                onClick={() => {
-                  bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-                  setShowJumpToLatest(false);
-                }}
+                onClick={handleJumpToLatest}
                 aria-label="Jump to latest"
                 style={{ color: "#fff" }}
                 className="absolute bottom-full left-1/2 -translate-x-1/2 mb-3 z-20 h-10 w-10 rounded-full bg-rq-accent text-white shadow-xl flex items-center justify-center rq-fade-in hover:opacity-90 transition"
@@ -1840,6 +2465,8 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
               isUploadingFile={isUploadingFile}
               replyingTo={replyingTo}
               onCancelReply={() => setReplyingTo(null)}
+              onTypingStart={handleTypingStart}
+              onTypingStop={handleTypingStop}
             />
           </div>
         </div>
@@ -1897,6 +2524,30 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
           />
         </Suspense>
       )}
+
+      <DeleteMessageDialog
+        open={Boolean(deleteTarget) || isBulkDeleteOpen}
+        selectedCount={isBulkDeleteOpen ? selectedIds.size : 1}
+        canDeleteForEveryone={
+          isBulkDeleteOpen
+            ? bulkDeleteEligibility.canDeleteForEveryone
+            : Boolean(
+                deleteTarget?.fromSelf &&
+                  !(deleteTarget?.isDeletedForEveryone || deleteTarget?.isDeleted) &&
+                  deleteTarget?.date &&
+                  Date.now() - new Date(deleteTarget.date).getTime() <= deleteWindowMs
+              )
+        }
+        disabledEveryoneReason={
+          isBulkDeleteOpen ? bulkDeleteEligibility.reason : ""
+        }
+        loading={isDeletingMsg}
+        onConfirm={handleConfirmDelete}
+        onClose={() => {
+          setDeleteTarget(null);
+          setIsBulkDeleteOpen(false);
+        }}
+      />
     </>
   );
 }

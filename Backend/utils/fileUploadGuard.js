@@ -234,12 +234,15 @@ function setCachedSignedUrl(cacheKey, url) {
   });
 }
 
-async function signSpacesUrl(fileUrl, { expiresInSeconds = 900, downloadName = "" } = {}) {
+async function signSpacesUrl(
+  fileUrl,
+  { expiresInSeconds = 900, downloadName = "", inline = false } = {}
+) {
   const key = extractBucketKey(fileUrl);
   if (!key || !process.env.AWS_BUCKETNAME) {
     return fileUrl;
   }
-  const canCache = !downloadName && expiresInSeconds >= 600;
+  const canCache = !downloadName && !inline && expiresInSeconds >= 600;
   const cacheKey = canCache ? `${process.env.AWS_BUCKETNAME}:${key}` : "";
   if (canCache) {
     const cached = getCachedSignedUrl(cacheKey);
@@ -251,10 +254,16 @@ async function signSpacesUrl(fileUrl, { expiresInSeconds = 900, downloadName = "
       Key: key,
       Expires: expiresInSeconds,
     };
-    if (downloadName) {
-      params.ResponseContentDisposition = `attachment; filename="${sanitizeFileName(
-        downloadName
-      )}"`;
+    if (inline) {
+      const safeName = sanitizeFileName(downloadName || path.basename(key));
+      params.ResponseContentDisposition = `inline; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(
+        safeName
+      )}`;
+    } else if (downloadName) {
+      const safeName = sanitizeFileName(downloadName);
+      params.ResponseContentDisposition = `attachment; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(
+        safeName
+      )}`;
     }
     const signed = await s3.getSignedUrlPromise("getObject", params);
     if (canCache && signed) {

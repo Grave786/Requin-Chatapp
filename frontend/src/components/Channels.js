@@ -6,7 +6,7 @@ import { IoMdNotifications } from "react-icons/io";
 import CreateChannel from "./AddChannel";
 import { SidebarSection, SidebarItem, EmptyState, SidebarListSkeleton, ConfirmDialog } from "./ui";
 
-const Channels = ({ channels, currentChat, showChat, showChannel, setShowChat, setShowChannel, userDetails, changeChannel, socket, handleShowChannel, refreshKey = 0, onChannelsLoaded }) => {
+const Channels = ({ channels, currentChat, showChat, showChannel, setShowChat, setShowChannel, userDetails, changeChannel, socket, handleShowChannel, typingByConv = {}, refreshKey = 0, onChannelsLoaded }) => {
   const [channelChats, setChannelChats] = useState([]);
   const [joinChannels, setJoinChannels] = useState(new Set());
   const [currentSelectedChannel, setCurrentSelectedChannel] = useState(null);
@@ -213,26 +213,33 @@ const Channels = ({ channels, currentChat, showChat, showChannel, setShowChat, s
               hint="Click + to create a channel"
             />
           ) : (
-            channelChats?.map((channel, index) => (
-              <SidebarItem
-                key={channel._id}
-                icon={channel.privacy === "private" ? Lock : Hash}
-                label={channel.name}
-                active={currentChat?._id === channel._id || index === currentSelectedChannel}
-                trailing={
-                  channel.status === "pending" ? (
-                    <span className="text-[10px] font-medium text-rq-faint">
-                      Pending
-                    </span>
-                  ) : null
-                }
-                onClick={() => {
-                  setCurrentSelectedChannel(index);
-                  handleChangeChannel(index, channel);
-                  handleShowChannel();
-                }}
-              />
-            ))
+            channelChats?.map((channel, index) => {
+              const isTyping = Object.keys(typingByConv[`channel:${channel._id}`] || {}).length > 0;
+              return (
+                <SidebarItem
+                  key={channel._id}
+                  icon={channel.privacy === "private" ? Lock : Hash}
+                  label={channel.name}
+                  active={currentChat?._id === channel._id || index === currentSelectedChannel}
+                  trailing={
+                    isTyping ? (
+                      <span className="text-[11px] font-medium text-rq-accent animate-pulse truncate">
+                        typing...
+                      </span>
+                    ) : channel.status === "pending" ? (
+                      <span className="text-[10px] font-medium text-rq-faint">
+                        Pending
+                      </span>
+                    ) : null
+                  }
+                  onClick={() => {
+                    setCurrentSelectedChannel(index);
+                    handleChangeChannel(index, channel);
+                    handleShowChannel();
+                  }}
+                />
+              );
+            })
           )}
         </SidebarSection>
       </div>

@@ -98,6 +98,7 @@ function Chat() {
   const [savedMessageIds, setSavedMessageIds] = useState(() => new Set());
   const [initialThreadParentId, setInitialThreadParentId] = useState(null);
   const [jumpToMessageId, setJumpToMessageId] = useState(null);
+  const [typingByConv, setTypingByConv] = useState({});
   const hasConnectedOnceRef = useRef(false);
 
   // Call management state (always mounted so incoming calls work on any view)
@@ -356,6 +357,23 @@ function Chat() {
       );
     };
 
+    const clearTypingForUser = (convKey, userId) => {
+      if (!convKey || !userId) return;
+      setTypingByConv((prev) => {
+        const current = prev[convKey];
+        if (!current || !current[userId]) return prev;
+        const nextConv = { ...current };
+        delete nextConv[userId];
+        const next = { ...prev };
+        if (Object.keys(nextConv).length === 0) {
+          delete next[convKey];
+        } else {
+          next[convKey] = nextConv;
+        }
+        return next;
+      });
+    };
+
     const touchSenderRecent = (payload) => {
       if (payload?.id && payload?.sender) {
         sock.emit("dm:ack-delivered", {
@@ -369,6 +387,7 @@ function Chat() {
         (c) => String(c?.username || "").trim().toLowerCase() === senderKey
       );
       if (matched?._id) {
+        clearTypingForUser(`dm:${matched._id}`, String(matched._id));
         touchRecent(userDetails._id, {
           type: "dm",
           id: matched._id,
@@ -379,13 +398,48 @@ function Chat() {
     };
 
     const touchGroupRecent = (payload) => {
-      if (payload?.chatId && userDetails?._id) {
-        touchRecent(userDetails._id, {
-          type: "group",
-          id: payload.chatId,
-          name: payload.chatName || "",
-        });
+      if (payload?.chatId) {
+        if (payload?.sender) {
+          clearTypingForUser(`group:${payload.chatId}`, String(payload.sender));
+        }
+        if (userDetails?._id) {
+          touchRecent(userDetails._id, {
+            type: "group",
+            id: payload.chatId,
+            name: payload.chatName || "",
+          });
+        }
       }
+    };
+
+    const handleChannelMsgTypingClear = (payload) => {
+      if (payload?.channelId && payload?.sender) {
+        clearTypingForUser(`channel:${payload.channelId}`, String(payload.sender));
+      }
+    };
+
+    const handleTypingStart = (payload) => {
+      const type = payload?.conversationType;
+      const convId = String(payload?.conversationId || "").trim();
+      const uid = String(payload?.user?.id || "").trim();
+      const uname = String(payload?.user?.name || "Someone").trim();
+      if (!type || !convId || !uid || uid === String(userDetails?._id || "")) return;
+      const key = `${type}:${convId}`;
+      setTypingByConv((prev) => ({
+        ...prev,
+        [key]: {
+          ...(prev[key] || {}),
+          [uid]: { id: uid, name: uname, ts: Date.now() },
+        },
+      }));
+    };
+
+    const handleTypingStop = (payload) => {
+      const type = payload?.conversationType;
+      const convId = String(payload?.conversationId || "").trim();
+      const uid = String(payload?.user?.id || "").trim();
+      if (!type || !convId || !uid) return;
+      clearTypingForUser(`${type}:${convId}`, uid);
     };
 
     const handleIncomingSocketCall = (type) => (payload) => {
@@ -513,6 +567,9 @@ function Chat() {
     sock.on("file-upload", touchSenderRecent);
     sock.on("group-msg-receive", touchGroupRecent);
     sock.on("group-file-receive", touchGroupRecent);
+    sock.on("channel-msg-receive", handleChannelMsgTypingClear);
+    sock.on("typing:start", handleTypingStart);
+    sock.on("typing:stop", handleTypingStop);
     sock.on("incoming-voice-call", onVoiceInvite);
     sock.on("incoming-video-call", onVideoInvite);
     sock.on("voice-call-accepted", handleRemoteCallAccepted);
@@ -538,6 +595,9 @@ function Chat() {
       sock.off("file-upload", touchSenderRecent);
       sock.off("group-msg-receive", touchGroupRecent);
       sock.off("group-file-receive", touchGroupRecent);
+      sock.off("channel-msg-receive", handleChannelMsgTypingClear);
+      sock.off("typing:start", handleTypingStart);
+      sock.off("typing:stop", handleTypingStop);
       sock.off("incoming-voice-call", onVoiceInvite);
       sock.off("incoming-video-call", onVideoInvite);
       sock.off("voice-call-accepted", handleRemoteCallAccepted);
@@ -1724,6 +1784,35 @@ function Chat() {
     };
   }, [notifications]);
 
+  useEffect(() => {
+    const keys = Object.keys(typingByConv);
+    if (keys.length === 0) return;
+    const timer = setInterval(() => {
+      const now = Date.now();
+      setTypingByConv((prev) => {
+        let changed = false;
+        const next = {};
+        for (const [convKey, usersMap] of Object.entries(prev)) {
+          const kept = {};
+          for (const [uid, entry] of Object.entries(usersMap || {})) {
+            if (now - (entry?.ts || 0) < 4000) {
+              kept[uid] = entry;
+            } else {
+              changed = true;
+            }
+          }
+          if (Object.keys(kept).length > 0) {
+            next[convKey] = kept;
+          } else if (Object.keys(usersMap || {}).length > 0) {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [typingByConv]);
+
   // handleShowChat function to toggle visibility of the channel
   const handleShowChat = () => {
     setShowChat((prev) => !prev);// Toggle the state of 'showChat' (show/hide the chat view)
@@ -1868,6 +1957,7 @@ function Chat() {
             channels={channels}
             notifications={notifications}
             onlineUsers={onlineUsers}
+            typingByConv={typingByConv}
             currentChat={currentChat}
             changeChat={handleChatChange}
             changeChannel={handleChangeChannel}
@@ -1885,6 +1975,7 @@ function Chat() {
             currentChat={currentChat}
             showChannel={showChannel}
             handleShowChannel={handleShowChannel}
+            typingByConv={typingByConv}
             refreshKey={refreshKey}
           />
           <Contacts
@@ -1902,6 +1993,7 @@ function Chat() {
             groupChats={groupChats}
             markThisNotificationAsRead={markThisNotificationAsRead}
             onlineUsers={onlineUsers}
+            typingByConv={typingByConv}
             contactsLoading={contactsLoading}
             contactsLoadingMore={contactsLoadingMore}
             contactsHasMore={contactsHasMore}
@@ -1994,6 +2086,21 @@ function Chat() {
               closeChatContainer={closeChatContainer}
               closeChannelContainer={closeChannelContainer}
               onlineUsers={onlineUsers}
+              typingUsers={
+                currentChat?._id
+                  ? Object.values(
+                      typingByConv[
+                        `${
+                          currentChat.isGroupChat
+                            ? "group"
+                            : currentChat.isChannel
+                            ? "channel"
+                            : "dm"
+                        }:${currentChat._id}`
+                      ] || {}
+                    )
+                  : []
+              }
               onOpenSidebar={handleOpenSidebar}
               socketStatus={socketStatus}
               socketReconnectKey={socketReconnectKey}
