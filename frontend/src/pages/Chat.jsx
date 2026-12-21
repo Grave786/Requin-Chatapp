@@ -610,42 +610,6 @@ function Chat() {
     stopRingtone();
     activeCallMessageIdRef.current = null;
     callConnectedAtRef.current = null;
-    if (noAnswerTimerRef.current) {
-      clearTimeout(noAnswerTimerRef.current);
-      noAnswerTimerRef.current = null;
-    }
-    if (durationTimerRef.current) {
-      clearInterval(durationTimerRef.current);
-      durationTimerRef.current = null;
-    }
-    if (activeMediaCallRef.current) {
-      try {
-        activeMediaCallRef.current.close();
-      } catch {
-        // ignore
-      }
-      activeMediaCallRef.current = null;
-    }
-    if (incomingMediaCallRef.current) {
-      try {
-        incomingMediaCallRef.current.close();
-      } catch {
-        // ignore
-      }
-      incomingMediaCallRef.current = null;
-    }
-    stopAllMediaTracks();
-    setCallDuration(0);
-    setIsMuted(false);
-    setIsCameraOff(false);
-    setMediaError("");
-    setCallPeer(null);
-    setIsCallMinimized(false);
-    setCallState("idle");
-  }, [stopRingtone, stopAllMediaTracks]);
-
-  const cleanupCallState = useCallback(() => {
-    stopRingtone();
     pendingAcceptRef.current = false;
     if (noAnswerTimerRef.current) {
       clearTimeout(noAnswerTimerRef.current);

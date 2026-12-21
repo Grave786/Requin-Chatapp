@@ -12,6 +12,8 @@ import {
   Plus,
 } from "lucide-react";
 import lazyWithRetry from "../../utilis/lazyWithRetry";
+import { DownloadProgressButton } from "../../utilis/downloadFile";
+import ReadableBytes from "../../utilis/ReadableBytes";
 import { Avatar, AudioPlayer, SkeletonBox, Spinner } from "../ui";
 import { CallMessageCard } from "./CallMessageCard";
 
@@ -55,6 +57,7 @@ function MessageRowInner({
   const [imgError, setImgError] = useState(false);
   const [showStatusInfo, setShowStatusInfo] = useState(false);
   const [showFullEmoji, setShowFullEmoji] = useState(false);
+  const [detectedSize, setDetectedSize] = useState(0);
 
   const pickerRef = useRef(null);
   const reactBtnRef = useRef(null);
@@ -79,6 +82,12 @@ function MessageRowInner({
   const isAudio =
     isUrl &&
     /\.(webm|weba|ogg|opus|mp3|wav|m4a|aac)$/i.test(pathname);
+  const isOtherFile =
+    isUrl &&
+    !isImage &&
+    !isPdf &&
+    !isAudio &&
+    Boolean(message?.messageDetails?.fileName || message?.messageDetails?.files?.name);
 
   const isCallCard =
     message?.messageType === "call" ||
@@ -86,10 +95,20 @@ function MessageRowInner({
     (!message?.messageType &&
       (text === "Voice Call" || text === "Video Call"));
 
-  const pdfName =
+  const fileName =
     message?.messageDetails?.fileName ||
     message?.messageDetails?.files?.name ||
-    "PDF Document";
+    (isPdf ? "PDF Document" : "File");
+  const metaFileSize =
+    Number(
+      message?.messageDetails?.fileSize ||
+        message?.messageDetails?.files?.size ||
+        0
+    ) || detectedSize;
+  const fileExtLabel = (() => {
+    const m = String(fileName).match(/\.([a-z0-9]+)$/i);
+    return m ? m[1].toUpperCase() : isPdf ? "PDF" : "FILE";
+  })();
 
   const msgId = String(message?.id || message?.Id || message?._id || "");
   const isReactionOpen = Boolean(msgId && activePopoverId === msgId);
@@ -124,7 +143,7 @@ function MessageRowInner({
   const renderBody = () => {
     if (isImage) {
       return (
-        <div className="relative inline-block">
+        <div className="group/img relative inline-block">
           {!imgLoaded && !imgError && (
             <SkeletonBox className="w-56 h-40 rounded-lg border border-rq-line" />
           )}
@@ -140,6 +159,17 @@ function MessageRowInner({
               imgLoaded ? "opacity-100" : "opacity-0 absolute inset-0"
             }`}
           />
+          {imgLoaded && !imgError && (
+            <div className="opacity-0 group-hover/img:opacity-100 focus-within:opacity-100 absolute top-2 right-2 transition">
+              <DownloadProgressButton
+                url={text}
+                fileName={fileName || "image.jpg"}
+                fileSize={metaFileSize}
+                onKnownSize={setDetectedSize}
+                compact
+              />
+            </div>
+          )}
           {imgError && (
             <div className="px-3 py-2 rounded-lg border border-rq-line bg-rq-panel text-xs text-rq-muted">
               Image unavailable
@@ -149,19 +179,30 @@ function MessageRowInner({
       );
     }
 
-    if (isPdf) {
+    if (isPdf || isOtherFile) {
       return (
-        <div
-          onClick={() => window.open(text, "_blank")}
-          className="inline-flex items-center gap-3 rounded-xl border border-rq-line bg-rq-panel px-3 py-2 cursor-pointer hover:bg-rq-hover transition max-w-full"
-        >
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-rq-accent-soft text-rq-accent">
-            <FileText size={18} />
+        <div className="inline-flex items-center gap-3 rounded-xl border border-rq-line bg-rq-panel px-3 py-2 max-w-full">
+          <div
+            onClick={() => window.open(text, "_blank")}
+            className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer hover:opacity-85 transition"
+          >
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-rq-accent-soft text-rq-accent">
+              <FileText size={18} />
+            </div>
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-rq-text truncate">{fileName}</p>
+              <p className="text-[11px] font-medium text-rq-muted truncate">
+                {fileExtLabel}
+                {metaFileSize > 0 ? ` · ${ReadableBytes(metaFileSize)}` : ""}
+              </p>
+            </div>
           </div>
-          <div className="min-w-0">
-            <p className="text-sm font-medium text-rq-text truncate">{pdfName}</p>
-            <p className="text-[11px] font-medium text-rq-muted">PDF</p>
-          </div>
+          <DownloadProgressButton
+            url={text}
+            fileName={fileName}
+            fileSize={metaFileSize}
+            onKnownSize={setDetectedSize}
+          />
         </div>
       );
     }

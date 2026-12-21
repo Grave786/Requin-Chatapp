@@ -205,7 +205,9 @@ export default function RecentSection({
                   !unreadCount && customText ? (
                     <span
                       className={`text-[11px] truncate max-w-[80px] min-w-0 ${
-                        isActive ? "text-rq-text font-medium" : "text-rq-muted"
+                        isActive
+                          ? "text-[var(--rq-active-muted)] font-medium"
+                          : "text-rq-muted"
                       }`}
                     >
                       {customText}

@@ -326,6 +326,9 @@ body {
   --rq-accent: #0F766E;
   --rq-accent-soft: rgba(15, 118, 110, 0.12);
   --rq-hover: #E0DDD4;
+  --rq-active-bg: #DCEEEB;
+  --rq-active-text: #14202E;
+  --rq-active-muted: #4A5B70;
   --rq-danger: #D92D20;
   --rq-online: #22C55E;
 }
@@ -338,6 +341,9 @@ body {
   --rq-line: #1E2733;
   --rq-text: #E6EDF3;
   --rq-muted: #8B98A9;
+  --rq-active-bg: #1E293B;
+  --rq-active-text: #F1F5F9;
+  --rq-active-muted: #94A3B8;
   --rq-faint: #5B6878;
   --rq-accent: #14B8A6;
   --rq-accent-soft: #0F3B38;

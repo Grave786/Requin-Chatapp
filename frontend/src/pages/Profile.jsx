@@ -10,8 +10,13 @@ const Profile = ({ currentUser, userDetails }) => {
       <button
         type="button"
         onClick={() => setOpenProfile(true)}
-        className="inline-flex items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rq-accent"
+        className={`inline-flex items-center justify-center rounded-full p-0.5 border transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rq-accent ${
+          openProfile
+            ? "ring-2 ring-rq-accent border-rq-accent bg-rq-accent-soft"
+            : "border-rq-line hover:ring-2 hover:ring-rq-accent"
+        }`}
         aria-label="Profile"
+        aria-expanded={openProfile}
       >
         <Avatar
           src={userDetails?.profilePicture}

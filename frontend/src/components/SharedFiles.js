@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { getAllMessageHistory } from '../utilis/APIRoutes';
 import ReadableBytes from '../utilis/ReadableBytes';
+import { DownloadProgressButton } from '../utilis/downloadFile';
 import PreviewPdf from './PreviewPdf';
 import PreviewImages from './PreviewImages';
 import { EmptyState, ModalShell, Spinner } from './ui';
@@ -276,15 +277,12 @@ const SharedFiles = ({ currentUser }) => {
                       <ExternalLink size={12} />
                       <span>Open</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDownloadItem(item)}
-                      className="inline-flex items-center gap-1 rounded-lg bg-rq-panel border border-rq-line px-2.5 py-1.5 text-xs font-medium text-rq-text hover:border-rq-accent transition"
-                      title="Download file"
-                    >
-                      <Download size={12} />
-                      <span>Download</span>
-                    </button>
+                    <DownloadProgressButton
+                      url={item.url}
+                      fileName={item.fileName}
+                      fileSize={item.fileSize || 0}
+                      compact
+                    />
                     <button
                       type="button"
                       onClick={() => handleGoToMessage(item)}

@@ -11,6 +11,8 @@ import {
   Check,
 } from "lucide-react";
 import { threadsRoute } from "../../utilis/APIRoutes";
+import { DownloadProgressButton } from "../../utilis/downloadFile";
+import ReadableBytes from "../../utilis/ReadableBytes";
 import { Avatar, IconButton, Spinner, AudioPlayer, EmptyState } from "../ui";
 
 function formatTime(ts) {
@@ -56,19 +58,6 @@ function renderReplyContent(msg) {
       />
     );
   }
-  if (isPdf) {
-    const fileName = msg?.messageDetails?.fileName || "PDF Document";
-    return (
-      <button
-        type="button"
-        onClick={() => window.open(text, "_blank")}
-        className="mt-1 inline-flex items-center gap-2.5 rounded-lg border border-rq-line bg-rq-elevated px-3 py-2 text-left hover:bg-rq-hover transition max-w-full"
-      >
-        <FileText size={16} className="text-rq-accent shrink-0" />
-        <span className="text-xs font-medium text-rq-text truncate">{fileName}</span>
-      </button>
-    );
-  }
   if (isAudio) {
     return (
       <div className="mt-1">
@@ -76,16 +65,30 @@ function renderReplyContent(msg) {
       </div>
     );
   }
-  if (isUrl && msg?.messageDetails?.fileName) {
+  if (isPdf || (isUrl && msg?.messageDetails?.fileName)) {
+    const fileName = msg?.messageDetails?.fileName || (isPdf ? "PDF Document" : "File");
+    const fileSize = Number(msg?.messageDetails?.fileSize || 0);
     return (
-      <button
-        type="button"
-        onClick={() => window.open(text, "_blank")}
-        className="mt-1 inline-flex items-center gap-2 rounded-lg border border-rq-line bg-rq-elevated px-3 py-2 text-xs font-medium text-rq-accent hover:bg-rq-hover transition"
-      >
-        <Paperclip size={14} />
-        <span className="truncate max-w-[200px]">{msg.messageDetails.fileName}</span>
-      </button>
+      <div className="mt-1 inline-flex items-center gap-2.5 rounded-lg border border-rq-line bg-rq-elevated px-3 py-2 max-w-full">
+        <button
+          type="button"
+          onClick={() => window.open(text, "_blank")}
+          className="inline-flex items-center gap-2 text-left hover:opacity-85 transition min-w-0 flex-1"
+        >
+          {isPdf ? (
+            <FileText size={16} className="text-rq-accent shrink-0" />
+          ) : (
+            <Paperclip size={14} className="text-rq-accent shrink-0" />
+          )}
+          <div className="min-w-0">
+            <p className="text-xs font-medium text-rq-text truncate">{fileName}</p>
+            {fileSize > 0 && (
+              <p className="text-[10px] text-rq-muted">{ReadableBytes(fileSize)}</p>
+            )}
+          </div>
+        </button>
+        <DownloadProgressButton url={text} fileName={fileName} fileSize={fileSize} compact />
+      </div>
     );
   }
   return (
