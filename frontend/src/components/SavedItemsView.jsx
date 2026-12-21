@@ -15,6 +15,7 @@ import {
   MessageCircle,
 } from "lucide-react";
 import { savedItemsRoute } from "../utilis/APIRoutes";
+import { renderRichText } from "../utilis/richText";
 import { Avatar, IconButton, Spinner, EmptyState, AudioPlayer } from "./ui";
 
 function formatShort(ts) {
@@ -150,7 +151,7 @@ export default function SavedItemsView({
     }
     return (
       <p className="mt-1 text-sm text-rq-text whitespace-pre-wrap break-words leading-relaxed">
-        {item.message}
+        {renderRichText(item.message)}
       </p>
     );
   };

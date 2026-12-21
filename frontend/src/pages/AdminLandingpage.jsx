@@ -2,7 +2,7 @@ import React, { useState, useEffect, Suspense } from "react";
 import lazyWithRetry from "../utilis/lazyWithRetry";
 import axios from "axios";
 import { useNavigate } from "react-router-dom";
-import { ArrowLeft, Users, History, LogOut, Building2 } from "lucide-react";
+import { ArrowLeft, Users, History, LogOut, Building2, MessageSquarePlus } from "lucide-react";
 import { logoutRoute, fetchingCurrentUserDetails } from "../utilis/APIRoutes";
 import { getStoredUser, clearAuthSession, hasActiveSession } from "../utilis/authStorage";
 import { isSuperAdmin } from "../utilis/format";
@@ -10,6 +10,7 @@ import { IconButton, Spinner, ThemeToggle, ConfirmDialog } from "../components/u
 
 const GetAllUsers = lazyWithRetry(() => import("../pages/GetAllUsers"));
 const ChatHistory = lazyWithRetry(() => import("./ChatHistory"));
+const FeedbackInbox = lazyWithRetry(() => import("../components/admin/FeedbackInbox"));
 
 function TabFallback() {
   return (
@@ -144,6 +145,21 @@ const Admin = ({ embedded = false, onBack }) => {
             <History size={15} />
             <span>Chat History</span>
           </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "feedback"}
+            onClick={() => setActiveTab("feedback")}
+            className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-sm font-medium transition ${
+              activeTab === "feedback"
+                ? "bg-rq-accent text-white"
+                : "text-rq-muted hover:bg-rq-hover hover:text-rq-text"
+            }`}
+          >
+            <MessageSquarePlus size={15} />
+            <span>Feedback</span>
+          </button>
         </div>
 
         <div className="inline-flex items-center gap-1.5 rounded-full border border-rq-line bg-rq-elevated px-3 py-1 text-xs text-rq-muted">
@@ -154,7 +170,13 @@ const Admin = ({ embedded = false, onBack }) => {
 
       <main className="flex-1 min-h-0 flex flex-col overflow-hidden bg-rq-panel">
         <Suspense fallback={<TabFallback />}>
-          {activeTab === "users" ? <GetAllUsers embedded /> : <ChatHistory embedded />}
+          {activeTab === "users" ? (
+            <GetAllUsers embedded />
+          ) : activeTab === "chatHistory" ? (
+            <ChatHistory embedded />
+          ) : (
+            <FeedbackInbox />
+          )}
         </Suspense>
       </main>
 

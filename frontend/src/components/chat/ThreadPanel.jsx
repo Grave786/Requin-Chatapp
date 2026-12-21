@@ -13,6 +13,7 @@ import {
 import { threadsRoute, deleteMessageRoute } from "../../utilis/APIRoutes";
 import { uploadFileDirectToSpaces } from "../../utilis/uploadToSpaces";
 import { DownloadProgressButton, openInlineFile } from "../../utilis/downloadFile";
+import { applyFormatShortcut, renderRichText } from "../../utilis/richText";
 import ReadableBytes from "../../utilis/ReadableBytes";
 import { Avatar, IconButton, Spinner, AudioPlayer, EmptyState } from "../ui";
 import { DeleteMessageDialog } from "./DeleteMessageDialog";
@@ -102,7 +103,7 @@ function renderReplyContent(msg, replyId = "") {
   }
   return (
     <p className="text-sm text-rq-text whitespace-pre-wrap break-words leading-relaxed">
-      {text}
+      {renderRichText(text)}
     </p>
   );
 }
@@ -689,6 +690,16 @@ export default function ThreadPanel({
             }}
             onKeyDown={(e) => {
               if (e.nativeEvent?.isComposing || e.keyCode === 229) return;
+              if (e.ctrlKey || e.metaKey) {
+                const lower = String(e.key || "").toLowerCase();
+                const marker =
+                  lower === "b" ? "*" : lower === "i" ? "_" : lower === "u" ? "++" : null;
+                if (marker) {
+                  e.preventDefault();
+                  applyFormatShortcut(e.currentTarget, marker, setReplyText);
+                  return;
+                }
+              }
               const isTouchDevice =
                 typeof window !== "undefined" &&
                 ("ontouchstart" in window || navigator.maxTouchPoints > 0);

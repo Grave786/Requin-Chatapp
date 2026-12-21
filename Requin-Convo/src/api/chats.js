@@ -1,0 +1,277 @@
+import apiClient from "./client";
+import { formatMessagePreview, toId } from "../utils/format";
+
+const UNKNOWN_MEMBER = "Unknown member";
+
+async function fetchAllPagesUsers(uid) {
+  const all = [];
+  let page = 1;
+  while (page <= 20) {
+    const res = await apiClient.get(`/api/auth/allusers/${uid}`, {
+      params: { page, limit: 50 },
+    });
+    const batch = Array.isArray(res.data?.users) ? res.data.users : [];
+    all.push(...batch);
+    const hasMore =
+      typeof res.data?.hasMore === "boolean"
+        ? res.data.hasMore
+        : typeof res.data?.totalPages === "number"
+        ? page < res.data.totalPages
+        : batch.length === 50;
+    if (!hasMore || batch.length === 0) break;
+    page += 1;
+  }
+  return all;
+}
+
+async function fetchAllPagesGroups(uid) {
+  const all = [];
+  let page = 1;
+  while (page <= 20) {
+    const res = await apiClient.get(`/api/chat/allChats/${uid}`, {
+      params: { page, limit: 50 },
+    });
+    const batch = Array.isArray(res.data?.chat) ? res.data.chat : [];
+    all.push(...batch);
+    const hasMore =
+      typeof res.data?.hasMore === "boolean"
+        ? res.data.hasMore
+        : typeof res.data?.totalPages === "number"
+        ? page < res.data.totalPages
+        : batch.length === 50;
+    if (!hasMore || batch.length === 0) break;
+    page += 1;
+  }
+  return all;
+}
+
+export async function fetchConversations({ userId, role = "user" } = {}) {
+  const uid = toId(userId);
+  if (!uid) return [];
+
+  const [usersRes, groupsRes, channelsRes, recentRes, notifRes] = await Promise.allSettled([
+    fetchAllPagesUsers(uid),
+    fetchAllPagesGroups(uid),
+    apiClient.get("/api/channel/getChannels", { params: { userId: uid, role } }),
+    apiClient.get("/api/messages/recent"),
+    apiClient.get("/api/notifications"),
+  ]);
+
+  if (
+    usersRes.status === "rejected" &&
+    groupsRes.status === "rejected" &&
+    channelsRes.status === "rejected"
+  ) {
+    throw usersRes.reason || groupsRes.reason || channelsRes.reason;
+  }
+
+  const dmUsers =
+    usersRes.status === "fulfilled" && Array.isArray(usersRes.value)
+      ? usersRes.value
+      : [];
+
+  const rawGroups =
+    groupsRes.status === "fulfilled" && Array.isArray(groupsRes.value)
+      ? groupsRes.value
+      : [];
+
+  const rawChannels =
+    channelsRes.status === "fulfilled" && Array.isArray(channelsRes.value?.data?.data)
+      ? channelsRes.value.data.data
+      : [];
+
+  const recentList =
+    recentRes.status === "fulfilled" && Array.isArray(recentRes.value?.data?.data)
+      ? recentRes.value.data.data
+      : [];
+
+  const notifications =
+    notifRes.status === "fulfilled" && Array.isArray(notifRes.value?.data?.data)
+      ? notifRes.value.data.data
+      : [];
+
+  const unreadByConv = new Map();
+  const latestNotifByConv = new Map();
+  for (const n of notifications) {
+    if (!n) continue;
+    const convId = toId(n.conversationId);
+    const senderNameKey = String(n.senderName || "").trim().toLowerCase();
+    if (!n.isRead) {
+      if (convId) unreadByConv.set(convId, (unreadByConv.get(convId) || 0) + 1);
+      if (senderNameKey) {
+        unreadByConv.set(`name:${senderNameKey}`, (unreadByConv.get(`name:${senderNameKey}`) || 0) + 1);
+      }
+    }
+    if (convId && !latestNotifByConv.has(convId)) {
+      latestNotifByConv.set(convId, n);
+    }
+  }
+
+  const recentByDmUsername = new Map();
+  const recentByGroupId = new Map();
+  for (const r of recentList) {
+    if (r?.type === "dm" && r.username) {
+      recentByDmUsername.set(String(r.username).trim().toLowerCase(), r.lastMessageAt);
+    } else if (r?.type === "group" && r.chatId) {
+      recentByGroupId.set(toId(r.chatId), r.lastMessageAt);
+    }
+  }
+
+  const items = [];
+  const seenDmIds = new Set();
+  const seenGroupIds = new Set();
+  const seenChannelIds = new Set();
+  let mergedDms = 0;
+  let groupCount = 0;
+  let channelCount = 0;
+
+  for (const u of dmUsers) {
+    const id = toId(u);
+    if (!id || id === uid || seenDmIds.has(id)) continue;
+    seenDmIds.add(id);
+    mergedDms += 1;
+
+    const full = [u.firstName, u.lastName].filter(Boolean).join(" ").trim();
+    const title = String(u.username || u.name || full || "").trim() || UNKNOWN_MEMBER;
+    const unameLower = title.toLowerCase();
+    const lastNotif = latestNotifByConv.get(id);
+    const lastActivity =
+      recentByDmUsername.get(unameLower) ||
+      lastNotif?.createdAt ||
+      u.updatedAt ||
+      null;
+    const unreadCount =
+      unreadByConv.get(id) || unreadByConv.get(`name:${unameLower}`) || 0;
+
+    items.push({
+      key: `dm:${id}`,
+      conversationId: id,
+      type: "dm",
+      title,
+      avatar: u.profilePicture || "",
+      lastMessagePreview: lastNotif?.preview || "",
+      lastMessageFromSelf: false,
+      lastMessageAt: lastActivity,
+      unreadCount,
+      raw: u,
+    });
+  }
+
+  for (const g of rawGroups) {
+    const id = toId(g);
+    if (!id || !g.chatName || seenGroupIds.has(id)) continue;
+    const isMember = (g.users || []).some((m) => toId(m?.userId || m) === uid);
+    if (!isMember) continue;
+    seenGroupIds.add(id);
+    groupCount += 1;
+
+    const latest = g.latestMessage;
+    const latestText =
+      typeof latest === "object"
+        ? formatMessagePreview(latest?.message?.text, latest?.messageDetails, latest?.messageType)
+        : "";
+    const latestSenderId = typeof latest === "object" ? toId(latest?.sender) : "";
+    const lastNotif = latestNotifByConv.get(id);
+
+    items.push({
+      key: `group:${id}`,
+      conversationId: id,
+      type: "group",
+      title: g.chatName || "Unnamed Group",
+      avatar: "",
+      lastMessagePreview: latestText || lastNotif?.preview || "",
+      lastMessageFromSelf: Boolean(latestSenderId && latestSenderId === uid),
+      lastMessageAt:
+        recentByGroupId.get(id) ||
+        (typeof latest === "object" ? latest?.createdAt : null) ||
+        lastNotif?.createdAt ||
+        g.updatedAt ||
+        g.createdAt ||
+        null,
+      unreadCount: unreadByConv.get(id) || 0,
+      raw: g,
+    });
+  }
+
+  for (const ch of rawChannels) {
+    if (!ch || ch.status === "rejected") continue;
+    const id = toId(ch);
+    if (!id || seenChannelIds.has(id)) continue;
+    seenChannelIds.add(id);
+    channelCount += 1;
+    const lastNotif = latestNotifByConv.get(id);
+
+    items.push({
+      key: `channel:${id}`,
+      conversationId: id,
+      type: "channel",
+      title: ch.name || "Unnamed Channel",
+      avatar: "",
+      lastMessagePreview: lastNotif?.preview || ch.description || "",
+      lastMessageFromSelf: false,
+      lastMessageAt: lastNotif?.createdAt || ch.updatedAt || ch.createdAt || null,
+      unreadCount: unreadByConv.get(id) || 0,
+      raw: ch,
+    });
+  }
+
+  items.sort((a, b) => {
+    const rawA = a.lastMessageAt ? new Date(a.lastMessageAt).getTime() : 0;
+    const rawB = b.lastMessageAt ? new Date(b.lastMessageAt).getTime() : 0;
+    const tA = Number.isFinite(rawA) ? rawA : 0;
+    const tB = Number.isFinite(rawB) ? rawB : 0;
+    if (tB !== tA) return tB - tA;
+    return String(a.title || "").localeCompare(String(b.title || ""));
+  });
+
+  if (typeof __DEV__ !== "undefined" && __DEV__) {
+    console.log("[Chats] loaded", {
+      conversationsFromApi: recentList.length,
+      peopleFromApi: dmUsers.length,
+      mergedDms,
+      groups: groupCount,
+      channels: channelCount,
+    });
+  }
+
+  return items;
+}
+
+export async function clearConversation({ conversationType, conversationId } = {}) {
+  const cid = toId(conversationId);
+  if (!conversationType || !cid) {
+    throw new Error("Invalid conversation");
+  }
+  const res = await apiClient.post("/api/chat/clear", {
+    conversationType,
+    conversationId: cid,
+  });
+  return res.data;
+}
+
+export async function clearMultipleConversations(items = [], concurrency = 3) {
+  const queue = [...items];
+  const succeededKeys = [];
+  const failures = [];
+
+  const workers = Array.from({ length: Math.min(concurrency, queue.length) }).map(
+    async () => {
+      while (queue.length > 0) {
+        const item = queue.shift();
+        if (!item) continue;
+        try {
+          await clearConversation({
+            conversationType: item.type,
+            conversationId: item.conversationId,
+          });
+          succeededKeys.push(item.key);
+        } catch (err) {
+          failures.push({ item, error: err });
+        }
+      }
+    }
+  );
+
+  await Promise.all(workers);
+  return { succeededKeys, failures };
+}

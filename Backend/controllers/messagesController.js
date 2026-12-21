@@ -793,39 +793,6 @@ const getMsgHistory = async (req, res) => {
     ].sort((a, b) => a.localeCompare(b));
 
     const hasPagination = req.query.limit !== undefined || req.query.page !== undefined;
-    if (hasAround) {
-      const safeLimit = Math.max(1, Math.min(100, parsedLimit || 30));
-      const half = Math.max(1, Math.floor(safeLimit / 2));
-      const [olderDocs, newerDocs] = await Promise.all([
-        Messages.find({ ...query, _id: { $lte: rawAround } })
-          .sort({ _id: -1 })
-          .limit(half + 1)
-          .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, isDeletedForEveryone: 1, deletedAt: 1, deletedBy: 1, editedAt: 1, replyTo: 1, reactions: 1 })
-          .lean(),
-        Messages.find({ ...query, _id: { $gt: rawAround } })
-          .sort({ _id: 1 })
-          .limit(half + 1)
-          .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, isDeletedForEveryone: 1, deletedAt: 1, deletedBy: 1, editedAt: 1, replyTo: 1, reactions: 1 })
-          .lean(),
-      ]);
-      const hasMore = olderDocs.length > half;
-      const hasMoreNewer = newerDocs.length > half;
-      const combined = [...olderDocs.slice(0, half).reverse(), ...newerDocs.slice(0, half)];
-      const projectedMessages = await Promise.all(combined.map(mapDmMsg));
-      return res.json({
-        success: true,
-        data: projectedMessages,
-        hasMore,
-        hasMoreNewer,
-        nextCursor: projectedMessages.length > 0 ? projectedMessages[0].Id : null,
-        newerCursor:
-          projectedMessages.length > 0
-            ? projectedMessages[projectedMessages.length - 1].Id
-            : null,
-        deleteForEveryoneWindowMs: DELETE_FOR_EVERYONE_WINDOW_MS,
-      });
-    }
-
     if (hasPagination) {
       const limit = Math.max(1, Math.min(60, Number(req.query.limit) || 24));
       const page = Math.max(1, Number(req.query.page) || 1);
@@ -3215,13 +3182,39 @@ const searchConversationMessages = async (req, res) => {
     const rawQ = String(req.query.q || "").trim().slice(0, 100);
     const filterType = String(req.query.type || "all").trim().toLowerCase();
     const fromFilter = String(req.query.from || "").trim();
+    const rawDateFrom = String(req.query.dateFrom || "").trim();
+    const rawDateTo = String(req.query.dateTo || "").trim();
     const rawBefore = String(req.query.before || "").trim();
     const safeLimit = Math.max(1, Math.min(50, parseInt(req.query.limit, 10) || 20));
+
+    let fromDate = null;
+    let toDate = null;
+    if (rawDateFrom) {
+      fromDate = new Date(rawDateFrom);
+      if (Number.isNaN(fromDate.getTime())) {
+        return res.status(400).json({ status: false, msg: "Invalid dateFrom parameter" });
+      }
+    }
+    if (rawDateTo) {
+      toDate = new Date(rawDateTo);
+      if (Number.isNaN(toDate.getTime())) {
+        return res.status(400).json({ status: false, msg: "Invalid dateTo parameter" });
+      }
+    }
+    if (fromDate && toDate && fromDate.getTime() > toDate.getTime()) {
+      return res.status(400).json({ status: false, msg: "dateFrom must be before or equal to dateTo" });
+    }
 
     if (!subjectId || !["dm", "group", "channel"].includes(conversationType) || !conversationId) {
       return res.status(400).json({ status: false, msg: "Valid conversationType and conversationId are required" });
     }
-    if (rawQ.length < 2 && filterType === "all" && (!fromFilter || fromFilter === "all")) {
+    if (
+      rawQ.length < 2 &&
+      filterType === "all" &&
+      (!fromFilter || fromFilter === "all") &&
+      !fromDate &&
+      !toDate
+    ) {
       return res.status(200).json({ status: true, data: [], hasMore: false, nextCursor: null });
     }
 
@@ -3330,6 +3323,13 @@ const searchConversationMessages = async (req, res) => {
           });
         }
       }
+    }
+
+    if (fromDate) {
+      andClauses.push({ createdAt: { $gte: fromDate } });
+    }
+    if (toDate) {
+      andClauses.push({ createdAt: { $lte: toDate } });
     }
 
     const clearedAt = await getClearedAt(subjectId, conversationType, conversationId);

@@ -1,0 +1,1827 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ActivityIndicator,
+  AppState,
+  BackHandler,
+  DeviceEventEmitter,
+  FlatList,
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { StatusBar } from "expo-status-bar";
+import { Ionicons } from "@expo/vector-icons";
+import * as Clipboard from "expo-clipboard";
+import * as ImagePicker from "expo-image-picker";
+import { useIsFocused } from "@react-navigation/native";
+import { useAuth } from "../auth/AuthContext";
+import { useTheme } from "../theme/theme";
+import { useAlert } from "../components/AppAlert";
+import apiClient, { getFriendlyError } from "../api/client";
+import {
+  bulkDeleteMessages,
+  clearChat,
+  deleteMessageById,
+  fetchMessages,
+  markRead,
+  MESSAGE_PAGE_SIZE,
+  searchMessages,
+  toggleMessageReaction,
+} from "../api/messages";
+import { fetchSavedIds, saveMessage, unsaveMessage } from "../api/saved";
+import { sendFileMessage, uploadFileToSpaces } from "../api/upload";
+import { getSocket } from "../socket/socket";
+import { formatMessagePreview, toId } from "../utils/format";
+import ChatHeader from "../components/ChatHeader";
+import ChatMenu from "../components/ChatMenu";
+import ChatSearchBar from "../components/ChatSearchBar";
+import ChatSkeleton from "../components/ChatSkeleton";
+import SelectionBar from "../components/SelectionBar";
+import ReactionPicker from "../components/ReactionPicker";
+import SwipeableMessage from "../components/SwipeableMessage";
+import AttachmentSheet from "../components/AttachmentSheet";
+import AttachmentPreview from "../components/AttachmentPreview";
+import MessageBubble from "../components/MessageBubble";
+import DateSeparator from "../components/DateSeparator";
+import Composer from "../components/Composer";
+import { DELETE_FOR_EVERYONE_WINDOW_MS } from "../components/MessageActionsSheet";
+
+function getMsgId(m) {
+  return toId(m?.id || m?.Id || m?._id || m?.tempId || "");
+}
+
+function isDifferentDay(a, b) {
+  if (!a || !b) return true;
+  const da = new Date(a);
+  const db = new Date(b);
+  return (
+    da.getFullYear() !== db.getFullYear() ||
+    da.getMonth() !== db.getMonth() ||
+    da.getDate() !== db.getDate()
+  );
+}
+
+function mergeUniqueMessages(existing, incoming, { prepend = false } = {}) {
+  const map = new Map();
+  const list = prepend ? [...incoming, ...existing] : [...existing, ...incoming];
+  for (const m of list) {
+    const key = getMsgId(m);
+    if (!key) continue;
+    const prev = map.get(key);
+    map.set(key, prev ? { ...prev, ...m } : m);
+  }
+  return Array.from(map.values()).sort(
+    (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()
+  );
+}
+
+export default function ChatScreen({ route, navigation }) {
+  const { user } = useAuth();
+  const { theme, colors } = useTheme();
+  const { showAlert, confirm } = useAlert();
+  const insets = useSafeAreaInsets();
+  const isFocused = useIsFocused();
+
+  const {
+    conversationId = "",
+    type = "dm",
+    title = "Chat",
+    avatar = "",
+  } = route?.params || {};
+
+  const cid = toId(conversationId);
+  const isDm = type === "dm";
+  const isGroupOrChannel = type === "group" || type === "channel";
+
+  const [messages, setMessages] = useState([]);
+  const [loadingInitial, setLoadingInitial] = useState(true);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const [hasMoreNewer, setHasMoreNewer] = useState(false);
+  const [nextCursor, setNextCursor] = useState(null);
+  const [error, setError] = useState("");
+  const [typingUsers, setTypingUsers] = useState([]);
+  const [appState, setAppState] = useState(AppState.currentState);
+  const [replyingTo, setReplyingTo] = useState(null);
+  const [selectedIds, setSelectedIds] = useState(() => new Set());
+  const [savedIds, setSavedIds] = useState(() => new Set());
+  const [snackbarMsg, setSnackbarMsg] = useState("");
+  const [attachmentSheetOpen, setAttachmentSheetOpen] = useState(false);
+  const [previewFiles, setPreviewFiles] = useState([]);
+  const [showScrollToLatest, setShowScrollToLatest] = useState(false);
+  const [scrolledUnreadCount, setScrolledUnreadCount] = useState(0);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState([]);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState("");
+  const [hasSearched, setHasSearched] = useState(false);
+  const [searchRetryTick, setSearchRetryTick] = useState(0);
+  const [highlightedMessageId, setHighlightedMessageId] = useState("");
+
+  const olderInFlightRef = useRef(false);
+  const abortRef = useRef(null);
+  const searchAbortRef = useRef(null);
+  const listRef = useRef(null);
+  const isScrolledUpRef = useRef(false);
+
+  const snackbarTimerRef = useRef(null);
+  const uploadControllersRef = useRef(new Map());
+
+  const showSnackbar = useCallback((text) => {
+    setSnackbarMsg(text);
+    if (snackbarTimerRef.current) clearTimeout(snackbarTimerRef.current);
+    snackbarTimerRef.current = setTimeout(() => {
+      setSnackbarMsg("");
+    }, 1500);
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchSavedIds({ signal: controller.signal })
+      .then((ids) => {
+        if (!controller.signal.aborted) {
+          setSavedIds(new Set(ids));
+        }
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, []);
+
+  const markConversationReadNow = useCallback(() => {
+    if (!isFocused || appState !== "active" || !cid || searchOpen) return;
+    markRead({
+      type,
+      conversationId: cid,
+      peerUsername: isDm ? title : "",
+    });
+  }, [isFocused, appState, cid, type, isDm, title, searchOpen]);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (next) => {
+      setAppState(next);
+    });
+    return () => sub?.remove?.();
+  }, []);
+
+  useEffect(() => {
+    markConversationReadNow();
+  }, [markConversationReadNow, messages.length]);
+
+  const loadInitial = useCallback(async () => {
+    if (!user?._id || !cid) return;
+    if (abortRef.current) abortRef.current.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setLoadingInitial(true);
+    setError("");
+
+    try {
+      const res = await fetchMessages({
+        type,
+        conversationId: cid,
+        userId: user._id,
+        username: user.username,
+        peerUsername: title,
+        limit: MESSAGE_PAGE_SIZE,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      setMessages(res.items);
+      setHasMore(res.hasMore);
+      setHasMoreNewer(Boolean(res.hasMoreNewer));
+      setNextCursor(res.nextCursor);
+    } catch (err) {
+      if (err?.name === "CanceledError" || err?.code === "ERR_CANCELED") return;
+      setError(
+        err?.response?.data?.msg ||
+          err?.response?.data?.message ||
+          "Could not load messages."
+      );
+    } finally {
+      if (!controller.signal.aborted) setLoadingInitial(false);
+    }
+  }, [user?._id, user?.username, cid, type, title]);
+
+  useEffect(() => {
+    loadInitial();
+    return () => abortRef.current?.abort();
+  }, [loadInitial]);
+
+  const loadOlder = useCallback(async () => {
+    if (
+      !hasMore ||
+      olderInFlightRef.current ||
+      loadingInitial ||
+      messages.length === 0
+    ) {
+      return;
+    }
+    const oldest = messages[0];
+    const cursor = nextCursor || getMsgId(oldest);
+    if (!cursor) return;
+
+    olderInFlightRef.current = true;
+    setLoadingOlder(true);
+    try {
+      const res = await fetchMessages({
+        type,
+        conversationId: cid,
+        userId: user?._id,
+        username: user?.username,
+        peerUsername: title,
+        before: cursor,
+        limit: MESSAGE_PAGE_SIZE,
+      });
+      setMessages((prev) =>
+        mergeUniqueMessages(prev, res.items, { prepend: true })
+      );
+      setHasMore(res.hasMore);
+      setNextCursor(res.nextCursor);
+    } catch {
+      // keep loaded messages intact
+    } finally {
+      olderInFlightRef.current = false;
+      setLoadingOlder(false);
+    }
+  }, [
+    hasMore,
+    loadingInitial,
+    messages,
+    nextCursor,
+    type,
+    cid,
+    user?._id,
+    user?.username,
+    title,
+  ]);
+
+  useEffect(() => {
+    const sock = getSocket();
+    if (!sock || !cid || !user?._id) return;
+
+    const joinRoom = () => {
+      if (type === "channel") {
+        sock.emit("join-channel", cid, user._id);
+      } else if (type === "group") {
+        sock.emit("join chat", cid, user._id);
+      }
+    };
+    joinRoom();
+
+    const onReconnect = () => {
+      joinRoom();
+      fetchMessages({
+        type,
+        conversationId: cid,
+        userId: user._id,
+        username: user.username,
+        peerUsername: title,
+        limit: MESSAGE_PAGE_SIZE,
+      })
+        .then((res) => {
+          setMessages((prev) =>
+            mergeUniqueMessages(prev, res.items, { prepend: false })
+          );
+        })
+        .catch(() => {});
+    };
+
+    const onDmReceive = (payload) => {
+      if (!isDm) return;
+      if (
+        String(payload?.sender || "").trim().toLowerCase() !==
+        String(title || "").trim().toLowerCase()
+      ) {
+        return;
+      }
+      if (payload?.id && payload?.sender) {
+        sock.emit("dm:ack-delivered", {
+          messageId: payload.id,
+          fromUsername: payload.sender,
+        });
+      }
+      setMessages((prev) =>
+        mergeUniqueMessages(prev, [
+          {
+            id: payload?.id,
+            fromSelf: false,
+            message: payload?.message,
+            messageDetails: payload?.messageDetails,
+            replyTo: payload?.replyTo || null,
+            date: payload?.date || new Date().toISOString(),
+          },
+        ])
+      );
+      if (isScrolledUpRef.current) {
+        setScrolledUnreadCount((c) => c + 1);
+      }
+    };
+
+    const onGroupReceive = (payload) => {
+      if (type !== "group" || toId(payload?.chatId) !== cid) return;
+      if (toId(payload?.sender) === toId(user._id)) return;
+      setMessages((prev) =>
+        mergeUniqueMessages(prev, [
+          {
+            id: payload?.id,
+            fromSelf: false,
+            sender: {
+              id: payload?.sender,
+              username: payload?.senderName || "Unknown member",
+            },
+            message: payload?.message,
+            messageDetails: payload?.messageDetails,
+            replyTo: payload?.replyTo || null,
+            date: payload?.date || new Date().toISOString(),
+          },
+        ])
+      );
+      if (isScrolledUpRef.current) {
+        setScrolledUnreadCount((c) => c + 1);
+      }
+    };
+
+    const onChannelReceive = (payload) => {
+      if (type !== "channel" || toId(payload?.channelId) !== cid) return;
+      if (toId(payload?.sender) === toId(user._id)) return;
+      setMessages((prev) =>
+        mergeUniqueMessages(prev, [
+          {
+            id: payload?.id,
+            fromSelf: false,
+            sender: {
+              id: payload?.sender,
+              username: payload?.senderName || "Unknown member",
+            },
+            message: payload?.message,
+            messageDetails: payload?.messageDetails,
+            replyTo: payload?.replyTo || null,
+            date: payload?.date || new Date().toISOString(),
+          },
+        ])
+      );
+      if (isScrolledUpRef.current) {
+        setScrolledUnreadCount((c) => c + 1);
+      }
+    };
+
+    const onStatus = ({ ids, deliveredAt, readAt }) => {
+      if (!Array.isArray(ids) || ids.length === 0) return;
+      const idSet = new Set(ids.map(String));
+      setMessages((prev) =>
+        prev.map((m) =>
+          idSet.has(getMsgId(m))
+            ? {
+                ...m,
+                deliveredAt: m.deliveredAt || deliveredAt || readAt || null,
+                readAt: m.readAt || readAt || null,
+              }
+            : m
+        )
+      );
+    };
+
+    const onTypingStart = (p) => {
+      if (p?.conversationType !== type || toId(p?.conversationId) !== cid) return;
+      const uid = toId(p?.user?.id);
+      if (!uid || uid === toId(user._id)) return;
+      setTypingUsers((prev) =>
+        prev.some((u) => u.id === uid)
+          ? prev
+          : [...prev, { id: uid, name: p?.user?.name || "Someone" }]
+      );
+    };
+
+    const onTypingStop = (p) => {
+      if (p?.conversationType !== type || toId(p?.conversationId) !== cid) return;
+      const uid = toId(p?.user?.id);
+      setTypingUsers((prev) => prev.filter((u) => u.id !== uid));
+    };
+
+    const onReactionUpdated = ({ messageId, reactions }) => {
+      const targetId = toId(messageId);
+      if (!targetId) return;
+      setMessages((prev) =>
+        prev.map((m) =>
+          getMsgId(m) === targetId
+            ? { ...m, reactions: Array.isArray(reactions) ? reactions : [] }
+            : m
+        )
+      );
+    };
+
+    const onMessageDeleted = ({ messageId, scope }) => {
+      const targetId = toId(messageId);
+      if (!targetId) return;
+      setMessages((prev) =>
+        scope === "me"
+          ? prev.filter((m) => getMsgId(m) !== targetId)
+          : prev.map((m) => {
+              if (getMsgId(m) === targetId) {
+                return { ...m, isDeletedForEveryone: true, message: "" };
+              }
+              if (m.replyTo && toId(m.replyTo.messageId) === targetId) {
+                return {
+                  ...m,
+                  replyTo: { ...m.replyTo, type: "deleted", snippet: "Message deleted" },
+                };
+              }
+              return m;
+            })
+      );
+    };
+
+    const onMessagesDeleted = ({ messageIds, scope }) => {
+      if (!Array.isArray(messageIds)) return;
+      const idSet = new Set(messageIds.map(String));
+      setMessages((prev) =>
+        scope === "me"
+          ? prev.filter((m) => !idSet.has(getMsgId(m)))
+          : prev.map((m) => {
+              if (idSet.has(getMsgId(m))) {
+                return { ...m, isDeletedForEveryone: true, message: "" };
+              }
+              if (m.replyTo && idSet.has(toId(m.replyTo.messageId))) {
+                return {
+                  ...m,
+                  replyTo: { ...m.replyTo, type: "deleted", snippet: "Message deleted" },
+                };
+              }
+              return m;
+            })
+      );
+    };
+
+    const onChatCleared = ({ conversationType, conversationId: clearedCid }) => {
+      if (conversationType === type && toId(clearedCid) === cid) {
+        setMessages([]);
+        setHasMore(false);
+        setNextCursor(null);
+      }
+    };
+
+    sock.on("connect", onReconnect);
+    sock.on("msg-recieve", onDmReceive);
+    sock.on("file-upload", onDmReceive);
+    sock.on("group-msg-receive", onGroupReceive);
+    sock.on("group-file-receive", onGroupReceive);
+    sock.on("channel-msg-receive", onChannelReceive);
+    sock.on("channel-file-receive", onChannelReceive);
+    sock.on("messages:status", onStatus);
+    sock.on("typing:start", onTypingStart);
+    sock.on("typing:stop", onTypingStop);
+    sock.on("message-reaction-updated", onReactionUpdated);
+    sock.on("message-deleted", onMessageDeleted);
+    sock.on("messages-deleted", onMessagesDeleted);
+    sock.on("chat-cleared", onChatCleared);
+
+    return () => {
+      sock.off("connect", onReconnect);
+      sock.off("msg-recieve", onDmReceive);
+      sock.off("file-upload", onDmReceive);
+      sock.off("group-msg-receive", onGroupReceive);
+      sock.off("group-file-receive", onGroupReceive);
+      sock.off("channel-msg-receive", onChannelReceive);
+      sock.off("channel-file-receive", onChannelReceive);
+      sock.off("messages:status", onStatus);
+      sock.off("typing:start", onTypingStart);
+      sock.off("typing:stop", onTypingStop);
+      sock.off("message-reaction-updated", onReactionUpdated);
+      sock.off("message-deleted", onMessageDeleted);
+      sock.off("messages-deleted", onMessagesDeleted);
+      sock.off("chat-cleared", onChatCleared);
+    };
+  }, [cid, type, isDm, title, user?._id, user?.username]);
+
+  const handleReplySelect = useCallback(
+    (msg) => {
+      if (!msg || msg.isDeletedForEveryone || msg.isDeleted) return;
+      const mid = getMsgId(msg);
+      if (!mid || mid.startsWith("temp-")) return;
+      const senderName = msg.fromSelf
+        ? user?.username || "You"
+        : msg?.sender?.username || (isDm ? title : "Unknown member");
+      const snippet =
+        formatMessagePreview(msg.message, msg.messageDetails, msg.messageType) ||
+        String(msg.message || "");
+      setReplyingTo({
+        messageId: mid,
+        senderName,
+        snippet,
+        type: "text",
+      });
+    },
+    [user?.username, isDm, title]
+  );
+
+  const handleDeleteMessage = useCallback(async (msg, scope) => {
+    const mid = getMsgId(msg);
+    if (!mid || mid.startsWith("temp-")) return;
+    try {
+      await apiClient.delete(`/api/messages/${mid}`, { data: { scope } });
+      setMessages((prev) =>
+        scope === "me"
+          ? prev.filter((m) => getMsgId(m) !== mid)
+          : prev.map((m) => {
+              if (getMsgId(m) === mid) {
+                return { ...m, isDeletedForEveryone: true, message: "" };
+              }
+              if (m.replyTo && toId(m.replyTo.messageId) === mid) {
+                return {
+                  ...m,
+                  replyTo: { ...m.replyTo, type: "deleted", snippet: "Message deleted" },
+                };
+              }
+              return m;
+            })
+      );
+    } catch (err) {
+      showAlert({
+        type: "danger",
+        title: "Delete failed",
+        message: getFriendlyError(err),
+      });
+    }
+  }, [showAlert]);
+
+  const handleSend = useCallback(
+    async (text, retryTempId = null) => {
+      if (!user?._id || !cid) return;
+      const activeReply = replyingTo;
+      const tempId =
+        retryTempId ||
+        `temp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const nowIso = new Date().toISOString();
+
+      setMessages((prev) => {
+        if (retryTempId) {
+          return prev.map((m) =>
+            m.tempId === retryTempId ? { ...m, status: "sending" } : m
+          );
+        }
+        return [
+          ...prev,
+          {
+            tempId,
+            fromSelf: true,
+            message: text,
+            messageType: "text",
+            replyTo: activeReply || null,
+            date: nowIso,
+            status: "sending",
+          },
+        ];
+      });
+      if (activeReply && !retryTempId) setReplyingTo(null);
+
+      try {
+        let persistedId = "";
+        let persistedDate = nowIso;
+        let persistedReplyTo = activeReply || null;
+
+        if (type === "group") {
+          const res = await apiClient.post("/api/messages/addMsg-to-grp", {
+            senderId: user._id,
+            chatId: cid,
+            chatName: title,
+            senderName: user.username,
+            messageContent: text,
+            ...(activeReply?.messageId
+              ? { replyToMessageId: activeReply.messageId }
+              : {}),
+          });
+          persistedId = toId(res.data?._id || res.data?.id);
+          persistedDate = res.data?.createdAt || nowIso;
+          persistedReplyTo = res.data?.replyTo || activeReply || null;
+        } else if (type === "channel") {
+          const res = await apiClient.post("/api/messages/addMsg-to-channel", {
+            senderId: user._id,
+            senderName: user.username,
+            channelId: cid,
+            messageContent: text,
+            ...(activeReply?.messageId
+              ? { replyToMessageId: activeReply.messageId }
+              : {}),
+          });
+          persistedId = toId(res.data?.data?._id || res.data?.data?.id);
+          persistedDate = res.data?.data?.createdAt || nowIso;
+          persistedReplyTo = res.data?.data?.replyTo || activeReply || null;
+        } else {
+          const res = await apiClient.post("/api/messages/addmsg", {
+            from: user.username,
+            to: title,
+            message: text,
+            ...(activeReply?.messageId
+              ? { replyToMessageId: activeReply.messageId }
+              : {}),
+          });
+          persistedId = toId(res.data?.data?._id || res.data?.data?.id);
+          persistedDate = res.data?.data?.createdAt || nowIso;
+          persistedReplyTo = res.data?.data?.replyTo || activeReply || null;
+        }
+
+        const sock = getSocket();
+        if (sock && persistedId) {
+          if (type === "group") {
+            sock.emit("send-group-msg", {
+              id: persistedId,
+              chatId: cid,
+              from: user.username,
+              chatName: title,
+              message: text,
+              replyTo: persistedReplyTo,
+              date: persistedDate,
+            });
+          } else if (type === "channel") {
+            sock.emit("send-channel-msg", {
+              id: persistedId,
+              channelId: cid,
+              from: user.username,
+              message: text,
+              replyTo: persistedReplyTo,
+              date: persistedDate,
+            });
+          } else {
+            sock.emit("send-msg", {
+              id: persistedId,
+              to: title,
+              from: user.username,
+              message: text,
+              replyTo: persistedReplyTo,
+              date: persistedDate,
+            });
+          }
+        }
+
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.tempId === tempId
+              ? {
+                  id: persistedId || tempId,
+                  fromSelf: true,
+                  message: text,
+                  messageType: "text",
+                  replyTo: persistedReplyTo,
+                  date: persistedDate,
+                  status: "sent",
+                  deliveredAt: null,
+                  readAt: null,
+                }
+              : m
+          )
+        );
+      } catch {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.tempId === tempId ? { ...m, status: "failed" } : m
+          )
+        );
+      }
+    },
+    [user?._id, user?.username, cid, type, title, replyingTo]
+  );
+
+  const emitTyping = useCallback(
+    (event) => {
+      const sock = getSocket();
+      if (!sock || !cid) return;
+      sock.emit(event, {
+        conversationType: type,
+        conversationId: cid,
+        ...(isDm ? { toUsername: title } : {}),
+      });
+    },
+    [cid, type, isDm, title]
+  );
+
+  const invertedMessages = useMemo(() => [...messages].reverse(), [messages]);
+
+  useEffect(() => {
+    const sub = DeviceEventEmitter.addListener("rq-chat-cleared", (evt) => {
+      if (evt?.conversationType === type && toId(evt?.conversationId) === cid) {
+        setMessages([]);
+        setHasMore(false);
+        setHasMoreNewer(false);
+        setNextCursor(null);
+      }
+    });
+    return () => sub?.remove?.();
+  }, [type, cid]);
+
+  const selectionMode = selectedIds.size > 0;
+
+  const selectedMessages = useMemo(() => {
+    if (selectedIds.size === 0) return [];
+    return messages.filter((m) => selectedIds.has(getMsgId(m)));
+  }, [messages, selectedIds]);
+
+  const singleSelected =
+    selectedMessages.length === 1 ? selectedMessages[0] : null;
+
+  const exitSelection = useCallback(() => {
+    setSelectedIds(new Set());
+  }, []);
+
+  const handleToggleSelect = useCallback((msg) => {
+    const mid = getMsgId(msg);
+    if (!mid || mid.startsWith("temp-")) return;
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(mid)) next.delete(mid);
+      else next.add(mid);
+      return next;
+    });
+  }, []);
+
+  const handleEnterSelection = useCallback((msg) => {
+    const mid = getMsgId(msg);
+    if (!mid || mid.startsWith("temp-")) return;
+    setMenuOpen(false);
+    setSelectedIds(new Set([mid]));
+  }, []);
+
+  const isCopyableTextMsg = useCallback((m) => {
+    if (!m || m.isDeletedForEveryone || m.isDeleted) return false;
+    const raw = String(m.message || "").trim();
+    if (!raw || /^https?:\/\//i.test(raw)) return false;
+    return true;
+  }, []);
+
+  const canCopySelected = useMemo(
+    () => selectedMessages.some((m) => isCopyableTextMsg(m)),
+    [selectedMessages, isCopyableTextMsg]
+  );
+
+  const canDeleteSelected = selectedMessages.length > 0;
+
+  const canDeleteForEveryone = useMemo(() => {
+    if (selectedMessages.length === 0) return false;
+    const now = Date.now();
+    return selectedMessages.every((m) => {
+      if (!m.fromSelf || m.isDeletedForEveryone || m.isDeleted) return false;
+      if (!m.date) return false;
+      return now - new Date(m.date).getTime() <= DELETE_FOR_EVERYONE_WINDOW_MS;
+    });
+  }, [selectedMessages]);
+
+  const activeSingleReaction = useMemo(() => {
+    if (!singleSelected) return "";
+    const myId = toId(user?._id);
+    const list = Array.isArray(singleSelected.reactions)
+      ? singleSelected.reactions
+      : [];
+    const found = list.find((r) => myId && toId(r?.userId) === myId);
+    return found?.emoji || "";
+  }, [singleSelected, user?._id]);
+
+  const handleReact = useCallback(
+    async (msg, emoji) => {
+      const mid = getMsgId(msg);
+      const myId = toId(user?._id);
+      if (!mid || mid.startsWith("temp-") || !myId || !emoji) return;
+
+      exitSelection();
+
+      const prevReactions = Array.isArray(msg?.reactions) ? msg.reactions : [];
+      const hadSame = prevReactions.some(
+        (r) => toId(r?.userId) === myId && r?.emoji === emoji
+      );
+      const optimistic = prevReactions.filter((r) => toId(r?.userId) !== myId);
+      if (!hadSame) {
+        optimistic.push({
+          emoji,
+          userId: myId,
+          userName: user?.username || "You",
+        });
+      }
+
+      setMessages((prev) =>
+        prev.map((m) =>
+          getMsgId(m) === mid ? { ...m, reactions: optimistic } : m
+        )
+      );
+
+      try {
+        const serverReactions = await toggleMessageReaction(mid, emoji);
+        setMessages((prev) =>
+          prev.map((m) =>
+            getMsgId(m) === mid ? { ...m, reactions: serverReactions } : m
+          )
+        );
+      } catch (err) {
+        setMessages((prev) =>
+          prev.map((m) =>
+            getMsgId(m) === mid ? { ...m, reactions: prevReactions } : m
+          )
+        );
+        showAlert({
+          type: "danger",
+          title: "Reaction failed",
+          message: getFriendlyError(err),
+        });
+      }
+    },
+    [user?._id, user?.username, exitSelection, showAlert]
+  );
+
+  const handleCopySelected = useCallback(async () => {
+    const text = selectedMessages
+      .filter((m) => isCopyableTextMsg(m))
+      .map((m) => String(m.message || "").trim())
+      .join("\n");
+    if (!text) return;
+    try {
+      await Clipboard.setStringAsync(text);
+      exitSelection();
+      showSnackbar("Copied to clipboard");
+    } catch (err) {
+      showAlert({
+        type: "danger",
+        title: "Copy failed",
+        message: getFriendlyError(err),
+      });
+    }
+  }, [selectedMessages, isCopyableTextMsg, exitSelection, showSnackbar, showAlert]);
+
+  const handleToggleSaveSelected = useCallback(async () => {
+    if (!singleSelected) return;
+    const mid = getMsgId(singleSelected);
+    if (!mid || mid.startsWith("temp-")) return;
+    const wasSaved = savedIds.has(mid);
+    exitSelection();
+    try {
+      if (wasSaved) {
+        await unsaveMessage(mid);
+        setSavedIds((prev) => {
+          const next = new Set(prev);
+          next.delete(mid);
+          return next;
+        });
+        showSnackbar("Removed from Saved");
+      } else {
+        await saveMessage(mid);
+        setSavedIds((prev) => {
+          const next = new Set(prev);
+          next.add(mid);
+          return next;
+        });
+        showSnackbar("Message saved");
+      }
+    } catch (err) {
+      showAlert({
+        type: "danger",
+        title: wasSaved ? "Unsave failed" : "Save failed",
+        message: getFriendlyError(err),
+      });
+    }
+  }, [singleSelected, savedIds, exitSelection, showSnackbar, showAlert]);
+
+  const handleOpenThreadSelected = useCallback(() => {
+    if (!singleSelected) return;
+    const mid = getMsgId(singleSelected);
+    if (!mid || mid.startsWith("temp-")) return;
+    exitSelection();
+    navigation.navigate("Thread", {
+      parentId: mid,
+      parentMessage: singleSelected,
+      conversation: { id: cid, type, name: title },
+    });
+  }, [singleSelected, exitSelection, navigation, cid, type, title]);
+
+  const executeDeleteSelected = useCallback(
+    async (scope) => {
+      const targetIds = selectedMessages
+        .map((m) => getMsgId(m))
+        .filter((id) => id && !id.startsWith("temp-"));
+      if (targetIds.length === 0) return;
+
+      const prevSnapshot = messages;
+      const idSet = new Set(targetIds);
+      exitSelection();
+
+      setMessages((prev) =>
+        scope === "me"
+          ? prev.filter((m) => !idSet.has(getMsgId(m)))
+          : prev.map((m) =>
+              idSet.has(getMsgId(m))
+                ? { ...m, isDeletedForEveryone: true, message: "" }
+                : m
+            )
+      );
+
+      try {
+        if (targetIds.length === 1) {
+          await deleteMessageById(targetIds[0], scope);
+        } else {
+          await bulkDeleteMessages({
+            conversationType: type,
+            conversationId: cid,
+            messageIds: targetIds,
+            scope,
+          });
+        }
+      } catch (err) {
+        setMessages(prevSnapshot);
+        showAlert({
+          type: "danger",
+          title: "Delete failed",
+          message: getFriendlyError(err),
+        });
+      }
+    },
+    [selectedMessages, messages, exitSelection, type, cid, showAlert]
+  );
+
+  const handleDeleteSelectedPrompt = useCallback(() => {
+    if (selectedMessages.length === 0) return;
+    const buttons = [
+      {
+        text: "Delete for me",
+        style: "destructive",
+        onPress: () => executeDeleteSelected("me"),
+      },
+    ];
+    if (canDeleteForEveryone) {
+      buttons.push({
+        text: "Delete for everyone",
+        style: "destructive",
+        onPress: () => executeDeleteSelected("everyone"),
+      });
+    }
+    buttons.push({ text: "Cancel", style: "cancel" });
+
+    showAlert({
+      type: "warning",
+      title:
+        selectedMessages.length === 1
+          ? "Delete message?"
+          : `Delete ${selectedMessages.length} messages?`,
+      message: canDeleteForEveryone
+        ? "Choose whether to delete for yourself or everyone."
+        : "Messages will be removed from your view only.",
+      buttons,
+    });
+  }, [selectedMessages.length, canDeleteForEveryone, executeDeleteSelected, showAlert]);
+
+  useEffect(() => {
+    const unsub = navigation?.addListener?.("blur", () => {
+      setMenuOpen(false);
+    });
+    return unsub;
+  }, [navigation]);
+
+  useEffect(() => {
+    if (!selectionMode) return undefined;
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      exitSelection();
+      return true;
+    });
+    return () => sub.remove();
+  }, [selectionMode, exitSelection]);
+
+  useEffect(() => {
+    if (!searchOpen) return undefined;
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      setSearchOpen(false);
+      return true;
+    });
+    return () => sub.remove();
+  }, [searchOpen]);
+
+  useEffect(() => {
+    if (!searchOpen) {
+      searchAbortRef.current?.abort();
+      setSearchQuery("");
+      setSearchResults([]);
+      setSearchLoading(false);
+      setSearchError("");
+      setHasSearched(false);
+      return;
+    }
+
+    const q = searchQuery.trim();
+    if (q.length < 2) {
+      searchAbortRef.current?.abort();
+      setSearchResults([]);
+      setSearchLoading(false);
+      setSearchError("");
+      setHasSearched(false);
+      return;
+    }
+
+    const timer = setTimeout(async () => {
+      searchAbortRef.current?.abort();
+      const controller = new AbortController();
+      searchAbortRef.current = controller;
+      setSearchLoading(true);
+      setSearchError("");
+
+      try {
+        const hits = await searchMessages({
+          conversationType: type,
+          conversationId: cid,
+          q,
+          type: "all",
+          limit: 20,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        setSearchResults(hits);
+        setHasSearched(true);
+      } catch (err) {
+        if (err?.name === "CanceledError" || err?.code === "ERR_CANCELED") return;
+        setSearchError(getFriendlyError(err));
+        setSearchResults([]);
+      } finally {
+        if (!controller.signal.aborted) setSearchLoading(false);
+      }
+    }, 400);
+
+    return () => clearTimeout(timer);
+  }, [searchOpen, searchQuery, type, cid, searchRetryTick]);
+
+  const flashHighlight = useCallback((targetId) => {
+    const tid = toId(targetId);
+    if (!tid) return;
+    setHighlightedMessageId(tid);
+    setTimeout(() => {
+      setHighlightedMessageId((curr) => (curr === tid ? "" : curr));
+    }, 2500);
+  }, []);
+
+  const handleSelectSearchResult = useCallback(
+    async (hit) => {
+      const targetId = toId(hit?.parentMessageId || hit?.id);
+      setSearchOpen(false);
+      if (!targetId) return;
+
+      const localIdx = invertedMessages.findIndex(
+        (m) => getMsgId(m) === targetId
+      );
+      if (localIdx >= 0) {
+        listRef.current?.scrollToIndex({ index: localIdx, animated: true });
+        flashHighlight(targetId);
+        return;
+      }
+
+      try {
+        const res = await fetchMessages({
+          type,
+          conversationId: cid,
+          userId: user?._id,
+          username: user?.username,
+          peerUsername: title,
+          around: targetId,
+          limit: MESSAGE_PAGE_SIZE,
+        });
+        const items = res?.items || [];
+        setMessages(items);
+        setHasMore(Boolean(res?.hasMore));
+        setHasMoreNewer(Boolean(res?.hasMoreNewer));
+        setNextCursor(res?.nextCursor || null);
+
+        const nextIdx = [...items]
+          .reverse()
+          .findIndex((m) => getMsgId(m) === targetId);
+        if (nextIdx >= 0) {
+          setTimeout(() => {
+            listRef.current?.scrollToIndex({ index: nextIdx, animated: true });
+            flashHighlight(targetId);
+          }, 120);
+        } else {
+          showAlert({
+            type: "info",
+            title: "Message unavailable",
+            message: "That message is no longer available in this conversation.",
+          });
+        }
+      } catch (err) {
+        showAlert({
+          type: "danger",
+          title: "Jump failed",
+          message: getFriendlyError(err),
+        });
+      }
+    },
+    [invertedMessages, type, cid, user?._id, user?.username, title, flashHighlight, showAlert]
+  );
+
+  const handleOpenChatInfo = useCallback(() => {
+    navigation.navigate("ChatInfo", {
+      conversationId: cid,
+      type,
+      title,
+      avatar,
+    });
+  }, [navigation, cid, type, title, avatar]);
+
+  const handleQuickCamera = useCallback(async () => {
+    const perm = await ImagePicker.requestCameraPermissionsAsync();
+    if (!perm.granted) {
+      showAlert({
+        type: "warning",
+        title: "Camera permission needed",
+        message:
+          "Please allow camera access in your phone Settings to take a photo.",
+      });
+      return;
+    }
+    const res = await ImagePicker.launchCameraAsync({
+      mediaTypes: ["images", "videos"],
+      quality: 0.85,
+    });
+    if (!res.canceled && Array.isArray(res.assets) && res.assets.length > 0) {
+      const a = res.assets[0];
+      const isVideo = a.type === "video";
+      setPreviewFiles([
+        {
+          uri: a.uri,
+          name:
+            a.fileName ||
+            a.uri?.split("/").pop() ||
+            `${isVideo ? "video" : "photo"}-${Date.now()}.${
+              isVideo ? "mp4" : "jpg"
+            }`,
+          size: Number(a.fileSize || 0),
+          type: a.mimeType || (isVideo ? "video/mp4" : "image/jpeg"),
+          kind: isVideo ? "video" : "image",
+          durationSec: a.duration ? Math.round(a.duration / 1000) : 0,
+        },
+      ]);
+    }
+  }, [showAlert]);
+
+  const uploadSingleAttachment = useCallback(
+    async (fileObj, existingTempId = null) => {
+      if (!user?._id || !cid) return;
+      const tempId =
+        existingTempId ||
+        `temp-file-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const nowIso = new Date().toISOString();
+      const controller = new AbortController();
+      uploadControllersRef.current.set(tempId, controller);
+
+      setMessages((prev) => {
+        if (existingTempId) {
+          return prev.map((m) =>
+            m.tempId === existingTempId
+              ? { ...m, status: "uploading", uploadProgress: 0 }
+              : m
+          );
+        }
+        return [
+          ...prev,
+          {
+            tempId,
+            fromSelf: true,
+            localUri: fileObj.uri,
+            message: "",
+            messageDetails: {
+              fileName: fileObj.name,
+              fileSize: fileObj.size,
+              mimeType: fileObj.type,
+              kind: fileObj.kind,
+              durationSec: fileObj.durationSec || 0,
+            },
+            date: nowIso,
+            status: "uploading",
+            uploadProgress: 0,
+          },
+        ];
+      });
+
+      try {
+        const uploaded = await uploadFileToSpaces(fileObj, {
+          conversationType: type,
+          conversationId: cid,
+          signal: controller.signal,
+          onProgress: ({ percent }) => {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.tempId === tempId ? { ...m, uploadProgress: percent } : m
+              )
+            );
+          },
+        });
+
+        const doc = await sendFileMessage({
+          type,
+          conversationId: cid,
+          title,
+          userId: user._id,
+          username: user.username,
+          peerUsername: title,
+          uploadedKey: uploaded?.key,
+          uploadId: uploaded?.uploadId,
+          signal: controller.signal,
+        });
+
+        const Url = doc?.message?.text || "";
+        const messageDetails = doc?.messageDetails || {
+          fileName: fileObj.name,
+          fileSize: fileObj.size,
+          mimeType: fileObj.type,
+          kind: fileObj.kind,
+        };
+        const persistedId = toId(doc?._id || doc?.id);
+        const sock = getSocket();
+        if (sock && Url) {
+          if (type === "group") {
+            sock.emit("group-file-upload", {
+              chatId: cid,
+              chatName: title,
+              from: user.username,
+              Url,
+              messageDetails,
+              date: new Date().toISOString(),
+            });
+          } else if (type === "channel") {
+            sock.emit("channel-file-upload", {
+              channelId: cid,
+              from: user.username,
+              Url,
+              messageDetails,
+              date: new Date().toISOString(),
+            });
+          } else {
+            sock.emit("send-file", {
+              to: title,
+              from: user.username,
+              Url,
+              messageDetails,
+              date: new Date().toISOString(),
+            });
+          }
+        }
+
+        setMessages((prev) => {
+          const next = prev.map((m) =>
+            m.tempId === tempId
+              ? {
+                  id: persistedId || tempId,
+                  fromSelf: true,
+                  message: Url,
+                  messageDetails,
+                  date: doc?.createdAt || nowIso,
+                  status: "sent",
+                }
+              : m
+          );
+          return mergeUniqueMessages([], next);
+        });
+      } catch (err) {
+        if (err?.name === "CanceledError" || controller.signal.aborted) {
+          setMessages((prev) => prev.filter((m) => m.tempId !== tempId));
+          return;
+        }
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.tempId === tempId
+              ? { ...m, status: "failed", localFile: fileObj }
+              : m
+          )
+        );
+      } finally {
+        uploadControllersRef.current.delete(tempId);
+      }
+    },
+    [user?._id, user?.username, cid, type, title]
+  );
+
+  const handleSendAttachments = useCallback(
+    async ({ files, caption }) => {
+      setPreviewFiles([]);
+      for (const f of files || []) {
+        await uploadSingleAttachment(f);
+      }
+      if (caption) {
+        handleSend(caption);
+      }
+    },
+    [uploadSingleAttachment, handleSend]
+  );
+
+  const handleSendVoice = useCallback(
+    async (voice) => {
+      if (!voice?.uri) return;
+      await uploadSingleAttachment({
+        uri: voice.uri,
+        name: voice.name || `voice-${Date.now()}.m4a`,
+        size: Number(voice.size || 0),
+        type: voice.type || "audio/mp4",
+        kind: "voice",
+        durationSec: Number(voice.durationSec || 0),
+      });
+    },
+    [uploadSingleAttachment]
+  );
+
+  const handleCancelUpload = useCallback((msg) => {
+    const tid = msg?.tempId;
+    if (!tid) return;
+    const ctrl = uploadControllersRef.current.get(tid);
+    ctrl?.abort();
+    uploadControllersRef.current.delete(tid);
+    setMessages((prev) => prev.filter((m) => m.tempId !== tid));
+  }, []);
+
+  const onStartCall = useCallback(
+    (kind) => {
+      showAlert({
+        type: "info",
+        icon: kind === "video" ? "videocam-outline" : "call-outline",
+        title: "Calls coming soon",
+        message: "Voice and video calls will be available in the next update.",
+      });
+    },
+    [showAlert]
+  );
+
+  const handleClearChat = useCallback(async () => {
+    if (!cid) return;
+    const ok = await confirm({
+      title: "Clear this chat?",
+      message: "Messages will be removed only for you. Others keep their copy.",
+      confirmText: "Clear chat",
+      destructive: true,
+    });
+    if (!ok) return;
+
+    try {
+      await clearChat({ conversationType: type, conversationId: cid });
+      setMessages([]);
+      setHasMore(false);
+      setHasMoreNewer(false);
+      setNextCursor(null);
+      DeviceEventEmitter.emit("rq-chat-cleared", {
+        conversationType: type,
+        conversationId: cid,
+      });
+      showAlert({
+        type: "success",
+        title: "Chat cleared",
+        message: "Messages were removed from your view.",
+      });
+    } catch (err) {
+      showAlert({
+        type: "danger",
+        title: "Clear failed",
+        message: getFriendlyError(err),
+      });
+    }
+  }, [cid, type, confirm, showAlert]);
+
+  const handleScrollToLatest = useCallback(() => {
+    if (hasMoreNewer) {
+      loadInitial();
+    } else {
+      listRef.current?.scrollToOffset({ offset: 0, animated: true });
+    }
+    isScrolledUpRef.current = false;
+    setShowScrollToLatest(false);
+    setScrolledUnreadCount(0);
+  }, [hasMoreNewer, loadInitial]);
+
+  const typingText =
+    typingUsers.length > 0
+      ? isDm
+        ? "typing..."
+        : `${typingUsers[0].name} is typing...`
+      : "";
+
+  return (
+    <View
+      style={[
+        styles.container,
+        { backgroundColor: theme.chatBg, paddingBottom: insets.bottom },
+      ]}
+    >
+      <StatusBar
+        style={theme.statusBarStyle}
+        backgroundColor={theme.header}
+        translucent
+      />
+      {selectionMode ? (
+        <SelectionBar
+          selectedCount={selectedMessages.length}
+          singleMessage={singleSelected}
+          isSaved={
+            singleSelected ? savedIds.has(getMsgId(singleSelected)) : false
+          }
+          canCopy={canCopySelected}
+          canDelete={canDeleteSelected}
+          onClose={exitSelection}
+          onReply={() => {
+            if (singleSelected) handleReplySelect(singleSelected);
+            exitSelection();
+          }}
+          onCopy={handleCopySelected}
+          onDelete={handleDeleteSelectedPrompt}
+          onToggleSave={handleToggleSaveSelected}
+          onOpenThread={handleOpenThreadSelected}
+        />
+      ) : searchOpen ? (
+        <ChatSearchBar
+          query={searchQuery}
+          onChangeQuery={setSearchQuery}
+          onClose={() => setSearchOpen(false)}
+          results={searchResults}
+          loading={searchLoading}
+          error={searchError}
+          hasSearched={hasSearched}
+          onSelectResult={handleSelectSearchResult}
+          onRetry={() => setSearchRetryTick((t) => t + 1)}
+        />
+      ) : (
+        <ChatHeader
+          title={title}
+          avatar={avatar}
+          type={type}
+          subtitle={typingText}
+          isTyping={typingUsers.length > 0}
+          onBack={() => navigation.goBack()}
+          onPressTitle={handleOpenChatInfo}
+          onVoiceCall={isDm ? () => onStartCall("voice") : undefined}
+          onVideoCall={isDm ? () => onStartCall("video") : undefined}
+          onPressMenu={() => setMenuOpen(true)}
+        />
+      )}
+
+      <KeyboardAvoidingView
+        style={styles.flex}
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
+      >
+        <View style={styles.listArea}>
+          {singleSelected &&
+          !singleSelected.isDeletedForEveryone &&
+          !singleSelected.isDeleted ? (
+            <ReactionPicker
+              activeEmoji={activeSingleReaction}
+              onSelect={(emoji) => handleReact(singleSelected, emoji)}
+            />
+          ) : null}
+          {loadingInitial && messages.length === 0 ? (
+            <ChatSkeleton />
+          ) : error && messages.length === 0 ? (
+            <View style={styles.center}>
+              <Text style={[styles.errorText, { color: colors.danger }]}>
+                {error}
+              </Text>
+              <Pressable
+                onPress={loadInitial}
+                style={[styles.retryBtn, { backgroundColor: theme.accent }]}
+              >
+                <Text style={[styles.retryText, { color: theme.white }]}>
+                  Retry
+                </Text>
+              </Pressable>
+            </View>
+          ) : (
+            <FlatList
+              ref={listRef}
+              inverted
+              data={invertedMessages}
+              keyExtractor={(item, idx) => getMsgId(item) || String(idx)}
+              onEndReached={loadOlder}
+              onEndReachedThreshold={0.25}
+              scrollEventThrottle={100}
+              onScroll={(e) => {
+                const y = e?.nativeEvent?.contentOffset?.y || 0;
+                const scrolledUp = y > 300;
+                isScrolledUpRef.current = scrolledUp;
+                setShowScrollToLatest(scrolledUp);
+                if (y < 40) {
+                  setScrolledUnreadCount(0);
+                }
+              }}
+              contentContainerStyle={styles.listContent}
+              ListFooterComponent={
+                loadingOlder ? (
+                  <View style={styles.olderLoader}>
+                    <ActivityIndicator size="small" color={theme.accent} />
+                  </View>
+                ) : !hasMore && messages.length > 0 ? (
+                  <Text
+                    style={[styles.beginning, { color: theme.textSecondary }]}
+                  >
+                    Beginning of conversation
+                  </Text>
+                ) : null
+              }
+              ListEmptyComponent={
+                <View style={styles.emptyWrap}>
+                  <Text
+                    style={[styles.emptyText, { color: theme.textSecondary }]}
+                  >
+                    No messages yet. Say hello!
+                  </Text>
+                </View>
+              }
+              renderItem={({ item, index }) => {
+                // In inverted list, index+1 is the older (previous chronologically) message,
+                // and index-1 is the newer (next chronologically) message.
+                const olderMsg = invertedMessages[index + 1];
+                const newerMsg = invertedMessages[index - 1];
+
+                const showDate =
+                  !olderMsg || isDifferentDay(item.date, olderMsg.date);
+
+                const curSenderKey = item.fromSelf
+                  ? "self"
+                  : toId(item?.sender?.id || item?.sender) || "other";
+                const olderSenderKey = olderMsg
+                  ? olderMsg.fromSelf
+                    ? "self"
+                    : toId(olderMsg?.sender?.id || olderMsg?.sender) || "other"
+                  : null;
+                const newerSenderKey = newerMsg
+                  ? newerMsg.fromSelf
+                    ? "self"
+                    : toId(newerMsg?.sender?.id || newerMsg?.sender) || "other"
+                  : null;
+
+                const sameAsOlder =
+                  olderMsg &&
+                  !isDifferentDay(item.date, olderMsg.date) &&
+                  curSenderKey === olderSenderKey &&
+                  Math.abs(
+                    new Date(item.date).getTime() -
+                      new Date(olderMsg.date).getTime()
+                  ) <=
+                    5 * 60 * 1000;
+
+                const sameAsNewer =
+                  newerMsg &&
+                  !isDifferentDay(item.date, newerMsg.date) &&
+                  curSenderKey === newerSenderKey &&
+                  Math.abs(
+                    new Date(newerMsg.date).getTime() -
+                      new Date(item.date).getTime()
+                  ) <=
+                    5 * 60 * 1000;
+
+                const senderName = item.fromSelf
+                  ? user?.username || "You"
+                  : item?.sender?.username ||
+                    (isDm ? title : "Unknown member");
+
+                const msgId = getMsgId(item);
+                const isHighlighted =
+                  Boolean(highlightedMessageId) && msgId === highlightedMessageId;
+                const isDeleted = Boolean(
+                  item?.isDeletedForEveryone || item?.isDeleted
+                );
+                const isUnsent =
+                  item?.status === "sending" ||
+                  item?.status === "failed" ||
+                  msgId.startsWith("temp-");
+
+                return (
+                  <View
+                    style={
+                      isHighlighted
+                        ? { backgroundColor: theme.accentSoft }
+                        : null
+                    }
+                  >
+                    {showDate ? <DateSeparator date={item.date} /> : null}
+                    <SwipeableMessage
+                      message={item}
+                      disabled={selectionMode || isDeleted || isUnsent}
+                      onReply={handleReplySelect}
+                    >
+                      <MessageBubble
+                        message={item}
+                        isGroupOrChannel={isGroupOrChannel}
+                        isDm={isDm}
+                        showSenderHeader={!sameAsOlder}
+                        showAvatar={!sameAsNewer}
+                        senderKey={curSenderKey}
+                        senderName={senderName}
+                        senderAvatar={item?.sender?.profilePicture || ""}
+                        currentUserId={user?._id || ""}
+                        selectionMode={selectionMode}
+                        isSelected={selectedIds.has(msgId)}
+                        onPress={handleToggleSelect}
+                        onRetry={(failed) => {
+                          if (failed?.localFile) {
+                            uploadSingleAttachment(failed.localFile, failed.tempId);
+                          } else {
+                            handleSend(failed.message, failed.tempId);
+                          }
+                        }}
+                        onCancelUpload={handleCancelUpload}
+                        onOpenMedia={({ kind, uri, title: mediaTitle }) =>
+                          navigation.navigate("MediaViewer", {
+                            kind,
+                            uri,
+                            title: mediaTitle,
+                          })
+                        }
+                        onLongPress={handleEnterSelection}
+                        onReact={handleReact}
+                        onPressQuote={(targetId) => {
+                          const idx = invertedMessages.findIndex(
+                            (m) => getMsgId(m) === toId(targetId)
+                          );
+                          if (idx >= 0) {
+                            listRef.current?.scrollToIndex({
+                              index: idx,
+                              animated: true,
+                            });
+                          }
+                        }}
+                      />
+                    </SwipeableMessage>
+                  </View>
+                );
+              }}
+            />
+          )}
+
+          {showScrollToLatest ? (
+            <Pressable
+              onPress={handleScrollToLatest}
+              style={({ pressed }) => [
+                styles.scrollLatestBtn,
+                {
+                  backgroundColor: theme.surface,
+                  borderColor: theme.border,
+                  opacity: pressed ? 0.85 : 1,
+                },
+              ]}
+              hitSlop={8}
+            >
+              <Ionicons
+                name="chevron-down"
+                size={20}
+                color={theme.textPrimary}
+              />
+              {scrolledUnreadCount > 0 ? (
+                <View
+                  style={[
+                    styles.scrollUnreadBadge,
+                    { backgroundColor: theme.accent },
+                  ]}
+                >
+                  <Text style={styles.scrollUnreadText}>
+                    {scrolledUnreadCount > 99 ? "99+" : scrolledUnreadCount}
+                  </Text>
+                </View>
+              ) : null}
+            </Pressable>
+          ) : null}
+          {snackbarMsg ? (
+            <View
+              style={[
+                styles.snackbar,
+                { backgroundColor: theme.surface, borderColor: theme.border },
+              ]}
+            >
+              <Text style={[styles.snackbarText, { color: theme.text }]}>
+                {snackbarMsg}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+
+        <Composer
+          placeholder={`Message ${type === "channel" ? `#${title}` : title}`}
+          replyingTo={replyingTo}
+          onCancelReply={() => setReplyingTo(null)}
+          onSend={(text) => handleSend(text)}
+          onSendVoice={handleSendVoice}
+          onTypingStart={() => emitTyping("typing:start")}
+          onTypingStop={() => emitTyping("typing:stop")}
+          onPressAttach={() => setAttachmentSheetOpen(true)}
+          onPressCamera={handleQuickCamera}
+        />
+      </KeyboardAvoidingView>
+
+      <AttachmentSheet
+        visible={attachmentSheetOpen}
+        onClose={() => setAttachmentSheetOpen(false)}
+        onPicked={(picked) => setPreviewFiles(picked)}
+      />
+
+      <AttachmentPreview
+        visible={previewFiles.length > 0}
+        files={previewFiles}
+        onClose={() => setPreviewFiles([])}
+        onSend={handleSendAttachments}
+      />
+
+      <ChatMenu
+        visible={menuOpen}
+        onClose={() => setMenuOpen(false)}
+        onSearch={() => setSearchOpen(true)}
+        onChatInfo={handleOpenChatInfo}
+        onClearChat={handleClearChat}
+      />
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1 },
+  flex: { flex: 1 },
+  listArea: {
+    flex: 1,
+    position: "relative",
+  },
+  listContent: {
+    paddingVertical: 10,
+  },
+  scrollLatestBtn: {
+    position: "absolute",
+    right: 16,
+    bottom: 12,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
+    elevation: 3,
+    shadowColor: "#000000",
+    shadowOpacity: 0.14,
+    shadowRadius: 4,
+    shadowOffset: { width: 0, height: 2 },
+  },
+  scrollUnreadBadge: {
+    position: "absolute",
+    top: -6,
+    right: -4,
+    minWidth: 18,
+    height: 18,
+    borderRadius: 9,
+    paddingHorizontal: 5,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  scrollUnreadText: {
+    color: "#FFFFFF",
+    fontSize: 10,
+    fontWeight: "700",
+  },
+  snackbar: {
+    position: "absolute",
+    bottom: 14,
+    alignSelf: "center",
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+    elevation: 4,
+    shadowColor: "#000000",
+    shadowOpacity: 0.16,
+    shadowRadius: 4,
+    shadowOffset: { width: 0, height: 2 },
+  },
+  snackbarText: {
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  center: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 24,
+    gap: 12,
+  },
+  olderLoader: {
+    paddingVertical: 12,
+  },
+  beginning: {
+    textAlign: "center",
+    fontSize: 12,
+    paddingVertical: 14,
+  },
+  emptyWrap: {
+    paddingVertical: 40,
+    alignItems: "center",
+  },
+  emptyText: {
+    fontSize: 14,
+  },
+  errorText: {
+    fontSize: 14,
+    textAlign: "center",
+  },
+  retryBtn: {
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    borderRadius: 10,
+  },
+  retryText: {
+    fontSize: 14,
+    fontWeight: "600",
+  },
+});

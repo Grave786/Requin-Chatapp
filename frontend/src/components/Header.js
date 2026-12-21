@@ -1,5 +1,5 @@
 import React from 'react';
-import { RefreshCw } from 'lucide-react';
+import { RefreshCw, ChevronLeft } from 'lucide-react';
 import Notification from './Notification';
 import Search from './Search';
 import Profile from '../pages/Profile';
@@ -19,6 +19,8 @@ const Header = ({
   onSelectNotification,
   onRefresh,
   isRefreshing,
+  onToggleSidebar,
+  sidebarCollapsed = false,
 }) => {
   const theme = useTheme();
   const logoSrc =
@@ -48,6 +50,18 @@ const Header = ({
           />
           <ThemeToggle />
           <Profile currentUser={currentUser} userDetails={userDetails} />
+          {onToggleSidebar && (
+            <button
+              type="button"
+              onClick={onToggleSidebar}
+              aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              aria-expanded={!sidebarCollapsed}
+              title="Collapse sidebar (Ctrl+\)"
+              className="hidden md:inline-flex h-8 w-8 items-center justify-center rounded-lg text-rq-muted hover:bg-rq-hover hover:text-rq-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rq-accent transition"
+            >
+              <ChevronLeft size={16} />
+            </button>
+          )}
         </div>
       </div>
 

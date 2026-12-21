@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState, useCallback } from "react";
 import axios from "axios";
-import format from "date-fns/format";
 import {
   Search,
   X,
@@ -11,9 +10,13 @@ import {
   Loader2,
   RotateCcw,
   CornerDownRight,
+  Calendar,
 } from "lucide-react";
 import { searchMessagesRoute } from "../../utilis/APIRoutes";
+import { formatISTDate, formatISTTime, getISTDateKey } from "../../utilis/istTime";
+import { stripRichText } from "../../utilis/richText";
 import { Avatar } from "../ui";
+import { DateRangePicker } from "./DateRangePicker";
 
 const TYPE_FILTERS = [
   { id: "all", label: "All" },
@@ -59,7 +62,12 @@ export function ChatSearchBar({
   const [query, setQuery] = useState("");
   const [typeFilter, setTypeFilter] = useState("all");
   const [fromFilter, setFromFilter] = useState("");
+  const [dateRange, setDateRange] = useState(null);
+  const [calendarOpen, setCalendarOpen] = useState(false);
   const [results, setResults] = useState([]);
+  const [hasMoreResults, setHasMoreResults] = useState(false);
+  const [nextCursor, setNextCursor] = useState(null);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState("");
@@ -67,7 +75,13 @@ export function ChatSearchBar({
   const [retryTick, setRetryTick] = useState(0);
 
   const inputRef = useRef(null);
+  const calendarBtnRef = useRef(null);
   const abortRef = useRef(null);
+
+  useEffect(() => {
+    setDateRange(null);
+    setCalendarOpen(false);
+  }, [conversationType, conversationId]);
 
   useEffect(() => {
     if (open) {
@@ -79,7 +93,11 @@ export function ChatSearchBar({
       setQuery("");
       setTypeFilter("all");
       setFromFilter("");
+      setDateRange(null);
+      setCalendarOpen(false);
       setResults([]);
+      setHasMoreResults(false);
+      setNextCursor(null);
       setActiveIndex(-1);
       setError("");
       setHasSearched(false);
@@ -107,7 +125,10 @@ export function ChatSearchBar({
 
   const trimmedQuery = query.trim();
   const canSearch =
-    trimmedQuery.length >= 2 || typeFilter !== "all" || Boolean(fromFilter);
+    trimmedQuery.length >= 2 ||
+    typeFilter !== "all" ||
+    Boolean(fromFilter) ||
+    Boolean(dateRange?.dateFrom || dateRange?.dateTo);
 
   useEffect(() => {
     if (!open || !conversationType || !conversationId) return;
@@ -115,6 +136,8 @@ export function ChatSearchBar({
     if (!canSearch) {
       if (abortRef.current) abortRef.current.abort();
       setResults([]);
+      setHasMoreResults(false);
+      setNextCursor(null);
       setActiveIndex(-1);
       setIsLoading(false);
       setError("");
@@ -138,13 +161,17 @@ export function ChatSearchBar({
             q: trimmedQuery,
             type: typeFilter,
             ...(fromFilter ? { from: fromFilter } : {}),
-            limit: 20,
+            ...(dateRange?.dateFrom ? { dateFrom: dateRange.dateFrom } : {}),
+            ...(dateRange?.dateTo ? { dateTo: dateRange.dateTo } : {}),
+            limit: 30,
           },
           signal: controller.signal,
         });
         if (controller.signal.aborted) return;
         const hits = Array.isArray(res.data?.data) ? res.data.data : [];
         setResults(hits);
+        setHasMoreResults(Boolean(res.data?.hasMore));
+        setNextCursor(res.data?.nextCursor || null);
         setHasSearched(true);
         if (hits.length > 0) {
           setActiveIndex(0);
@@ -156,6 +183,8 @@ export function ChatSearchBar({
         if (err?.name === "CanceledError" || err?.code === "ERR_CANCELED") return;
         setError(err?.response?.data?.msg || "Search failed. Please try again.");
         setResults([]);
+        setHasMoreResults(false);
+        setNextCursor(null);
         setActiveIndex(-1);
       } finally {
         if (!controller.signal.aborted) {
@@ -172,9 +201,38 @@ export function ChatSearchBar({
     trimmedQuery,
     typeFilter,
     fromFilter,
+    dateRange,
     canSearch,
     retryTick,
   ]);
+
+  const handleLoadMore = async () => {
+    if (!hasMoreResults || !nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const res = await axios.get(searchMessagesRoute, {
+        params: {
+          conversationType,
+          conversationId,
+          q: trimmedQuery,
+          type: typeFilter,
+          ...(fromFilter ? { from: fromFilter } : {}),
+          ...(dateRange?.dateFrom ? { dateFrom: dateRange.dateFrom } : {}),
+          ...(dateRange?.dateTo ? { dateTo: dateRange.dateTo } : {}),
+          before: nextCursor,
+          limit: 30,
+        },
+      });
+      const hits = Array.isArray(res.data?.data) ? res.data.data : [];
+      setResults((prev) => [...prev, ...hits]);
+      setHasMoreResults(Boolean(res.data?.hasMore));
+      setNextCursor(res.data?.nextCursor || null);
+    } catch {
+      // keep existing results
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   const stepMatch = useCallback(
     (delta) => {
@@ -227,7 +285,29 @@ export function ChatSearchBar({
             maxLength={100}
             placeholder="Search in conversation..."
             aria-label="Search in conversation"
-            className="w-full h-9 pl-9 pr-3 rounded-lg bg-rq-elevated border border-rq-line text-sm text-rq-text placeholder:text-rq-muted focus:outline-none focus:ring-2 focus:ring-rq-accent"
+            className="w-full h-9 pl-9 pr-9 rounded-lg bg-rq-elevated border border-rq-line text-sm text-rq-text placeholder:text-rq-muted focus:outline-none focus:ring-2 focus:ring-rq-accent"
+          />
+          <button
+            ref={calendarBtnRef}
+            type="button"
+            onClick={() => setCalendarOpen((o) => !o)}
+            aria-label="Filter by date and time (IST)"
+            title="Filter by date & time (IST)"
+            className={`absolute right-1.5 top-1/2 -translate-y-1/2 h-7 w-7 rounded-md flex items-center justify-center transition ${
+              dateRange || calendarOpen
+                ? "text-rq-accent bg-rq-accent-soft"
+                : "text-rq-muted hover:text-rq-text hover:bg-rq-hover"
+            }`}
+          >
+            <Calendar size={15} />
+          </button>
+          <DateRangePicker
+            open={calendarOpen}
+            anchorRef={calendarBtnRef}
+            initialRange={dateRange}
+            onApply={(range) => setDateRange(range)}
+            onClear={() => setDateRange(null)}
+            onClose={() => setCalendarOpen(false)}
           />
         </div>
 
@@ -304,9 +384,23 @@ export function ChatSearchBar({
             </option>
           ))}
         </select>
+
+        {dateRange?.label && (
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-rq-accent-soft border border-rq-accent/30 px-2.5 py-1 text-xs font-medium text-rq-accent">
+            <span>{dateRange.label}</span>
+            <button
+              type="button"
+              onClick={() => setDateRange(null)}
+              aria-label="Clear date filter"
+              className="rounded-full hover:bg-rq-hover p-0.5"
+            >
+              <X size={12} />
+            </button>
+          </span>
+        )}
       </div>
 
-      {trimmedQuery.length === 1 && typeFilter === "all" && !fromFilter && (
+      {trimmedQuery.length === 1 && typeFilter === "all" && !fromFilter && !dateRange && (
         <p className="mt-2 text-xs text-rq-muted">
           Type at least 2 characters to search
         </p>
@@ -334,7 +428,9 @@ export function ChatSearchBar({
       )}
 
       {!isLoading && !error && hasSearched && results.length === 0 && (
-        <p className="mt-2 text-xs text-rq-muted py-1">No messages found</p>
+        <p className="mt-2 text-xs text-rq-muted py-1">
+          {dateRange ? "No messages in this period" : "No messages found"}
+        </p>
       )}
 
       {!isLoading && !error && results.length > 0 && (
@@ -343,49 +439,68 @@ export function ChatSearchBar({
             const isSelected =
               idx === activeIndex ||
               (activeHitId && String(activeHitId) === String(hit.id));
+            const curDateKey = getISTDateKey(hit.createdAt);
+            const prevDateKey = idx > 0 ? getISTDateKey(results[idx - 1].createdAt) : "";
+            const showDateHeader = Boolean(curDateKey && curDateKey !== prevDateKey);
+            const cleanSnippet = stripRichText(hit.fileName || hit.snippet || "");
+
             return (
-              <button
-                key={hit.id}
-                type="button"
-                onClick={() => {
-                  setActiveIndex(idx);
-                  onJumpToMessage?.(hit);
-                }}
-                className={`w-full text-left px-3 py-2 flex items-start gap-2.5 transition ${
-                  isSelected ? "bg-rq-hover" : "hover:bg-rq-elevated"
-                }`}
-              >
-                <Avatar
-                  src={hit.sender?.avatar}
-                  name={hit.sender?.name || "User"}
-                  size={28}
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-rq-text truncate">
-                      {hit.sender?.name || "Unknown"}
-                    </span>
-                    <span className="text-[11px] text-rq-muted shrink-0">
-                      {hit.createdAt
-                        ? format(new Date(hit.createdAt), "MMM d, h:mm a")
-                        : ""}
-                    </span>
+              <React.Fragment key={hit.id}>
+                {showDateHeader && (
+                  <div className="px-3 py-1 bg-rq-sidebar text-[11px] font-semibold text-rq-muted sticky top-0">
+                    {formatISTDate(hit.createdAt)}
                   </div>
-                  <p className="text-xs text-rq-muted line-clamp-2 mt-0.5 break-words">
-                    {hit.parentMessageId && (
-                      <span className="inline-flex items-center gap-0.5 text-rq-accent mr-1 font-medium">
-                        <CornerDownRight size={11} />
-                        Thread:
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveIndex(idx);
+                    onJumpToMessage?.(hit);
+                  }}
+                  className={`w-full text-left px-3 py-2 flex items-start gap-2.5 transition ${
+                    isSelected ? "bg-rq-hover" : "hover:bg-rq-elevated"
+                  }`}
+                >
+                  <Avatar
+                    src={hit.sender?.avatar}
+                    name={hit.sender?.name || "Unknown member"}
+                    size={28}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-rq-text truncate">
+                        {hit.sender?.name || "Unknown member"}
                       </span>
-                    )}
-                    {hit.fileName
-                      ? renderHighlightedSnippet(hit.fileName, trimmedQuery)
-                      : renderHighlightedSnippet(hit.snippet, trimmedQuery)}
-                  </p>
-                </div>
-              </button>
+                      <span className="text-[11px] text-rq-muted shrink-0">
+                        {hit.createdAt ? `${formatISTTime(hit.createdAt)} IST` : ""}
+                      </span>
+                    </div>
+                    <p className="text-xs text-rq-muted line-clamp-2 mt-0.5 break-words">
+                      {hit.parentMessageId && (
+                        <span className="inline-flex items-center gap-0.5 text-rq-accent mr-1 font-medium">
+                          <CornerDownRight size={11} />
+                          Thread:
+                        </span>
+                      )}
+                      {renderHighlightedSnippet(cleanSnippet, trimmedQuery)}
+                    </p>
+                  </div>
+                </button>
+              </React.Fragment>
             );
           })}
+          {hasMoreResults && (
+            <div className="p-2 text-center">
+              <button
+                type="button"
+                disabled={loadingMore}
+                onClick={handleLoadMore}
+                className="text-xs font-medium text-rq-accent hover:underline disabled:opacity-50"
+              >
+                {loadingMore ? "Loading..." : "Load more"}
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

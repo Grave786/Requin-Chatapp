@@ -36,6 +36,7 @@ import Sidebar from "../components/Sidebar";
 import { ClearChatDialog } from '../components/chat/ClearChatDialog';
 import logo_copy2 from "../utilis/Images/logo_copy2.png";
 import { useTheme } from "../utilis/theme";
+import { useSidebarState } from "../utilis/useSidebarState";
 import Channels from '../components/Channels';
 import RecentSection from '../components/RecentSection';
 import { IconButton, EmptyState, MessageListSkeleton, Spinner } from '../components/ui';
@@ -102,6 +103,12 @@ export default function Chat() {
   const [jumpToMessageId, setJumpToMessageId] = useState(null);
   const [typingByConv, setTypingByConv] = useState({});
   const hasConnectedOnceRef = useRef(false);
+  const {
+    collapsed: sidebarCollapsed,
+    toggleSidebar,
+    expandSidebar,
+    collapseIfNotPinned,
+  } = useSidebarState(userDetails);
 
   // Call management state (always mounted so incoming calls work on any view)
   const [callState, setCallState] = useState("idle"); // idle | outgoing | incoming | connecting | connected | error
@@ -1374,6 +1381,7 @@ export default function Chat() {
       setShowNote(false);
       setExtraView(null);
       setMobileSidebarOpen(false);
+      collapseIfNotPinned();
       if (chat?._id) {
         markConversationRead(chat._id);
         if (userDetails?._id) {
@@ -1389,7 +1397,7 @@ export default function Chat() {
         }
       }
     },
-    [markConversationRead, userDetails]
+    [markConversationRead, userDetails, collapseIfNotPinned]
   );
 
   const handleChangeChannel = useCallback(
@@ -1398,6 +1406,7 @@ export default function Chat() {
       setShowNote(false);
       setExtraView(null);
       setMobileSidebarOpen(false);
+      collapseIfNotPinned();
       if (channel?._id) {
         markConversationRead(channel._id);
         if (userDetails?._id) {
@@ -1985,10 +1994,30 @@ export default function Chat() {
         />
       )}
       <aside
-        className={`fixed inset-y-0 left-0 z-40 w-[300px] shrink-0 flex flex-col bg-rq-sidebar border-r border-rq-line transition-transform duration-200 md:static md:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-40 w-[300px] shrink-0 flex flex-col bg-rq-sidebar border-r border-rq-line transition-[width,transform] duration-200 ease-out motion-reduce:transition-none md:static md:translate-x-0 ${
+          sidebarCollapsed ? "md:w-[72px]" : "md:w-[300px]"
+        } ${
           mobileSidebarOpen ? "translate-x-0" : "-translate-x-full"
         }`}
       >
+        {sidebarCollapsed && (
+          <Sidebar
+            sidebarCollapsed={true}
+            onToggleSidebar={toggleSidebar}
+            onExpandSidebar={expandSidebar}
+            userDetails={userDetails}
+            contacts={contacts}
+            groupChats={groupChats}
+            channels={channels}
+            notifications={notifications}
+            onlineUsers={onlineUsers}
+            currentChat={currentChat}
+            changeChat={handleChatChange}
+            changeChannel={handleChangeChannel}
+          />
+        )}
+
+        <div className={sidebarCollapsed ? "flex-1 flex flex-col min-h-0 md:hidden" : "flex-1 flex flex-col min-h-0"}>
         <Header
           currentChat={currentChat}
           changeChat={handleChatChange}
@@ -2002,6 +2031,8 @@ export default function Chat() {
           userDetails={userDetails}
           onRefresh={refreshWorkspace}
           isRefreshing={isRefreshing}
+          onToggleSidebar={toggleSidebar}
+          sidebarCollapsed={sidebarCollapsed}
         />
 
         <Sidebar
@@ -2123,6 +2154,7 @@ export default function Chat() {
               })
             }
           />
+        </div>
         </div>
       </aside>
 

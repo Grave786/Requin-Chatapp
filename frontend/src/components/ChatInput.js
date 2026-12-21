@@ -1,7 +1,9 @@
 import React, { useState, useEffect, useRef, Suspense } from "react";
 import lazyWithRetry from "../utilis/lazyWithRetry";
-import { Paperclip, Smile, Mic, Send, FileText, Image, X } from "lucide-react";
+import { applyFormatShortcut, stripRichText } from "../utilis/richText";
+import { Paperclip, Smile, Mic, Send, FileText, Image, X, MessageSquarePlus } from "lucide-react";
 import { IconButton, Spinner } from "./ui";
+import { FeedbackModal } from "./FeedbackModal";
 import { UPLOAD_ACCEPT_ATTR } from "./chat/FileSendDialog";
 
 const EmojiPicker = lazyWithRetry(() => import("emoji-picker-react"));
@@ -26,6 +28,7 @@ const ChatInput = ({
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [msg, setMsg] = useState("");
   const [modal, setModal] = useState(false);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [handleMic, setHandleMic] = useState(false);
   const [audioUrl, setAudioUrl] = useState(null);
   const [, setGrpMsgs] = useState("");
@@ -238,7 +241,7 @@ const hasVisibleMessageText = (val) =>
                 {replyingTo.senderName || "User"}
               </p>
               <p className="text-xs text-rq-muted truncate">
-                {replyingTo.snippet || "Message"}
+                {stripRichText(replyingTo.snippet || "Message")}
               </p>
             </div>
           </div>
@@ -285,6 +288,19 @@ const hasVisibleMessageText = (val) =>
           }}
           onKeyDown={(e) => {
             if (e.nativeEvent?.isComposing || e.keyCode === 229) return;
+            if (e.ctrlKey || e.metaKey) {
+              const lower = String(e.key || "").toLowerCase();
+              const marker =
+                lower === "b" ? "*" : lower === "i" ? "_" : lower === "u" ? "++" : null;
+              if (marker) {
+                e.preventDefault();
+                applyFormatShortcut(e.currentTarget, marker, (nextVal) => {
+                  setMsg(nextVal);
+                  setGrpMsgs(nextVal);
+                });
+                return;
+              }
+            }
             const isTouchDevice =
               typeof window !== "undefined" &&
               ("ontouchstart" in window || navigator.maxTouchPoints > 0);
@@ -386,9 +402,33 @@ const hasVisibleMessageText = (val) =>
               <Image size={16} className="text-rq-accent" />
               <span>Photos (JPG, PNG, WebP)</span>
             </label>
+            <div className="my-1 border-t border-rq-line" />
+            <button
+              type="button"
+              onClick={() => {
+                setModal(false);
+                setFeedbackOpen(true);
+              }}
+              className="flex items-center gap-3 rounded-lg px-3 py-2.5 text-left bg-rq-accent-soft border-l-4 border-l-rq-accent hover:opacity-90 transition"
+            >
+              <MessageSquarePlus size={17} className="text-rq-accent shrink-0" />
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-rq-accent leading-tight">
+                  Send feedback
+                </p>
+                <p className="text-[11px] text-rq-muted leading-tight mt-0.5">
+                  Help us improve Requin Chat
+                </p>
+              </div>
+            </button>
           </div>
         </div>
       )}
+
+      <FeedbackModal
+        open={feedbackOpen}
+        onClose={() => setFeedbackOpen(false)}
+      />
 
       {handleMic && (
         <Suspense fallback={null}>

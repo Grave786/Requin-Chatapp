@@ -12,9 +12,11 @@ import {
   Plus,
   Trash2,
   CheckSquare,
+  MoreVertical,
 } from "lucide-react";
 import lazyWithRetry from "../../utilis/lazyWithRetry";
 import { DownloadProgressButton, openInlineFile } from "../../utilis/downloadFile";
+import { renderRichText, stripRichText } from "../../utilis/richText";
 import ReadableBytes from "../../utilis/ReadableBytes";
 import { Avatar, AudioPlayer, SkeletonBox, Spinner } from "../ui";
 import { CallMessageCard } from "./CallMessageCard";
@@ -98,9 +100,12 @@ function MessageRowInner({
   const [showFullEmoji, setShowFullEmoji] = useState(false);
   const [detectedSize, setDetectedSize] = useState(0);
   const [isExpanded, setIsExpanded] = useState(false);
+  const [menuFlipUp, setMenuFlipUp] = useState(false);
 
   const pickerRef = useRef(null);
   const reactBtnRef = useRef(null);
+  const menuRef = useRef(null);
+  const moreBtnRef = useRef(null);
   const longPressTimerRef = useRef(null);
 
   useEffect(() => {
@@ -154,6 +159,8 @@ function MessageRowInner({
 
   const msgId = String(message?.id || message?.Id || message?._id || "");
   const isReactionOpen = Boolean(shouldRender && msgId && activePopoverId === msgId);
+  const menuPopoverId = msgId ? `menu:${msgId}` : "";
+  const isMenuOpen = Boolean(shouldRender && menuPopoverId && activePopoverId === menuPopoverId);
 
   useEffect(() => {
     if (!isReactionOpen) {
@@ -181,6 +188,47 @@ function MessageRowInner({
       document.removeEventListener("keydown", handleKey);
     };
   }, [isReactionOpen, onTogglePopover]);
+
+  useEffect(() => {
+    if (!isMenuOpen) {
+      setMenuFlipUp(false);
+      return;
+    }
+    const btnEl = moreBtnRef.current;
+    if (btnEl && typeof window !== "undefined") {
+      const rect = btnEl.getBoundingClientRect();
+      setMenuFlipUp(rect.bottom + 180 > window.innerHeight - 80);
+    }
+    const focusTimer = setTimeout(() => {
+      const firstItem = menuRef.current?.querySelector?.('[role="menuitem"]');
+      firstItem?.focus?.();
+    }, 0);
+    const handleOutside = (e) => {
+      if (
+        menuRef.current?.contains(e.target) ||
+        moreBtnRef.current?.contains(e.target)
+      ) {
+        return;
+      }
+      onTogglePopover?.(null);
+    };
+    const handleKey = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onTogglePopover?.(null);
+        moreBtnRef.current?.focus?.();
+      }
+    };
+    document.addEventListener("mousedown", handleOutside);
+    document.addEventListener("touchstart", handleOutside);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      clearTimeout(focusTimer);
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("touchstart", handleOutside);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [isMenuOpen, onTogglePopover]);
 
   const groupedReactions = React.useMemo(() => {
     const raw = Array.isArray(message?.reactions) ? message.reactions : [];
@@ -324,7 +372,9 @@ function MessageRowInner({
             isLongText && !isExpanded ? "line-clamp-[14]" : ""
           }`}
         >
-          {renderHighlightedText(text, searchQuery, isCurrentSearchMatch)}
+          {renderRichText(text, (segment) =>
+            renderHighlightedText(segment, searchQuery, isCurrentSearchMatch)
+          )}
         </p>
         {isLongText && (
           <button
@@ -454,11 +504,37 @@ function MessageRowInner({
     onTogglePopover?.(null);
   };
 
+  const hasMoreItems = Boolean(
+    (!isDeletedForEveryone && !isCallCard && (onOpenThread || onToggleSave)) ||
+      (isSelectable && onEnterSelectMode) ||
+      onDeleteRequest
+  );
+
+  const hasUpperMenuItems = Boolean(
+    (!isDeletedForEveryone && !isCallCard && (onOpenThread || onToggleSave)) ||
+      (isSelectable && onEnterSelectMode)
+  );
+
+  const handleMenuKeyDown = (e) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    const items = Array.from(
+      menuRef.current?.querySelectorAll?.('[role="menuitem"]') || []
+    );
+    if (items.length === 0) return;
+    e.preventDefault();
+    const idx = items.indexOf(document.activeElement);
+    const nextIdx =
+      e.key === "ArrowDown"
+        ? (idx + 1) % items.length
+        : (idx - 1 + items.length) % items.length;
+    items[nextIdx]?.focus?.();
+  };
+
   const hoverToolbar = canInteract && (
     <div
       className={`opacity-0 group-hover:opacity-100 focus-within:opacity-100 ${
-        isReactionOpen ? "opacity-100" : ""
-      } absolute top-1 z-20 flex items-center gap-0.5 rounded-lg border border-rq-line bg-rq-panel px-1 py-0.5 shadow-sm transition ${
+        isReactionOpen || isMenuOpen ? "opacity-100 z-30" : "z-20"
+      } absolute top-1 flex items-center gap-0.5 rounded-lg border border-rq-line bg-rq-panel px-1 py-0.5 shadow-sm transition ${
         isSelf ? "right-full mr-1.5" : "left-full ml-1.5"
       }`}
     >
@@ -486,50 +562,106 @@ function MessageRowInner({
           <span className="hidden md:inline">Reply</span>
         </button>
       )}
-      {!isDeletedForEveryone && !isCallCard && onOpenThread && (
-        <button
-          type="button"
-          onClick={() => onOpenThread(message)}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium text-rq-muted hover:text-rq-text hover:bg-rq-hover transition whitespace-nowrap"
-          title="Reply in thread"
-        >
-          <MessageSquareText size={13} />
-          <span className="hidden md:inline">Thread</span>
-        </button>
-      )}
-      {!isDeletedForEveryone && !isCallCard && onToggleSave && (
-        <button
-          type="button"
-          onClick={() => onToggleSave(message, !isSaved)}
-          className={`inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium hover:bg-rq-hover transition whitespace-nowrap ${
-            isSaved ? "text-rq-accent" : "text-rq-muted hover:text-rq-text"
-          }`}
-          title={isSaved ? "Remove from Saved" : "Save Message"}
-        >
-          <Bookmark size={13} fill={isSaved ? "currentColor" : "none"} />
-        </button>
-      )}
-      {isSelectable && onEnterSelectMode && (
-        <button
-          type="button"
-          onClick={() => onEnterSelectMode(message)}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium text-rq-muted hover:text-rq-text hover:bg-rq-hover transition"
-          title="Select message"
-          aria-label="Select message"
-        >
-          <CheckSquare size={13} />
-        </button>
-      )}
-      {onDeleteRequest && (
-        <button
-          type="button"
-          onClick={() => onDeleteRequest(message)}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium text-rq-muted hover:text-red-500 hover:bg-rq-hover transition"
-          title="Delete message"
-          aria-label="Delete message"
-        >
-          <Trash2 size={13} />
-        </button>
+      {hasMoreItems && (
+        <div className="relative inline-flex">
+          <button
+            ref={moreBtnRef}
+            type="button"
+            onClick={() =>
+              onTogglePopover?.(isMenuOpen ? null : menuPopoverId)
+            }
+            className={`inline-flex items-center rounded px-1.5 py-1 text-[11px] font-medium hover:bg-rq-hover transition ${
+              isMenuOpen
+                ? "text-rq-accent bg-rq-hover"
+                : "text-rq-muted hover:text-rq-text"
+            }`}
+            title="More actions"
+            aria-label="More actions"
+            aria-haspopup="menu"
+            aria-expanded={isMenuOpen}
+          >
+            <MoreVertical size={13} />
+          </button>
+
+          {isMenuOpen && (
+            <div
+              ref={menuRef}
+              role="menu"
+              onKeyDown={handleMenuKeyDown}
+              className={`absolute ${
+                menuFlipUp ? "bottom-full mb-1.5" : "top-full mt-1.5"
+              } ${
+                isSelf ? "right-0" : "left-0"
+              } z-40 w-40 rounded-xl border border-rq-line bg-rq-panel py-1 shadow-xl rq-fade-in`}
+            >
+              {!isDeletedForEveryone && !isCallCard && onOpenThread && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onTogglePopover?.(null);
+                    onOpenThread(message);
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-xs font-medium text-rq-text hover:bg-rq-hover focus:bg-rq-hover focus:outline-none flex items-center gap-2 transition"
+                >
+                  <MessageSquareText size={13} className="text-rq-muted shrink-0" />
+                  <span>Thread</span>
+                </button>
+              )}
+              {!isDeletedForEveryone && !isCallCard && onToggleSave && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onTogglePopover?.(null);
+                    onToggleSave(message, !isSaved);
+                  }}
+                  className={`w-full px-3 py-1.5 text-left text-xs font-medium hover:bg-rq-hover focus:bg-rq-hover focus:outline-none flex items-center gap-2 transition ${
+                    isSaved ? "text-rq-accent" : "text-rq-text"
+                  }`}
+                >
+                  <Bookmark
+                    size={13}
+                    fill={isSaved ? "currentColor" : "none"}
+                    className={isSaved ? "text-rq-accent shrink-0" : "text-rq-muted shrink-0"}
+                  />
+                  <span>{isSaved ? "Unsave" : "Save"}</span>
+                </button>
+              )}
+              {isSelectable && onEnterSelectMode && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onTogglePopover?.(null);
+                    onEnterSelectMode(message);
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-xs font-medium text-rq-text hover:bg-rq-hover focus:bg-rq-hover focus:outline-none flex items-center gap-2 transition"
+                >
+                  <CheckSquare size={13} className="text-rq-muted shrink-0" />
+                  <span>Select</span>
+                </button>
+              )}
+              {onDeleteRequest && hasUpperMenuItems && (
+                <div className="my-1 border-t border-rq-line" />
+              )}
+              {onDeleteRequest && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onTogglePopover?.(null);
+                    onDeleteRequest(message);
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-xs font-medium text-red-500 hover:bg-rq-hover focus:bg-rq-hover focus:outline-none flex items-center gap-2 transition"
+                >
+                  <Trash2 size={13} className="shrink-0" />
+                  <span>Delete</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
       )}
     </div>
   );
@@ -554,7 +686,9 @@ function MessageRowInner({
         <p className="text-xs text-rq-muted truncate">
           {message.replyTo.type === "deleted"
             ? "Message deleted"
-            : String(message.replyTo.snippet || "Message").split(/\r?\n/)[0]}
+            : stripRichText(
+                String(message.replyTo.snippet || "Message").split(/\r?\n/)[0]
+              )}
         </p>
       </div>
     </button>

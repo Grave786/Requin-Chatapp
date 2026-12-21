@@ -16,6 +16,7 @@ const NotesRoute = require("./routes/noteRoute")
 const notificationRoute = require("./routes/notificationRoute");
 const savedRoute = require("./routes/savedRoute");
 const uploadRoute = require("./routes/uploadRoute");
+const feedbackRoute = require("./routes/feedbackRoute");
 const { setSocketContext } = require("./utils/notificationService");
 const { connectDB, disconnectDB, getSharedConnection, getHrmsDB } = require("./config/db");
 const { apiRateLimiter } = require("./middleware/rateLimitMiddleware");
@@ -149,6 +150,7 @@ app.use("/api/notes", NotesRoute);
 app.use("/api/notifications", notificationRoute);
 app.use("/api/saved", savedRoute);
 app.use("/api/uploads", uploadRoute);
+app.use("/api/feedback", feedbackRoute);
 app.use("/api/identity", identityRoutes);
 
 const PORT = process.env.PORT || 5000;
