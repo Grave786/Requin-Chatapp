@@ -28,17 +28,37 @@ require("dotenv").config();
 
 setHrmsIdentityConnection(getHrmsDB());
 
-const allowedOrigins = process.env.CORS_ORIGINS
-  ? process.env.CORS_ORIGINS.split(",").map((o) => o.trim())
-  : ["http://localhost:3000", "http://localhost:3001", "http://localhost:5173", "https://frontendchatapp-five.vercel.app"];
+const rawClientUrls = process.env.CLIENT_URLS || process.env.CORS_ORIGINS || "";
+const allowedOrigins = Array.from(
+  new Set(
+    [
+      "http://localhost:3000",
+      "https://requin-chatapp.vercel.app",
+      ...rawClientUrls.split(","),
+    ]
+      .map((o) => String(o || "").trim().replace(/\/+$/, ""))
+      .filter(Boolean)
+  )
+);
 
 const corsOptions = {
-  origin: allowedOrigins,
-  methods: ["GET", "POST", "PUT", "DELETE"],
+  origin(origin, callback) {
+    if (!origin) return callback(null, true);
+    const normalized = String(origin).trim().replace(/\/+$/, "");
+    if (allowedOrigins.includes(normalized)) {
+      return callback(null, true);
+    }
+    return callback(null, false);
+  },
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization"],
 };
 
 app.set("trust proxy", 1);
+
+app.use(cors(corsOptions));
+app.options("*", cors(corsOptions));
 
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -57,7 +77,6 @@ app.use("/api/messages/get-channel-audio", express.json({ limit: "12mb" }));
 app.use(bodyParser.json({ limit: "2mb" }));
 app.use(bodyParser.urlencoded({ extended: true, limit: "2mb" }));
 app.use(fileUpload({ limits: { fileSize: 25 * 1024 * 1024 }, abortOnLimit: true }));
-app.use(cors(corsOptions));
 app.use(express.json({ limit: "2mb" }));
 app.use(cookieParser());
 
@@ -118,12 +137,7 @@ const peerServer = ExpressPeerServer(server, {
 app.use("/peerjs", peerServer);
 
 const io = socket(server, {
-  cors: {
-    origin: allowedOrigins,
-    methods: ["GET", "POST"],
-    allowedHeaders: ["Content-Type"],
-    credentials: true,
-  },
+  cors: corsOptions,
 });
 
 async function startServer() {
