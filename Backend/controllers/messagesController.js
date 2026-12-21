@@ -11,11 +11,14 @@ const {
 } = require("../utils/hrmsIdentityResolver");
 const { buildNotificationPreview, createAndDispatchNotifications, setSocketContext } = require("../utils/notificationService");
 const {
+  SAFE_INLINE_EXTENSIONS,
   validateUploadFile,
   buildUniqueObjectKey,
+  buildSpacesObjectUrl,
   uploadPrivateObject,
   signSpacesUrl,
 } = require("../utils/fileUploadGuard");
+const { consumeVerifiedUpload } = require("../routes/uploadRoute");
 const {
   authorizeMessageConversation,
   getClearedAt,
@@ -858,7 +861,7 @@ const getMsgHistory = async (req, res) => {
 const getUploadFile = async (req, res) => {
   try {
     const uploadFiles = req.files;
-    const { to } = req.body;
+    const { to, uploadedKey, uploadId } = req.body;
     const senderId = String(req.identity?.subjectId || "");
     const actor = await findHrmsUserById(senderId);
     if (!actor?.username) {
@@ -866,33 +869,55 @@ const getUploadFile = async (req, res) => {
     }
     const from = actor.username;
 
-    // Validate input & file safety
-    if (!uploadFiles || !uploadFiles.files) {
-      return res.status(400).json({ status: 400, message: "No files found in the request." });
-    }
-    const validation = validateUploadFile(uploadFiles.files);
-    if (!validation.ok) {
-      return res.status(400).json({ status: 400, message: validation.error });
-    }
+    let uploadedFileUrl = "";
+    let fileName = "";
+    let fileSize = 0;
+    let mimeType = "application/octet-stream";
 
-    const key = buildUniqueObjectKey("dm", validation.cleanName);
-    const uploaded = await uploadPrivateObject({
-      buffer: uploadFiles.files.data,
-      key,
-      contentType: validation.mime,
-      originalName: validation.cleanName,
-    });
-
-    const uploadedFileUrl = uploaded.Location;
-    const fileName = validation.cleanName;
+    if (uploadedKey && uploadId) {
+      const verified = consumeVerifiedUpload({
+        key: uploadedKey,
+        uploadId,
+        userId: senderId,
+        conversationType: "dm",
+      });
+      if (!verified) {
+        return res.status(400).json({ status: 400, message: "Invalid or expired upload reference." });
+      }
+      uploadedFileUrl = buildSpacesObjectUrl(verified.key);
+      fileName = verified.fileName;
+      fileSize = verified.size;
+      mimeType = verified.mimeType;
+    } else {
+      // Legacy small-file path (<= 25 MB)
+      if (!uploadFiles || !uploadFiles.files) {
+        return res.status(400).json({ status: 400, message: "No files found in the request." });
+      }
+      const validation = validateUploadFile(uploadFiles.files);
+      if (!validation.ok) {
+        return res.status(400).json({ status: 400, message: validation.error });
+      }
+      const key = buildUniqueObjectKey("dm", validation.cleanName);
+      const uploaded = await uploadPrivateObject({
+        buffer: uploadFiles.files.data,
+        key,
+        contentType: validation.mime,
+        originalName: validation.cleanName,
+      });
+      uploadedFileUrl = uploaded.Location;
+      fileName = validation.cleanName;
+      fileSize = validation.size;
+      mimeType = validation.mime;
+    }
 
     // Save message in the database
     const data = new Messages({
       message: { text: uploadedFileUrl || "" },
       messageDetails: {
         fileName,
-        fileSize: validation.size,
-        mimeType: validation.mime,
+        fileSize,
+        mimeType,
+        ...(uploadedKey ? { key: uploadedKey } : {}),
       },
       users: [from, to],
       sender: from,
@@ -1307,7 +1332,7 @@ const getGroupMessages = async (req, res) => {
 const getUploadFileForGroup = async (req, res) => {
   try {
     const uploadFiles = req.files;
-    const { chatName, chatId } = req.body;
+    const { chatName, chatId, uploadedKey, uploadId } = req.body;
     const sender = String(req.identity?.subjectId || "");
     const actor = await findHrmsUserById(sender);
     const senderName = actor?.username || "Unknown";
@@ -1317,11 +1342,6 @@ const getUploadFileForGroup = async (req, res) => {
         status: 400,
         message: "Chat ID is required.",
       });
-    }
-
-    const validation = validateUploadFile(uploadFiles?.files);
-    if (!validation.ok) {
-      return res.status(400).json({ status: 400, message: validation.error });
     }
 
     const chat = await Chat.findById(chatId);
@@ -1352,19 +1372,52 @@ const getUploadFileForGroup = async (req, res) => {
       });
     }
 
-    const key = buildUniqueObjectKey("group", validation.cleanName);
-    const uploaded = await uploadPrivateObject({
-      buffer: uploadFiles.files.data,
-      key,
-      contentType: validation.mime,
-      originalName: validation.cleanName,
-    });
+    let uploadedFileUrl = "";
+    let fileName = "";
+    let fileSize = 0;
+    let mimeType = "application/octet-stream";
 
-    const uploadedFileUrl = uploaded.Location;
-    const fileName = validation.cleanName;
+    if (uploadedKey && uploadId) {
+      const verified = consumeVerifiedUpload({
+        key: uploadedKey,
+        uploadId,
+        userId: sender,
+        conversationType: "group",
+        conversationId: String(chatId),
+      });
+      if (!verified) {
+        return res.status(400).json({ status: 400, message: "Invalid or expired upload reference." });
+      }
+      uploadedFileUrl = buildSpacesObjectUrl(verified.key);
+      fileName = verified.fileName;
+      fileSize = verified.size;
+      mimeType = verified.mimeType;
+    } else {
+      const validation = validateUploadFile(uploadFiles?.files);
+      if (!validation.ok) {
+        return res.status(400).json({ status: 400, message: validation.error });
+      }
+      const key = buildUniqueObjectKey("group", validation.cleanName);
+      const uploaded = await uploadPrivateObject({
+        buffer: uploadFiles.files.data,
+        key,
+        contentType: validation.mime,
+        originalName: validation.cleanName,
+      });
+      uploadedFileUrl = uploaded.Location;
+      fileName = validation.cleanName;
+      fileSize = validation.size;
+      mimeType = validation.mime;
+    }
+
     const data = new Messages({
       message: { text: uploadedFileUrl },
-      messageDetails: { fileName, fileSize: validation.size, mimeType: validation.mime },
+      messageDetails: {
+        fileName,
+        fileSize,
+        mimeType,
+        ...(uploadedKey ? { key: uploadedKey } : {}),
+      },
       users: chat.users.map((user) => user._id),
       sender: sender,
       chatName: chatName,
@@ -1379,7 +1432,7 @@ const getUploadFileForGroup = async (req, res) => {
       chat,
       senderId: sender,
       senderName,
-      text: awsuploads.data,
+      text: uploadedFileUrl,
       messageDetails: { fileName },
       messageId: data._id,
       type: "group",
@@ -1921,47 +1974,84 @@ const getChannelMessages = async (req, res) => {
 const getUploadFileForChannel = async (req, res) => {
  try {
   const uploadFiles = req.files;
-  const{channelId, senderName, sender, messageContent, messageDetails} = req.body
+  const { channelId, senderName, uploadedKey, uploadId } = req.body;
+  const sender = String(req.identity?.subjectId || "");
 
   if (!channelId || !sender) {
     return res.status(400).json({ message: "Channel ID and sender are required." });
   }
 
-  const channel = await Channel.findById(channelId)
+  const channel = await Channel.findById(channelId);
 
   if (!channel || !channel.isChannel) {
     return res.status(404).json({ message: "Channel not found." });
   }
 
-  const awsuploads = await uploadFileOnly(
-    uploadFiles.files.data,
-    uploadFiles.files.name,
-  )
-  const uploadedFileUrl = awsuploads.data;
-  const fileName = path.basename(uploadedFileUrl);
+  let uploadedFileUrl = "";
+  let fileName = "";
+  let fileSize = 0;
+  let mimeType = "application/octet-stream";
+
+  if (uploadedKey && uploadId) {
+    const verified = consumeVerifiedUpload({
+      key: uploadedKey,
+      uploadId,
+      userId: sender,
+      conversationType: "channel",
+      conversationId: String(channelId),
+    });
+    if (!verified) {
+      return res.status(400).json({ message: "Invalid or expired upload reference." });
+    }
+    uploadedFileUrl = buildSpacesObjectUrl(verified.key);
+    fileName = verified.fileName;
+    fileSize = verified.size;
+    mimeType = verified.mimeType;
+  } else {
+    const validation = validateUploadFile(uploadFiles?.files);
+    if (!validation.ok) {
+      return res.status(400).json({ message: validation.error });
+    }
+    const key = buildUniqueObjectKey("channel", validation.cleanName);
+    const uploaded = await uploadPrivateObject({
+      buffer: uploadFiles.files.data,
+      key,
+      contentType: validation.mime,
+      originalName: validation.cleanName,
+    });
+    uploadedFileUrl = uploaded.Location;
+    fileName = validation.cleanName;
+    fileSize = validation.size;
+    mimeType = validation.mime;
+  }
 
   const newMessage = new Messages({
-    message: { text: awsuploads.data },
+    message: { text: uploadedFileUrl },
     chatName: channel.name,
     sender: sender,
     senderName: senderName,
     users: channel.participants.map((participant) => participant.user.toString()),
     channels: channelId,
-    messageDetails: {fileName},
-  })
+    messageDetails: {
+      fileName,
+      fileSize,
+      mimeType,
+      ...(uploadedKey ? { key: uploadedKey } : {}),
+    },
+  });
 
-  await newMessage.save()
+  await newMessage.save();
   dispatchChannelNotification({
     req,
     channel,
     senderId: sender,
     senderName,
-    text: awsuploads.data,
+    text: uploadedFileUrl,
     messageDetails: { fileName },
     messageId: newMessage._id,
     type: "channel",
   });
-  return res.status(200).json({ message: "File uploaded successfully." ,data: newMessage });
+  return res.status(200).json({ message: "File uploaded successfully.", data: newMessage });
  } catch (error) {
   console.error("Error uploading file:", error);
   return res.status(500).json({ message: "File upload failed.", error: error.message });
@@ -2957,7 +3047,9 @@ const downloadMessageFile = async (req, res) => {
     const size = Number(
       msg.messageDetails?.fileSize || msg.messageDetails?.files?.size || 0
     );
-    const isInline = req.query.disposition === "inline";
+    const ext = path.extname(String(fileName || "")).toLowerCase();
+    const isInline =
+      req.query.disposition === "inline" && SAFE_INLINE_EXTENSIONS.has(ext);
 
     const signedUrl = await signSpacesUrl(storedUrl, {
       expiresInSeconds: 90,

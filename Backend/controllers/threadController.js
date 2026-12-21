@@ -21,9 +21,11 @@ const {
 const {
   validateUploadFile,
   buildUniqueObjectKey,
+  buildSpacesObjectUrl,
   uploadPrivateObject,
   signSpacesUrl,
 } = require("../utils/fileUploadGuard");
+const { consumeVerifiedUpload } = require("../routes/uploadRoute");
 
 const s3 = new AWS.S3({
   endpoint: "https://nyc3.digitaloceanspaces.com",
@@ -251,8 +253,28 @@ const createThreadReply = async (req, res) => {
 
     const uploadFile = req.files?.files || req.files?.file;
     const rawAudio = req.body?.audio;
+    const { uploadedKey, uploadId } = req.body || {};
 
-    if (uploadFile) {
+    if (uploadedKey && uploadId) {
+      const verified = consumeVerifiedUpload({
+        key: uploadedKey,
+        uploadId,
+        userId: senderId,
+        conversationType: "thread",
+        conversationId: String(parentDoc._id),
+      });
+      if (!verified) {
+        return res.status(400).json({ status: false, msg: "Invalid or expired upload reference" });
+      }
+      messageText = buildSpacesObjectUrl(verified.key);
+      messageDetails = {
+        fileName: verified.fileName,
+        fileSize: verified.size,
+        mimeType: verified.mimeType,
+        key: verified.key,
+      };
+      messageType = "file";
+    } else if (uploadFile) {
       if (!process.env.AWS_BUCKETNAME) {
         return res.status(500).json({ status: false, msg: "File storage is not configured" });
       }

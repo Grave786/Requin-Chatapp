@@ -64,3 +64,7 @@ export const deleteMessageRoute = (messageId) => `${host}/api/messages/${message
 export const bulkDeleteMessagesRoute = `${host}/api/messages/bulk-delete`
 export const clearChatRoute = `${host}/api/chat/clear`
 export const searchMessagesRoute = `${host}/api/messages/search`
+export const uploadsConfigRoute = `${host}/api/uploads/config`
+export const uploadsInitRoute = `${host}/api/uploads/init`
+export const uploadsCompleteRoute = `${host}/api/uploads/complete`
+export const uploadsAbortRoute = `${host}/api/uploads/abort`

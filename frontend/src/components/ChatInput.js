@@ -360,7 +360,6 @@ const hasVisibleMessageText = (val) =>
             <input
               type="file"
               multiple
-              accept={UPLOAD_ACCEPT_ATTR}
               id="uploadIcon"
               className="hidden"
               onChange={handleFileChange}

@@ -40,6 +40,7 @@ import { SelectionBar } from "./chat/SelectionBar";
 import { FileSendDialog } from "./chat/FileSendDialog";
 import { ClearChatDialog } from "./chat/ClearChatDialog";
 import { touchRecent } from "../utilis/recentChats";
+import { uploadFileDirectToSpaces } from "../utilis/uploadToSpaces";
 
 const ThreadPanel = lazyWithRetry(() => import("./chat/ThreadPanel"));
 const ContactChatDetails = lazyWithRetry(() => import("./ContactChatDetails"));
@@ -880,43 +881,38 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
     }
   };
 
-  // sending file function
+  // sending file function (direct browser -> Spaces multipart/single upload)
   const handleSendFile = async (sendfile, opts = {}) => {
     const { onProgress, signal, rethrowOnError = false } = opts || {};
     setIsUploadingFile(true);
-    const formData = new FormData();
-    formData.append("files", sendfile);
-    formData.append("sender", userDetails?._id);
-    formData.append("from", userDetails?.username);
-
-    if (currentChat.isGroupChat) {
-      formData.append("chatId", currentChat._id);
-      formData.append("senderName", userDetails.username);
-      formData.append("chatName", currentChat.chatName);
-    } else {
-      formData.append("to", currentChat.username);
-    }
 
     try {
-      let response;
-      const axiosConfig = {
+      const uploaded = await uploadFileDirectToSpaces(sendfile, {
+        conversationType: currentChat.isGroupChat ? "group" : "dm",
+        conversationId: currentChat._id,
+        onProgress,
         signal,
-        onUploadProgress: (evt) => {
-          if (evt.total && onProgress) {
-            onProgress(Math.round((evt.loaded * 100) / evt.total));
-          }
-        },
+      });
+
+      const payload = {
+        uploadedKey: uploaded?.key,
+        uploadId: uploaded?.uploadId,
+        sender: userDetails?._id,
+        from: userDetails?.username,
+        ...(currentChat.isGroupChat
+          ? {
+              chatId: currentChat._id,
+              senderName: userDetails.username,
+              chatName: currentChat.chatName,
+            }
+          : {
+              to: currentChat.username,
+            }),
       };
 
-      if (currentChat.isGroupChat) {
-        response = await axios.post(
-          `${sendGroupFileRoute}/getFiles`,
-          formData,
-          axiosConfig
-        );
-      } else {
-        response = await axios.post(sendFileRoute, formData, axiosConfig);
-      }
+      const response = currentChat.isGroupChat
+        ? await axios.post(`${sendGroupFileRoute}/getFiles`, payload, { signal })
+        : await axios.post(sendFileRoute, payload, { signal });
 
       const Url = response.data?.data?.message?.text;
       if (!Url) {
@@ -932,6 +928,14 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
             id: currentChat?._id || currentChat?.id || currentChat?.hrmsId,
             name: currentChat.isGroupChat ? currentChat.chatName : currentChat.username,
             avatar: currentChat?.profilePicture || "",
+            aliasIds: [
+              currentChat?._id,
+              currentChat?.id,
+              currentChat?.hrmsId,
+              currentChat?.employeeId,
+              currentChat?.userId,
+              currentChat?.username,
+            ].filter(Boolean),
           });
         } catch (e) {}
         if (currentChat.isGroupChat) {
@@ -980,21 +984,26 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
   const handleChannelFile = async (sendChannelFile, opts = {}) => {
     const { onProgress, signal, rethrowOnError = false } = opts || {};
     setIsUploadingFile(true);
-    const formData = new FormData();
-    formData.append("files", sendChannelFile);
-    formData.append("sender", userDetails?._id);
-    formData.append("from", userDetails?.username);
-
-    formData.append("channelId", currentChat._id);
     try {
-      const response = await axios.post(`${sendChannelFileRoute}/get-channel-files`, formData, {
+      const uploaded = await uploadFileDirectToSpaces(sendChannelFile, {
+        conversationType: "channel",
+        conversationId: currentChat._id,
+        onProgress,
         signal,
-        onUploadProgress: (evt) => {
-          if (evt.total && onProgress) {
-            onProgress(Math.round((evt.loaded * 100) / evt.total));
-          }
-        },
       });
+
+      const response = await axios.post(
+        `${sendChannelFileRoute}/get-channel-files`,
+        {
+          uploadedKey: uploaded?.key,
+          uploadId: uploaded?.uploadId,
+          sender: userDetails?._id,
+          senderName: userDetails?.username,
+          from: userDetails?.username,
+          channelId: currentChat._id,
+        },
+        { signal }
+      );
       const Url = response.data?.data?.message?.text;
       if (!Url) {
         throw new Error("Channel file URL missing in server response");
@@ -1079,6 +1088,14 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
             id: currentChat?._id || currentChat?.id || currentChat?.hrmsId,
             name: currentChat.isGroupChat ? currentChat.chatName : currentChat.username,
             avatar: currentChat?.profilePicture || "",
+            aliasIds: [
+              currentChat?._id,
+              currentChat?.id,
+              currentChat?.hrmsId,
+              currentChat?.employeeId,
+              currentChat?.userId,
+              currentChat?.username,
+            ].filter(Boolean),
           });
         } catch (e) {}
         socket.current?.emit(socketEvent, {

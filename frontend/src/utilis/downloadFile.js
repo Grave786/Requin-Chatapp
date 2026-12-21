@@ -33,7 +33,33 @@ function triggerHiddenIframeDownload(signedUrl) {
   }, 60000);
 }
 
-export async function openInlineFile(messageId, fallbackUrl = "") {
+const SAFE_INLINE_EXTENSIONS = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "pdf",
+  "mp3",
+  "wav",
+  "ogg",
+  "m4a",
+  "mp4",
+  "webm",
+  "txt",
+]);
+
+function getUrlExtension(fileName = "", fallbackUrl = "") {
+  const source = String(fileName || fallbackUrl || "").split("?")[0].split("#")[0];
+  const idx = source.lastIndexOf(".");
+  return idx >= 0 ? source.slice(idx + 1).toLowerCase() : "";
+}
+
+export async function openInlineFile(messageId, fallbackUrl = "", fileName = "") {
+  const ext = getUrlExtension(fileName, fallbackUrl);
+  if (!SAFE_INLINE_EXTENSIONS.has(ext)) {
+    return downloadFile(fallbackUrl, fileName, { messageId });
+  }
   if (messageId) {
     try {
       const res = await axios.get(messageDownloadRoute(messageId), {

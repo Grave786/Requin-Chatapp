@@ -1382,6 +1382,9 @@ export default function Chat() {
             id: chat._id,
             name: chat.isGroupChat ? chat.chatName : chat.isChannel ? chat.name : chat.username,
             avatar: chat.profilePicture || "",
+            contacts: contactsRef.current,
+            groups: groupChatsRef.current,
+            channels: channelsRef.current,
           });
         }
       }
@@ -1402,6 +1405,7 @@ export default function Chat() {
             type: "channel",
             id: channel._id,
             name: channel.name || "",
+            channels: channelsRef.current,
           });
         }
       }
@@ -1675,6 +1679,9 @@ export default function Chat() {
                 ? notif.conversationName || ""
                 : notif.senderName || "",
             avatar: recentType === "dm" ? notif.senderAvatar || "" : "",
+            contacts: contactsRef.current,
+            groups: groupChatsRef.current,
+            channels: channelsRef.current,
           });
         }
       }
@@ -1756,6 +1763,8 @@ export default function Chat() {
         id: contact?._id || senderName,
         name: contact?.username || senderName,
         avatar: contact?.profilePicture || "",
+        aliasIds: [senderName],
+        contacts: contactsRef.current,
       });
     };
 
@@ -1769,6 +1778,7 @@ export default function Chat() {
         type: "group",
         id: chatId,
         name: chatName || grp?.chatName || "",
+        groups: groupChatsRef.current,
       });
     };
     const onChannelIncoming = ({ channelId }) => {
@@ -1780,6 +1790,7 @@ export default function Chat() {
         type: "channel",
         id: channelId,
         name: ch?.name || "",
+        channels: channelsRef.current,
       });
     };
 

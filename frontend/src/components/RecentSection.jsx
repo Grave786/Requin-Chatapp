@@ -4,7 +4,8 @@ import { UnreadNotificationFunc } from "../utilis/UnreadNotification";
 import {
   RECENT_LIMIT,
   getRecentKey,
-  loadRecent,
+  canonicalizeAndSaveRecent,
+  resolveCanonicalId,
 } from "../utilis/recentChats";
 import { getPresenceMeta, formatCustomStatusText } from "../utilis/userStatus";
 import { SidebarSection, SidebarItem, Avatar } from "./ui";
@@ -64,7 +65,12 @@ export default function RecentSection({
 
   const recentItems = useMemo(() => {
     if (!recentKey) return [];
-    const stored = loadRecent(userObj, orgId);
+    const stored = canonicalizeAndSaveRecent(userObj, {
+      contacts: dmList,
+      groups: grpList,
+      channels: chList,
+      orgId,
+    });
     if (stored.length === 0) return [];
 
     const dmById = new Map();
@@ -93,39 +99,54 @@ export default function RecentSection({
       }
     }
 
-    const resolved = [];
+    const dedupedByCanonical = new Map();
     for (const entry of stored) {
+      const can = resolveCanonicalId(
+        entry.type,
+        entry.id,
+        dmList,
+        grpList,
+        chList,
+        entry.name
+      );
+      const cid = can.canonicalId || entry.id;
+      const canonicalKey = `${entry.type}:${cid}`;
+      if (dedupedByCanonical.has(canonicalKey)) continue;
+
       if (entry.type === "dm") {
-        const contact = dmById.get(entry.id);
-        resolved.push({
-          key: entry.key,
+        const contact =
+          can.matched ||
+          dmById.get(cid) ||
+          dmById.get(String(entry.name || "").trim().toLowerCase());
+        dedupedByCanonical.set(canonicalKey, {
+          key: canonicalKey,
           type: "dm",
           item: contact || {
-            _id: entry.id,
+            _id: cid,
             username: entry.name || (contactsLoading ? "Loading..." : "Unknown"),
             profilePicture: entry.avatar || "",
           },
           ts: entry.ts,
         });
       } else if (entry.type === "group") {
-        const group = grpById.get(entry.id);
-        resolved.push({
-          key: entry.key,
+        const group = can.matched || grpById.get(cid);
+        dedupedByCanonical.set(canonicalKey, {
+          key: canonicalKey,
           type: "group",
           item: group || {
-            _id: entry.id,
+            _id: cid,
             chatName: entry.name || "Group",
             isGroupChat: true,
           },
           ts: entry.ts,
         });
       } else if (entry.type === "channel") {
-        const ch = chById.get(entry.id);
-        resolved.push({
-          key: entry.key,
+        const ch = can.matched || chById.get(cid);
+        dedupedByCanonical.set(canonicalKey, {
+          key: canonicalKey,
           type: "channel",
           item: ch || {
-            _id: entry.id,
+            _id: cid,
             name: entry.name || "",
             isChannel: true,
           },
@@ -134,7 +155,7 @@ export default function RecentSection({
       }
     }
 
-    return resolved.slice(0, RECENT_LIMIT);
+    return Array.from(dedupedByCanonical.values()).slice(0, RECENT_LIMIT);
   }, [recentKey, userObj, orgId, dmList, grpList, chList, contactsLoading, localTick]);
 
   const activeType = currentChat

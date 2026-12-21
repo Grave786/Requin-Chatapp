@@ -11,101 +11,31 @@ import {
   CheckCircle2,
 } from "lucide-react";
 import ReadableBytes from "../../utilis/ReadableBytes";
+import {
+  FALLBACK_MAX_UPLOAD_BYTES,
+  fetchUploadConfig,
+} from "../../utilis/uploadToSpaces";
 import { ModalShell, Spinner } from "../ui";
 
 export const MAX_UPLOAD_FILES = 10;
-export const MAX_UPLOAD_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB (matches fileUploadGuard.js)
-
-const ALLOWED_EXTENSIONS = new Set([
-  ".jpg",
-  ".jpeg",
-  ".png",
-  ".webp",
-  ".gif",
-  ".pdf",
-  ".txt",
-  ".csv",
-  ".doc",
-  ".docx",
-  ".xls",
-  ".xlsx",
-  ".ppt",
-  ".pptx",
-  ".zip",
-  ".webm",
-  ".weba",
-  ".ogg",
-  ".opus",
-  ".mp3",
-  ".wav",
-  ".m4a",
-  ".aac",
-  ".mp4",
-  ".mov",
-]);
-
-const ALLOWED_MIMES = new Set([
-  "image/jpeg",
-  "image/jpg",
-  "image/png",
-  "image/webp",
-  "image/gif",
-  "application/pdf",
-  "text/plain",
-  "text/csv",
-  "application/msword",
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  "application/vnd.ms-excel",
-  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  "application/vnd.ms-powerpoint",
-  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  "application/zip",
-  "application/x-zip-compressed",
-  "audio/webm",
-  "audio/ogg",
-  "audio/opus",
-  "audio/mpeg",
-  "audio/mp3",
-  "audio/wav",
-  "audio/x-wav",
-  "audio/mp4",
-  "audio/aac",
-  "video/mp4",
-  "video/quicktime",
-  "video/webm",
-  "application/octet-stream",
-]);
-
-export const UPLOAD_ACCEPT_ATTR = Array.from(ALLOWED_EXTENSIONS).join(",");
+export const MAX_UPLOAD_SIZE_BYTES = FALLBACK_MAX_UPLOAD_BYTES;
+export const UPLOAD_ACCEPT_ATTR = "*/*";
 
 function sanitizeFileName(rawName) {
   const base = String(rawName || "file").split(/[\\/]/).pop() || "file";
   return base.replace(/[^\w.\-() ]+/g, "_").slice(0, 120) || "file";
 }
 
-function getExtension(name) {
-  const idx = String(name || "").lastIndexOf(".");
-  return idx >= 0 ? String(name).slice(idx).toLowerCase() : "";
-}
-
-function validateClientFile(file) {
+function validateClientFile(file, maxBytes = FALLBACK_MAX_UPLOAD_BYTES) {
   if (!file) return { ok: false, error: "Invalid file" };
   if (file.size <= 0) {
     return { ok: false, error: "Empty file (0 bytes)" };
   }
-  if (file.size > MAX_UPLOAD_SIZE_BYTES) {
-    return { ok: false, error: "Exceeds 25 MB limit" };
+  if (file.size > maxBytes) {
+    return { ok: false, error: "File is larger than 1 GB" };
   }
   const cleanName = sanitizeFileName(file.name);
-  const ext = getExtension(cleanName);
-  if (!ext || !ALLOWED_EXTENSIONS.has(ext)) {
-    return { ok: false, error: "File type not allowed" };
-  }
-  const mime = String(file.type || "").split(";")[0].trim().toLowerCase();
-  if (mime && !ALLOWED_MIMES.has(mime)) {
-    return { ok: false, error: "Unsupported MIME type" };
-  }
-  return { ok: true, cleanName, ext };
+  return { ok: true, cleanName };
 }
 
 function buildSanitizedFile(file, cleanName) {
@@ -132,6 +62,7 @@ export function FileSendDialog({
   const [caption, setCaption] = useState("");
   const [isUploading, setIsUploading] = useState(false);
   const [truncatedNotice, setTruncatedNotice] = useState(false);
+  const [maxUploadBytes, setMaxUploadBytes] = useState(FALLBACK_MAX_UPLOAD_BYTES);
 
   const objectUrlsRef = useRef(new Set());
   const abortControllersRef = useRef(new Map());
@@ -147,6 +78,17 @@ export function FileSendDialog({
     }
     objectUrlsRef.current.clear();
   };
+
+  useEffect(() => {
+    if (!isUploading) return;
+    const onBeforeUnload = (e) => {
+      e.preventDefault();
+      e.returnValue = "";
+      return "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [isUploading]);
 
   useEffect(() => {
     if (!open) {
@@ -166,12 +108,19 @@ export function FileSendDialog({
       return;
     }
 
+    let cancelled = false;
+    fetchUploadConfig().then((limit) => {
+      if (!cancelled && limit) {
+        setMaxUploadBytes(limit);
+      }
+    });
+
     const rawList = Array.isArray(files) ? files : [];
     const clipped = rawList.slice(0, MAX_UPLOAD_FILES);
     setTruncatedNotice(rawList.length > MAX_UPLOAD_FILES);
 
     const nextItems = clipped.map((rawFile, idx) => {
-      const check = validateClientFile(rawFile);
+      const check = validateClientFile(rawFile, maxUploadBytes);
       const cleanName = check.cleanName || sanitizeFileName(rawFile?.name);
       const sanitizedFile = check.ok ? buildSanitizedFile(rawFile, cleanName) : rawFile;
       const mime = String(rawFile?.type || "").toLowerCase();
@@ -199,6 +148,7 @@ export function FileSendDialog({
         error: check.ok ? "" : check.error,
         status: check.ok ? "pending" : "invalid",
         progress: 0,
+        loadedBytes: 0,
       };
     });
 
@@ -206,9 +156,10 @@ export function FileSendDialog({
     setTimeout(() => captionRef.current?.focus(), 20);
 
     return () => {
+      cancelled = true;
       revokeAllUrls();
     };
-  }, [open, files]);
+  }, [open, files, maxUploadBytes]);
 
   const validItems = useMemo(
     () => items.filter((it) => it.status !== "invalid"),
@@ -259,10 +210,12 @@ export function FileSendDialog({
     try {
       await onSendFile?.(item.file, {
         signal: controller.signal,
-        onProgress: (pct) => {
+        onProgress: (info) => {
+          const pct = typeof info === "object" ? Number(info?.percent || 0) : Number(info || 0);
+          const loaded = typeof info === "object" ? Number(info?.loaded || 0) : 0;
           setItems((prev) =>
             prev.map((it) =>
-              it.id === item.id ? { ...it, progress: pct } : it
+              it.id === item.id ? { ...it, progress: pct, loadedBytes: loaded } : it
             )
           );
         },
@@ -270,7 +223,9 @@ export function FileSendDialog({
       abortControllersRef.current.delete(item.id);
       setItems((prev) =>
         prev.map((it) =>
-          it.id === item.id ? { ...it, status: "done", progress: 100 } : it
+          it.id === item.id
+            ? { ...it, status: "done", progress: 100, loadedBytes: it.size }
+            : it
         )
       );
       return true;
@@ -434,11 +389,16 @@ export function FileSendDialog({
                 )}
 
                 {item.status === "uploading" && (
-                  <div className="mt-1.5 h-1.5 w-full rounded-full bg-rq-line overflow-hidden">
-                    <div
-                      className="h-full bg-rq-accent transition-all duration-150"
-                      style={{ width: `${item.progress}%` }}
-                    />
+                  <div className="mt-1.5 space-y-1">
+                    <div className="h-1.5 w-full rounded-full bg-rq-line overflow-hidden">
+                      <div
+                        className="h-full bg-rq-accent transition-all duration-150"
+                        style={{ width: `${item.progress}%` }}
+                      />
+                    </div>
+                    <p className="text-[10px] text-rq-muted tabular-nums">
+                      {item.progress}% · {ReadableBytes(item.loadedBytes || 0)} / {ReadableBytes(item.size)}
+                    </p>
                   </div>
                 )}
 

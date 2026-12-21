@@ -11,6 +11,7 @@ import {
   Check,
 } from "lucide-react";
 import { threadsRoute, deleteMessageRoute } from "../../utilis/APIRoutes";
+import { uploadFileDirectToSpaces } from "../../utilis/uploadToSpaces";
 import { DownloadProgressButton, openInlineFile } from "../../utilis/downloadFile";
 import ReadableBytes from "../../utilis/ReadableBytes";
 import { Avatar, IconButton, Spinner, AudioPlayer, EmptyState } from "../ui";
@@ -398,17 +399,20 @@ export default function ThreadPanel({
     "";
 
   const sendThreadFileFromDialog = async (file, { onProgress, signal } = {}) => {
-    const formData = new FormData();
-    formData.append("files", file);
-    const res = await axios.post(`${threadsRoute}/${parentId}/reply`, formData, {
-      headers: { "Content-Type": "multipart/form-data" },
+    const uploaded = await uploadFileDirectToSpaces(file, {
+      conversationType: "thread",
+      conversationId: parentId,
+      onProgress,
       signal,
-      onUploadProgress: (evt) => {
-        if (evt.total && onProgress) {
-          onProgress(Math.round((evt.loaded * 100) / evt.total));
-        }
-      },
     });
+    const res = await axios.post(
+      `${threadsRoute}/${parentId}/reply`,
+      {
+        uploadedKey: uploaded?.key,
+        uploadId: uploaded?.uploadId,
+      },
+      { signal }
+    );
     if (res.data?.status && res.data?.reply) {
       setReplies((prev) => mergeReplies(prev, [res.data.reply], false));
       if (res.data.parentUpdate) {
@@ -660,7 +664,6 @@ export default function ThreadPanel({
             ref={fileInputRef}
             type="file"
             multiple
-            accept={UPLOAD_ACCEPT_ATTR}
             className="hidden"
             onChange={(e) => {
               const picked = Array.from(e.target.files || []);

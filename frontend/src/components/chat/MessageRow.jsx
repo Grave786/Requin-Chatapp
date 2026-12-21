@@ -260,32 +260,42 @@ function MessageRowInner({
     }
 
     if (isPdf || isOtherFile) {
+      const isExecutableRisk = /\.(exe|bat|cmd|msi|scr|apk|jar|js|vbs|ps1)$/i.test(
+        String(fileName || "")
+      );
       return (
-        <div className="inline-flex items-center gap-3 rounded-xl border border-rq-line bg-rq-panel px-3 py-2 max-w-full">
-          <div
-            onClick={() => openInlineFile(msgId, text)}
-            className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer hover:opacity-85 transition"
-          >
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-rq-accent-soft text-rq-accent">
-              <FileText size={18} />
+        <div className="inline-flex flex-col gap-1.5 rounded-xl border border-rq-line bg-rq-panel px-3 py-2 max-w-full">
+          <div className="flex items-center gap-3 max-w-full">
+            <div
+              onClick={() => openInlineFile(msgId, text, fileName)}
+              className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer hover:opacity-85 transition"
+            >
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-rq-accent-soft text-rq-accent">
+                <FileText size={18} />
+              </div>
+              <div className="min-w-0">
+                <p className="text-sm font-medium text-rq-text truncate">
+                  {renderHighlightedText(fileName, searchQuery, isCurrentSearchMatch)}
+                </p>
+                <p className="text-[11px] font-medium text-rq-muted truncate">
+                  {fileExtLabel}
+                  {metaFileSize > 0 ? ` · ${ReadableBytes(metaFileSize)}` : ""}
+                </p>
+              </div>
             </div>
-            <div className="min-w-0">
-              <p className="text-sm font-medium text-rq-text truncate">
-                {renderHighlightedText(fileName, searchQuery, isCurrentSearchMatch)}
-              </p>
-              <p className="text-[11px] font-medium text-rq-muted truncate">
-                {fileExtLabel}
-                {metaFileSize > 0 ? ` · ${ReadableBytes(metaFileSize)}` : ""}
-              </p>
-            </div>
+            <DownloadProgressButton
+              messageId={msgId}
+              url={text}
+              fileName={fileName}
+              fileSize={metaFileSize}
+              onKnownSize={setDetectedSize}
+            />
           </div>
-          <DownloadProgressButton
-            messageId={msgId}
-            url={text}
-            fileName={fileName}
-            fileSize={metaFileSize}
-            onKnownSize={setDetectedSize}
-          />
+          {isExecutableRisk && (
+            <p className="text-[11px] text-amber-500 leading-snug">
+              This file type can harm your computer. Only open it if you trust the sender.
+            </p>
+          )}
         </div>
       );
     }

@@ -125,12 +125,31 @@ function checkMagicBytes(buffer, ext) {
   return true;
 }
 
+const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024; // 1 GB
+const LEGACY_MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB
+
+const SAFE_INLINE_EXTENSIONS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".pdf",
+  ".mp3",
+  ".wav",
+  ".ogg",
+  ".m4a",
+  ".mp4",
+  ".webm",
+  ".txt",
+]);
+
 function sanitizeFileName(rawName) {
   const base = path.basename(String(rawName || "file"));
   return base.replace(/[^\w.\-() ]+/g, "_").slice(0, 120) || "file";
 }
 
-function validateUploadFile(file, { maxSizeBytes = 25 * 1024 * 1024 } = {}) {
+function validateUploadFile(file, { maxSizeBytes = LEGACY_MAX_UPLOAD_BYTES } = {}) {
   if (!file || !file.data) {
     return { ok: false, error: "File is required." };
   }
@@ -146,20 +165,18 @@ function validateUploadFile(file, { maxSizeBytes = 25 * 1024 * 1024 } = {}) {
 
   const cleanName = sanitizeFileName(file.name);
   const ext = path.extname(cleanName).toLowerCase();
-  if (!ext || BLOCKED_EXTENSIONS.has(ext) || !ALLOWED_EXTENSIONS.has(ext)) {
-    return { ok: false, error: "Unsupported or blocked file type." };
-  }
-
-  const mime = String(file.mimetype || "").split(";")[0].trim().toLowerCase();
-  if (mime && !ALLOWED_MIMES.has(mime)) {
-    return { ok: false, error: "Invalid file MIME type." };
-  }
-
-  if (!checkMagicBytes(file.data, ext)) {
-    return { ok: false, error: "File content does not match its extension." };
-  }
+  const mime =
+    String(file.mimetype || "").split(";")[0].trim().toLowerCase() ||
+    "application/octet-stream";
 
   return { ok: true, cleanName, ext, mime, size };
+}
+
+function buildSpacesObjectUrl(key) {
+  const bucket = String(process.env.AWS_BUCKETNAME || "").trim();
+  const cleanKey = String(key || "").replace(/^\/+/, "");
+  if (!bucket || !cleanKey) return "";
+  return `https://${bucket}.nyc3.digitaloceanspaces.com/${cleanKey}`;
 }
 
 function buildUniqueObjectKey(folder, cleanName) {
@@ -277,9 +294,13 @@ async function signSpacesUrl(
 
 module.exports = {
   s3,
+  MAX_UPLOAD_BYTES,
+  LEGACY_MAX_UPLOAD_BYTES,
+  SAFE_INLINE_EXTENSIONS,
   validateUploadFile,
   sanitizeFileName,
   buildUniqueObjectKey,
+  buildSpacesObjectUrl,
   uploadPrivateObject,
   extractBucketKey,
   signSpacesUrl,
