@@ -1,3 +1,4 @@
+import './src/calls/webrtcPolyfill';
 import { registerRootComponent } from 'expo';
 
 import App from './App';

@@ -17,6 +17,7 @@ import { fetchSavedItems, unsaveMessage } from "../api/saved";
 import { formatChatTime, toId } from "../utils/format";
 import ScreenHeader from "../components/ScreenHeader";
 import Avatar from "../components/Avatar";
+import RichText from "../components/RichText";
 import { SkeletonList } from "../components/Skeleton";
 
 function getConvIcon(type) {
@@ -268,12 +269,11 @@ export default function SavedScreen({ navigation }) {
                         </Text>
                       </View>
                     ) : (
-                      <Text
+                      <RichText
+                        text={preview.label}
                         numberOfLines={3}
                         style={[styles.snippet, { color: theme.textSecondary }]}
-                      >
-                        {preview.label}
-                      </Text>
+                      />
                     )}
                   </View>
                 </View>

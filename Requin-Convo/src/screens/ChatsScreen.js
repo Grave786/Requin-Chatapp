@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  AppState,
   BackHandler,
   DeviceEventEmitter,
   FlatList,
+  Keyboard,
   Pressable,
   RefreshControl,
   StatusBar,
@@ -22,8 +24,12 @@ import {
   clearMultipleConversations,
   fetchConversations,
 } from "../api/chats";
+import { canCreateChannel, canCreateGroup } from "../api/groups";
+import { prefetchConversationMessages } from "../api/messages";
 import { getSocket } from "../socket/socket";
 import { getCache, setCache } from "../utils/cache";
+import { getCached, invalidate, patchCached } from "../utils/messageCache";
+import { publishInAppBanner, setTotalUnread } from "../state/unreadStore";
 import { formatMessagePreview, toId } from "../utils/format";
 import ChatListItem from "../components/ChatListItem";
 import ChatsMenu from "../components/ChatsMenu";
@@ -48,15 +54,27 @@ export default function ChatsScreen({ navigation }) {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
+  const [menuAnchor, setMenuAnchor] = useState(null);
+  const [headerHeight, setHeaderHeight] = useState(0);
   const [searchFocused, setSearchFocused] = useState(false);
   const [search, setSearch] = useState("");
   const [activeFilter, setActiveFilter] = useState("all");
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedKeys, setSelectedKeys] = useState(() => new Set());
   const [clearing, setClearing] = useState(false);
+  const [fabOpen, setFabOpen] = useState(false);
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
+
+  const allowCreateGroup = canCreateGroup(user);
+  const allowCreateChannel = canCreateChannel(user);
+  const canCreateAny = allowCreateGroup || allowCreateChannel;
+  const lastMissingRefetchRef = useRef(0);
 
   const activeConvRef = useRef(null);
   const searchInputRef = useRef(null);
+  const conversationsRef = useRef(conversations);
+  conversationsRef.current = conversations;
+  const prefetchAbortRef = useRef(null);
 
   const cacheKey = user?._id
     ? `chats:list:${toId(user?.orgId) || "org"}:${toId(user._id)}`
@@ -98,6 +116,86 @@ export default function ChatsScreen({ navigation }) {
   useEffect(() => {
     loadChats();
   }, [loadChats]);
+
+  useEffect(() => {
+    const sum = conversations.reduce(
+      (acc, c) => acc + Math.max(0, Number(c?.unreadCount || 0)),
+      0
+    );
+    setTotalUnread(sum);
+  }, [conversations]);
+
+  useEffect(() => {
+    const s1 = Keyboard.addListener("keyboardDidShow", () => {
+      setKeyboardOpen(true);
+      setFabOpen(false);
+    });
+    const s2 = Keyboard.addListener("keyboardDidHide", () => {
+      setKeyboardOpen(false);
+    });
+    return () => {
+      s1?.remove?.();
+      s2?.remove?.();
+    };
+  }, []);
+
+  // Sequential background prefetch for top 5 conversations by last activity
+  useEffect(() => {
+    if (!user?._id || conversations.length === 0) return undefined;
+    if (AppState.currentState !== "active") return undefined;
+
+    prefetchAbortRef.current?.abort();
+    const controller = new AbortController();
+    prefetchAbortRef.current = controller;
+
+    const top5 = [...conversations]
+      .filter((c) => c?.conversationId && (c.lastMessagePreview || c.lastMessageAt))
+      .sort((a, b) => {
+        const ta = a.lastMessageAt ? new Date(a.lastMessageAt).getTime() : 0;
+        const tb = b.lastMessageAt ? new Date(b.lastMessageAt).getTime() : 0;
+        return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+      })
+      .slice(0, 5);
+
+    (async () => {
+      for (const item of top5) {
+        if (controller.signal.aborted || AppState.currentState !== "active") break;
+        if (getCached(user._id, item.conversationId)) continue;
+        try {
+          await prefetchConversationMessages({
+            type: item.type,
+            conversationId: item.conversationId,
+            userId: user._id,
+            username: user.username,
+            peerUsername: item.title,
+            signal: controller.signal,
+          });
+        } catch {
+          // ignore background prefetch errors
+        }
+        if (controller.signal.aborted) break;
+        await new Promise((r) => setTimeout(r, 180));
+      }
+    })();
+
+    return () => controller.abort();
+  }, [user?._id, user?.username, conversations.length]);
+
+  const handlePrefetchOnPressIn = useCallback(
+    (item) => {
+      if (!user?._id || !item?.conversationId) return;
+      if (AppState.currentState !== "active") return;
+      if (getCached(user._id, item.conversationId)) return;
+      prefetchConversationMessages({
+        type: item.type,
+        conversationId: item.conversationId,
+        userId: user._id,
+        username: user.username,
+        peerUsername: item.title,
+      }).catch(() => {});
+    },
+    [user?._id, user?.username]
+  );
 
   useEffect(() => {
     const unsub = navigation?.addListener?.("focus", () => {
@@ -160,13 +258,37 @@ export default function ChatsScreen({ navigation }) {
           return false;
         });
 
-        if (idx === -1) return prev;
+        if (idx === -1) {
+          if ((type === "group" || type === "channel") && cid) {
+            const now = Date.now();
+            if (now - lastMissingRefetchRef.current > 3000) {
+              lastMissingRefetchRef.current = now;
+              loadChats({ isRefresh: false });
+            }
+          }
+          return prev;
+        }
         const target = prev[idx];
         const isCurrentlyOpen =
           activeConvRef.current &&
           activeConvRef.current.type === target.type &&
           toId(activeConvRef.current.conversationId) ===
             toId(target.conversationId);
+
+        if (!isCurrentlyOpen && user?._id) {
+          invalidate(user._id, target.conversationId);
+        }
+
+        if (!fromSelf && !isCurrentlyOpen) {
+          publishInAppBanner({
+            conversationId: target.conversationId,
+            type: target.type,
+            title: target.title,
+            avatar: target.avatar || "",
+            senderName: senderName || target.title,
+            preview,
+          });
+        }
 
         const updated = {
           ...target,
@@ -229,6 +351,9 @@ export default function ChatsScreen({ navigation }) {
 
     const onChatCleared = ({ conversationType, conversationId }) => {
       const cid = toId(conversationId);
+      if (user?._id && cid) {
+        invalidate(user._id, cid);
+      }
       setConversations((prev) => {
         const next = prev.map((item) =>
           item.type === conversationType && toId(item.conversationId) === cid
@@ -240,32 +365,121 @@ export default function ChatsScreen({ navigation }) {
       });
     };
 
+    const onCacheMessageDeleted = ({ messageId, scope }) => {
+      const targetId = toId(messageId);
+      if (!targetId) return;
+      for (const conv of conversationsRef.current || []) {
+        const cid = toId(conv?.conversationId);
+        if (!cid) continue;
+        if (
+          activeConvRef.current &&
+          toId(activeConvRef.current.conversationId) === cid
+        ) {
+          continue;
+        }
+        patchCached(user?._id, cid, (entry) => ({
+          messages:
+            scope === "me"
+              ? entry.messages.filter((m) => toId(m?.id || m?.Id || m?._id) !== targetId)
+              : entry.messages.map((m) =>
+                  toId(m?.id || m?.Id || m?._id) === targetId
+                    ? { ...m, isDeletedForEveryone: true, message: "" }
+                    : m
+                ),
+        }));
+      }
+    };
+
+    const onCacheMessagesDeleted = ({ messageIds, scope }) => {
+      if (!Array.isArray(messageIds) || messageIds.length === 0) return;
+      const idSet = new Set(messageIds.map(String));
+      for (const conv of conversationsRef.current || []) {
+        const cid = toId(conv?.conversationId);
+        if (!cid) continue;
+        if (
+          activeConvRef.current &&
+          toId(activeConvRef.current.conversationId) === cid
+        ) {
+          continue;
+        }
+        patchCached(user?._id, cid, (entry) => ({
+          messages:
+            scope === "me"
+              ? entry.messages.filter((m) => !idSet.has(toId(m?.id || m?.Id || m?._id)))
+              : entry.messages.map((m) =>
+                  idSet.has(toId(m?.id || m?.Id || m?._id))
+                    ? { ...m, isDeletedForEveryone: true, message: "" }
+                    : m
+                ),
+        }));
+      }
+    };
+
+    const onCacheReactionUpdated = ({ messageId, reactions }) => {
+      const targetId = toId(messageId);
+      if (!targetId) return;
+      for (const conv of conversationsRef.current || []) {
+        const cid = toId(conv?.conversationId);
+        if (!cid) continue;
+        if (
+          activeConvRef.current &&
+          toId(activeConvRef.current.conversationId) === cid
+        ) {
+          continue;
+        }
+        patchCached(user?._id, cid, (entry) => ({
+          messages: entry.messages.map((m) =>
+            toId(m?.id || m?.Id || m?._id) === targetId
+              ? { ...m, reactions: Array.isArray(reactions) ? reactions : [] }
+              : m
+          ),
+        }));
+      }
+    };
+
+    const onConversationsChanged = () => {
+      loadChats({ isRefresh: false });
+    };
+
     sock.on("msg-recieve", onDmMsg);
     sock.on("file-upload", onDmMsg);
     sock.on("group-msg-receive", onGroupMsg);
     sock.on("group-file-receive", onGroupMsg);
     sock.on("channel-msg-receive", onChannelMsg);
     sock.on("channel-file-receive", onChannelMsg);
+    sock.on("channel-approved", onConversationsChanged);
     sock.on("notification:new", onNotif);
     sock.on("chat-cleared", onChatCleared);
+    sock.on("message-deleted", onCacheMessageDeleted);
+    sock.on("messages-deleted", onCacheMessagesDeleted);
+    sock.on("message-reaction-updated", onCacheReactionUpdated);
 
     const localClearSub = DeviceEventEmitter.addListener(
       "rq-chat-cleared",
       onChatCleared
     );
+    const localConvSub = DeviceEventEmitter.addListener(
+      "rq-conversations-changed",
+      onConversationsChanged
+    );
 
     return () => {
       localClearSub?.remove?.();
+      localConvSub?.remove?.();
       sock.off("msg-recieve", onDmMsg);
       sock.off("file-upload", onDmMsg);
       sock.off("group-msg-receive", onGroupMsg);
       sock.off("group-file-receive", onGroupMsg);
       sock.off("channel-msg-receive", onChannelMsg);
       sock.off("channel-file-receive", onChannelMsg);
+      sock.off("channel-approved", onConversationsChanged);
       sock.off("notification:new", onNotif);
       sock.off("chat-cleared", onChatCleared);
+      sock.off("message-deleted", onCacheMessageDeleted);
+      sock.off("messages-deleted", onCacheMessagesDeleted);
+      sock.off("message-reaction-updated", onCacheReactionUpdated);
     };
-  }, [user?._id, cacheKey]);
+  }, [user?._id, cacheKey, loadChats]);
 
   const listData = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -490,18 +704,23 @@ export default function ChatsScreen({ navigation }) {
           ) : null}
         </View>
       ) : (
-        <ScreenHeader
-          title="Requin Convo"
-          largeTitle
-          right={[
-            {
-              key: "menu",
-              icon: "ellipsis-vertical",
-              label: "Chats menu",
-              onPress: () => setMenuOpen(true),
-            },
-          ]}
-        />
+        <View onLayout={(e) => setHeaderHeight(e.nativeEvent.layout.height)}>
+          <ScreenHeader
+            title="Requin Convo"
+            largeTitle
+            right={[
+              {
+                key: "menu",
+                icon: "ellipsis-vertical",
+                label: "Chats menu",
+                onPress: () => {
+                  setMenuAnchor(headerHeight > 0 ? { bottom: headerHeight } : null);
+                  setMenuOpen(true);
+                },
+              },
+            ]}
+          />
+        </View>
       )}
 
       {!selectionMode ? (
@@ -627,6 +846,7 @@ export default function ChatsScreen({ navigation }) {
                 item={item}
                 isSelected={selectionMode && selectedKeys.has(item.key)}
                 onPress={handleOpenChat}
+                onPressIn={handlePrefetchOnPressIn}
                 onLongPress={handleLongPressChat}
               />
             )
@@ -675,9 +895,105 @@ export default function ChatsScreen({ navigation }) {
         />
       )}
 
+      {canCreateAny && !showFilterChips && !selectionMode && !keyboardOpen ? (
+        <>
+          {fabOpen ? (
+            <Pressable
+              style={styles.fabBackdrop}
+              onPress={() => setFabOpen(false)}
+            />
+          ) : null}
+          <View
+            style={[
+              styles.fabWrap,
+              { bottom: Math.max(insets.bottom, 12) + 12 },
+            ]}
+            pointerEvents="box-none"
+          >
+            {fabOpen ? (
+              <View
+                style={[
+                  styles.speedDial,
+                  {
+                    backgroundColor: theme.surface,
+                    borderColor: theme.border,
+                  },
+                ]}
+              >
+                {allowCreateGroup ? (
+                  <Pressable
+                    onPress={() => {
+                      setFabOpen(false);
+                      navigation?.navigate("NewGroup");
+                    }}
+                    style={({ pressed }) => [
+                      styles.speedItem,
+                      pressed ? { backgroundColor: theme.surfaceAlt } : null,
+                    ]}
+                  >
+                    <Ionicons
+                      name="people-outline"
+                      size={18}
+                      color={theme.primary}
+                    />
+                    <Text style={[styles.speedLabel, { color: theme.text }]}>
+                      New group
+                    </Text>
+                  </Pressable>
+                ) : null}
+                {allowCreateChannel ? (
+                  <Pressable
+                    onPress={() => {
+                      setFabOpen(false);
+                      navigation?.navigate("NewChannel");
+                    }}
+                    style={({ pressed }) => [
+                      styles.speedItem,
+                      pressed ? { backgroundColor: theme.surfaceAlt } : null,
+                    ]}
+                  >
+                    <Ionicons
+                      name="megaphone-outline"
+                      size={18}
+                      color={theme.primary}
+                    />
+                    <Text style={[styles.speedLabel, { color: theme.text }]}>
+                      New channel
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : null}
+
+            <Pressable
+              onPress={() => setFabOpen((v) => !v)}
+              style={({ pressed }) => [
+                styles.fab,
+                {
+                  backgroundColor: theme.primary,
+                  opacity: pressed ? 0.85 : 1,
+                },
+              ]}
+              accessibilityLabel="New group or channel"
+            >
+              <Ionicons
+                name={fabOpen ? "close" : "add"}
+                size={26}
+                color="#FFFFFF"
+              />
+            </Pressable>
+          </View>
+        </>
+      ) : null}
+
       <ChatsMenu
         visible={menuOpen}
+        anchor={menuAnchor}
         onClose={() => setMenuOpen(false)}
+        canCreateGroup={allowCreateGroup}
+        canCreateChannel={allowCreateChannel}
+        onNewGroup={() => navigation?.navigate("NewGroup")}
+        onNewChannel={() => navigation?.navigate("NewChannel")}
         onSelectChats={() => {
           setSelectionMode(true);
           setSelectedKeys(new Set());
@@ -811,5 +1127,49 @@ const styles = StyleSheet.create({
     color: "#FFFFFF",
     fontSize: 14,
     fontWeight: "600",
+  },
+  fabBackdrop: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "transparent",
+  },
+  fabWrap: {
+    position: "absolute",
+    right: 16,
+    alignItems: "flex-end",
+    gap: 10,
+  },
+  speedDial: {
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: "hidden",
+    elevation: 6,
+    shadowColor: "#000000",
+    shadowOpacity: 0.2,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 4 },
+    minWidth: 168,
+  },
+  speedItem: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  speedLabel: {
+    fontSize: 14,
+    fontWeight: "600",
+  },
+  fab: {
+    width: 54,
+    height: 54,
+    borderRadius: 27,
+    alignItems: "center",
+    justifyContent: "center",
+    elevation: 6,
+    shadowColor: "#000000",
+    shadowOpacity: 0.25,
+    shadowRadius: 6,
+    shadowOffset: { width: 0, height: 3 },
   },
 });

@@ -3,12 +3,14 @@ import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../theme/theme";
 import { formatChatTime, getPreviewMeta } from "../utils/format";
+import { stripRichText } from "../utils/richText";
 import Avatar from "./Avatar";
 
 function ChatListItem({
   item,
   isSelected = false,
   onPress,
+  onPressIn,
   onLongPress,
 }) {
   const { theme } = useTheme();
@@ -16,8 +18,34 @@ function ChatListItem({
   const hasMessage = Boolean(item?.lastMessagePreview);
   const timeText = hasMessage ? formatChatTime(item?.lastMessageAt) : "";
 
+  const rawPreview = String(item?.lastMessagePreview || "");
+  const isFeedbackPreview =
+    item?.lastMessageType === "feedback" ||
+    /^Feedback:\s*/i.test(rawPreview);
+  const isCallPreview =
+    item?.lastMessageType === "call" ||
+    /^(Voice Call|Video Call|Incoming voice call|Incoming video call|Missed call)$/i.test(
+      rawPreview.trim()
+    );
   const previewMeta = hasMessage
-    ? getPreviewMeta(item.lastMessagePreview)
+    ? isCallPreview
+      ? {
+          icon: /video/i.test(rawPreview) ? "videocam-outline" : "call-outline",
+          text: /missed/i.test(rawPreview)
+            ? "Missed call"
+            : /video/i.test(rawPreview)
+            ? "Video call"
+            : "Voice call",
+        }
+      : isFeedbackPreview
+      ? {
+          icon: "chatbox-ellipses-outline",
+          text: `Feedback: ${rawPreview
+            .replace(/^Feedback:\s*/i, "")
+            .trim()
+            .slice(0, 40)}`,
+        }
+      : getPreviewMeta(item.lastMessagePreview)
     : null;
 
   const peopleSubtitle =
@@ -43,6 +71,7 @@ function ChatListItem({
     <View style={{ backgroundColor: theme.background }}>
       <Pressable
         onPress={() => onPress?.(item)}
+        onPressIn={() => onPressIn?.(item)}
         onLongPress={() => onLongPress?.(item)}
         delayLongPress={300}
         android_ripple={{ color: theme.surfaceAlt }}
@@ -58,7 +87,7 @@ function ChatListItem({
             src={item?.avatar}
             name={item?.title || "Unknown member"}
             size={52}
-            iconText={item?.type === "channel" ? "#" : ""}
+            type={item?.type || "dm"}
           />
           {isSelected ? (
             <View
@@ -143,7 +172,7 @@ function ChatListItem({
                     },
                   ]}
                 >
-                  {previewMeta?.text || ""}
+                  {stripRichText(previewMeta?.text || "")}
                 </Text>
               ) : peopleSubtitle ? (
                 <Text

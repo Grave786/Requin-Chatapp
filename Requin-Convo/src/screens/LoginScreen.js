@@ -1,8 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
-  KeyboardAvoidingView,
-  Platform,
+  Animated,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -10,15 +9,21 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import { useAuth } from "../auth/AuthContext";
 import { useTheme } from "../theme/theme";
 import { getFriendlyError } from "../api/client";
 import { getRememberedLogin, getRememberPref } from "../storage/secureStore";
+import useKeyboardInset from "../hooks/useKeyboardInset";
+import BrandLogo from "../components/BrandLogo";
 
 export default function LoginScreen() {
   const { login } = useAuth();
   const { theme, colors } = useTheme();
+  const insets = useSafeAreaInsets();
+  const keyboardHeight = useKeyboardInset();
+  const keyboardOpen = keyboardHeight > 0;
 
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -26,6 +31,41 @@ export default function LoginScreen() {
   const [rememberMe, setRememberMe] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+
+  const scrollRef = useRef(null);
+  const cardYRef = useRef(0);
+  const fieldYRef = useRef({ username: 0, password: 0 });
+  const focusedFieldRef = useRef(null);
+  const logoAnim = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    Animated.timing(logoAnim, {
+      toValue: keyboardOpen ? 1 : 0,
+      duration: 200,
+      useNativeDriver: true,
+    }).start();
+  }, [keyboardOpen, logoAnim]);
+
+  useEffect(() => {
+    if (!keyboardOpen || !focusedFieldRef.current) return;
+    const fy = fieldYRef.current[focusedFieldRef.current] || 0;
+    const targetY = Math.max(0, cardYRef.current + fy - 24);
+    const timer = setTimeout(() => {
+      scrollRef.current?.scrollTo?.({ y: targetY, animated: true });
+    }, 60);
+    return () => clearTimeout(timer);
+  }, [keyboardOpen, keyboardHeight]);
+
+  const handleFieldFocus = (fieldKey) => {
+    focusedFieldRef.current = fieldKey;
+    if (keyboardOpen) {
+      const fy = fieldYRef.current[fieldKey] || 0;
+      const targetY = Math.max(0, cardYRef.current + fy - 24);
+      setTimeout(() => {
+        scrollRef.current?.scrollTo?.({ y: targetY, animated: true });
+      }, 40);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -74,16 +114,42 @@ export default function LoginScreen() {
     }
   };
 
+  const logoScale = logoAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [1, 0.44],
+  });
+
   return (
-    <KeyboardAvoidingView
-      style={[styles.flex, { backgroundColor: colors.bg }]}
-      behavior={Platform.OS === "ios" ? "padding" : "height"}
-    >
+    <View style={[styles.flex, { backgroundColor: colors.bg }]}>
       <ScrollView
-        contentContainerStyle={styles.container}
+        ref={scrollRef}
         keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={[
+          styles.container,
+          {
+            paddingTop: Math.max(insets.top, 16) + (keyboardOpen ? 6 : 20),
+            paddingBottom: keyboardHeight + Math.max(insets.bottom, 16) + 24,
+          },
+        ]}
       >
+        <Animated.View
+          style={[
+            styles.logoWrap,
+            {
+              marginBottom: keyboardOpen ? 8 : 20,
+              transform: [{ scale: logoScale }],
+            },
+          ]}
+        >
+          <BrandLogo size={110} showLabel={!keyboardOpen} />
+        </Animated.View>
+
         <View
+          onLayout={(e) => {
+            cardYRef.current = e.nativeEvent.layout.y;
+          }}
           style={[
             styles.card,
             {
@@ -92,9 +158,6 @@ export default function LoginScreen() {
             },
           ]}
         >
-          <Text style={[styles.brand, { color: colors.accent }]}>
-            REQUIN CHAT
-          </Text>
           <Text style={[styles.title, { color: colors.text }]}>
             Welcome back
           </Text>
@@ -115,12 +178,23 @@ export default function LoginScreen() {
             </View>
           ) : null}
 
-          <View style={styles.field}>
+          <View
+            style={styles.field}
+            onLayout={(e) => {
+              fieldYRef.current.username = e.nativeEvent.layout.y;
+            }}
+          >
             <Text style={[styles.label, { color: colors.text }]}>
               Email or Employee ID
             </Text>
             <TextInput
               value={username}
+              onFocus={() => handleFieldFocus("username")}
+              onBlur={() => {
+                if (focusedFieldRef.current === "username") {
+                  focusedFieldRef.current = null;
+                }
+              }}
               onChangeText={(val) => {
                 setUsername(val);
                 if (error) setError("");
@@ -143,13 +217,24 @@ export default function LoginScreen() {
             />
           </View>
 
-          <View style={styles.field}>
+          <View
+            style={styles.field}
+            onLayout={(e) => {
+              fieldYRef.current.password = e.nativeEvent.layout.y;
+            }}
+          >
             <Text style={[styles.label, { color: colors.text }]}>
               Password
             </Text>
             <View style={styles.passwordWrap}>
               <TextInput
                 value={password}
+                onFocus={() => handleFieldFocus("password")}
+                onBlur={() => {
+                  if (focusedFieldRef.current === "password") {
+                    focusedFieldRef.current = null;
+                  }
+                }}
                 onChangeText={(val) => {
                   setPassword(val);
                   if (error) setError("");
@@ -221,7 +306,7 @@ export default function LoginScreen() {
           </Pressable>
         </View>
       </ScrollView>
-    </KeyboardAvoidingView>
+    </View>
   );
 }
 
@@ -230,7 +315,11 @@ const styles = StyleSheet.create({
   container: {
     flexGrow: 1,
     justifyContent: "center",
-    padding: 20,
+    paddingHorizontal: 20,
+  },
+  logoWrap: {
+    alignItems: "center",
+    justifyContent: "center",
   },
   card: {
     borderRadius: 18,

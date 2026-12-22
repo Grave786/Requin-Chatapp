@@ -16,6 +16,42 @@ export function getInitials(name = "") {
   return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
 }
 
+const SHORT_MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+];
+
+export function formatMessageTime(dateValue) {
+  if (!dateValue) return "";
+  const d = new Date(dateValue);
+  if (isNaN(d.getTime())) return "";
+  const hours24 = d.getHours();
+  const minutes = String(d.getMinutes()).padStart(2, "0");
+  const period = hours24 >= 12 ? "PM" : "AM";
+  const hours12 = hours24 % 12 || 12;
+  return `${hours12}:${minutes} ${period}`;
+}
+
+export function formatFullDateTime(dateValue) {
+  if (!dateValue) return "";
+  const d = new Date(dateValue);
+  if (isNaN(d.getTime())) return "";
+  const day = d.getDate();
+  const month = SHORT_MONTHS[d.getMonth()] || "";
+  const year = d.getFullYear();
+  return `${day} ${month} ${year}, ${formatMessageTime(d)}`;
+}
+
 export function formatChatTime(dateValue) {
   if (!dateValue) return "";
   const d = new Date(dateValue);
@@ -29,9 +65,7 @@ export function formatChatTime(dateValue) {
   );
 
   if (diffDays === 0) {
-    const hh = String(d.getHours()).padStart(2, "0");
-    const mm = String(d.getMinutes()).padStart(2, "0");
-    return `${hh}:${mm}`;
+    return formatMessageTime(d);
   }
   if (diffDays === 1) {
     return "Yesterday";
@@ -84,4 +118,50 @@ export function getPreviewMeta(rawText = "", messageDetails = null, messageType 
 
 export function formatMessagePreview(rawText = "", messageDetails = null, messageType = "") {
   return getPreviewMeta(rawText, messageDetails, messageType).text;
+}
+
+const FULL_MONTHS = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
+
+export function formatBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function formatMonthYear(dateValue) {
+  if (!dateValue) return "Older";
+  const d = new Date(dateValue);
+  if (isNaN(d.getTime())) return "Older";
+  return `${FULL_MONTHS[d.getMonth()] || ""} ${d.getFullYear()}`.trim();
+}
+
+export function resolveSenderName(raw) {
+  if (!raw) return "Unknown member";
+  let candidate = "";
+  if (typeof raw === "object") {
+    const full = [raw.firstName, raw.lastName].filter(Boolean).join(" ").trim();
+    candidate = String(raw.senderName || raw.username || raw.name || full || "").trim();
+  } else {
+    candidate = String(raw).trim();
+  }
+  if (!candidate || candidate.toLowerCase() === "former user") {
+    return "Unknown member";
+  }
+  return candidate;
 }

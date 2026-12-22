@@ -20,7 +20,13 @@ const MAX_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_MESSAGE_CHARS = 1000;
 const MIN_MESSAGE_CHARS = 5;
 
-export function FeedbackModal({ open, onClose }) {
+export function FeedbackModal({
+  open,
+  onClose,
+  conversationType = "",
+  conversationId = "",
+  onSubmitted,
+}) {
   const [type, setType] = useState("comments");
   const [message, setMessage] = useState("");
   const [attachments, setAttachments] = useState([]);
@@ -156,24 +162,21 @@ export function FeedbackModal({ open, onClose }) {
       textareaRef.current?.focus();
       return;
     }
+    if (!conversationType || !conversationId) {
+      setSubmitError("Open a conversation before sending feedback.");
+      return;
+    }
     setSubmitting(true);
     setSubmitError("");
     try {
-      const context = {
-        platform: "web",
-        view: typeof window !== "undefined" ? window.location?.pathname || "/" : "/",
-        userAgent:
-          typeof navigator !== "undefined"
-            ? String(navigator.userAgent || "").slice(0, 200)
-            : "",
-        utcTime: new Date().toISOString(),
-      };
-      await submitFeedback({
+      const res = await submitFeedback({
+        conversationType,
+        conversationId,
         type,
         message: message.trim(),
         files: attachments.map((a) => a.file),
-        context,
       });
+      onSubmitted?.(res?.data);
       setSubmitted(true);
       setTimeout(() => {
         onClose?.();

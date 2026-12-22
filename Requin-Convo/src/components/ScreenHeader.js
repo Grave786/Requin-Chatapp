@@ -3,6 +3,7 @@ import { Pressable, StatusBar, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../theme/theme";
+import { useCall } from "../calls/CallContext";
 
 export default function ScreenHeader({
   title,
@@ -14,7 +15,10 @@ export default function ScreenHeader({
 }) {
   const insets = useSafeAreaInsets();
   const { theme } = useTheme();
-  const paddingTop = Math.max(insets.top, StatusBar.currentHeight || 0) + 8;
+  const { callBannerVisible } = useCall();
+  const paddingTop = callBannerVisible
+    ? 8
+    : Math.max(insets.top, StatusBar.currentHeight || 0) + 8;
 
   return (
     <View

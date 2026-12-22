@@ -3,6 +3,35 @@ const rawApiUrl = (process.env.EXPO_PUBLIC_API_URL || "").trim();
 export const API_URL = rawApiUrl.replace(/\/+$/, "");
 export const isApiConfigured = Boolean(API_URL);
 
+export function getPeerConfig() {
+  if (!API_URL) {
+    return {
+      host: "",
+      port: 443,
+      path: "/peerjs/myapp",
+      secure: true,
+    };
+  }
+  try {
+    const parsed = new URL(API_URL);
+    const secure = parsed.protocol === "https:";
+    const port = parsed.port ? Number(parsed.port) : secure ? 443 : 80;
+    return {
+      host: parsed.hostname,
+      port,
+      path: "/peerjs/myapp",
+      secure,
+    };
+  } catch {
+    return {
+      host: "",
+      port: 443,
+      path: "/peerjs/myapp",
+      secure: true,
+    };
+  }
+}
+
 if (typeof __DEV__ !== "undefined" && __DEV__) {
   if (!isApiConfigured) {
     console.warn(

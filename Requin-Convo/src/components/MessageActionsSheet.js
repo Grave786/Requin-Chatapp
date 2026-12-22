@@ -1,7 +1,8 @@
 import React from "react";
-import { Alert, Modal, Pressable, StyleSheet, Text, View } from "react-native";
+import { Modal, Pressable, StyleSheet, Text } from "react-native";
 import * as Clipboard from "expo-clipboard";
 import { useTheme } from "../theme/theme";
+import { useAlert } from "./AppAlert";
 
 export const DELETE_FOR_EVERYONE_WINDOW_MS = 48 * 60 * 60 * 1000;
 
@@ -13,16 +14,18 @@ export default function MessageActionsSheet({
   onDelete,
   onCopied,
 }) {
-  const { colors } = useTheme();
+  const { theme } = useTheme();
+  const { showAlert, confirm } = useAlert();
   if (!visible || !message) return null;
 
   const isDeleted = Boolean(message.isDeletedForEveryone || message.isDeleted);
   const isSelf = Boolean(message.fromSelf);
-  const ageMs = message.date
-    ? Date.now() - new Date(message.date).getTime()
+  const rawDate = message.date || message.createdAt;
+  const ageMs = rawDate
+    ? Date.now() - new Date(rawDate).getTime()
     : Infinity;
   const canDeleteForEveryone =
-    isSelf && !isDeleted && ageMs <= DELETE_FOR_EVERYONE_WINDOW_MS;
+    isSelf && !isDeleted && Number.isFinite(ageMs) && ageMs <= DELETE_FOR_EVERYONE_WINDOW_MS;
   const canCopy = !isDeleted && Boolean(String(message.message || "").trim());
 
   const handleCopy = async () => {
@@ -30,13 +33,17 @@ export default function MessageActionsSheet({
       await Clipboard.setStringAsync(String(message.message || ""));
       onCopied?.();
     } catch {
-      Alert.alert("Copy failed", "Could not copy text to clipboard.");
+      showAlert({
+        type: "danger",
+        title: "Copy failed",
+        message: "Could not copy text to clipboard.",
+      });
     } finally {
       onClose?.();
     }
   };
 
-  const confirmDelete = (scope) => {
+  const confirmDelete = async (scope) => {
     const title =
       scope === "everyone" ? "Delete for everyone?" : "Delete for me?";
     const body =
@@ -44,17 +51,16 @@ export default function MessageActionsSheet({
         ? "This message will be deleted for all participants in this conversation."
         : "This message will be removed from your view only.";
 
-    Alert.alert(title, body, [
-      { text: "Cancel", style: "cancel" },
-      {
-        text: "Delete",
-        style: "destructive",
-        onPress: () => {
-          onClose?.();
-          onDelete?.(message, scope);
-        },
-      },
-    ]);
+    const ok = await confirm({
+      title,
+      message: body,
+      confirmText: "Delete",
+      destructive: true,
+    });
+    if (ok) {
+      onClose?.();
+      onDelete?.(message, scope);
+    }
   };
 
   return (
@@ -69,7 +75,7 @@ export default function MessageActionsSheet({
           onPress={() => {}}
           style={[
             styles.sheet,
-            { backgroundColor: colors.surface, borderColor: colors.border },
+            { backgroundColor: theme.surface, borderColor: theme.border },
           ]}
         >
           {!isDeleted ? (
@@ -80,10 +86,10 @@ export default function MessageActionsSheet({
               }}
               style={({ pressed }) => [
                 styles.actionRow,
-                { backgroundColor: pressed ? colors.panel : "transparent" },
+                { backgroundColor: pressed ? theme.surfaceAlt : "transparent" },
               ]}
             >
-              <Text style={[styles.actionText, { color: colors.text }]}>
+              <Text style={[styles.actionText, { color: theme.text }]}>
                 Reply
               </Text>
             </Pressable>
@@ -94,10 +100,10 @@ export default function MessageActionsSheet({
               onPress={handleCopy}
               style={({ pressed }) => [
                 styles.actionRow,
-                { backgroundColor: pressed ? colors.panel : "transparent" },
+                { backgroundColor: pressed ? theme.surfaceAlt : "transparent" },
               ]}
             >
-              <Text style={[styles.actionText, { color: colors.text }]}>
+              <Text style={[styles.actionText, { color: theme.text }]}>
                 Copy
               </Text>
             </Pressable>
@@ -107,10 +113,10 @@ export default function MessageActionsSheet({
             onPress={() => confirmDelete("me")}
             style={({ pressed }) => [
               styles.actionRow,
-              { backgroundColor: pressed ? colors.panel : "transparent" },
+              { backgroundColor: pressed ? theme.surfaceAlt : "transparent" },
             ]}
           >
-            <Text style={[styles.actionText, { color: colors.danger }]}>
+            <Text style={[styles.actionText, { color: theme.danger }]}>
               Delete for me
             </Text>
           </Pressable>
@@ -120,10 +126,10 @@ export default function MessageActionsSheet({
               onPress={() => confirmDelete("everyone")}
               style={({ pressed }) => [
                 styles.actionRow,
-                { backgroundColor: pressed ? colors.panel : "transparent" },
+                { backgroundColor: pressed ? theme.surfaceAlt : "transparent" },
               ]}
             >
-              <Text style={[styles.actionText, { color: colors.danger }]}>
+              <Text style={[styles.actionText, { color: theme.danger }]}>
                 Delete for everyone
               </Text>
             </Pressable>
@@ -131,9 +137,9 @@ export default function MessageActionsSheet({
 
           <Pressable
             onPress={onClose}
-            style={[styles.cancelRow, { borderTopColor: colors.border }]}
+            style={[styles.cancelRow, { borderTopColor: theme.border }]}
           >
-            <Text style={[styles.cancelText, { color: colors.muted }]}>
+            <Text style={[styles.cancelText, { color: theme.textSecondary }]}>
               Cancel
             </Text>
           </Pressable>

@@ -16,6 +16,7 @@ import { fetchMyThreads } from "../api/threads";
 import { formatChatTime, formatMessagePreview, toId } from "../utils/format";
 import ScreenHeader from "../components/ScreenHeader";
 import Avatar from "../components/Avatar";
+import RichText from "../components/RichText";
 import { SkeletonList } from "../components/Skeleton";
 
 function getConvIcon(type) {
@@ -206,12 +207,11 @@ export default function ThreadsScreen({ navigation }) {
                     >
                       {senderName}
                     </Text>
-                    <Text
+                    <RichText
+                      text={snippet}
                       numberOfLines={2}
                       style={[styles.snippet, { color: theme.textSecondary }]}
-                    >
-                      {snippet}
-                    </Text>
+                    />
                     <View style={styles.replyMeta}>
                       <Ionicons
                         name="chatbubble-ellipses-outline"

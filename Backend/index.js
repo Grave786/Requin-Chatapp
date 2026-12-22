@@ -17,11 +17,33 @@ const notificationRoute = require("./routes/notificationRoute");
 const savedRoute = require("./routes/savedRoute");
 const uploadRoute = require("./routes/uploadRoute");
 const feedbackRoute = require("./routes/feedbackRoute");
-const { setSocketContext } = require("./utils/notificationService");
+const devicesRoute = require("./routes/devicesRoute");
+const {
+  setSocketContext,
+  setDeviceForeground,
+  clearSocketForeground,
+  hasUserCallTokens,
+  sendFcmCallInvite,
+  sendFcmCallCancelled,
+} = require("./utils/notificationService");
+const {
+  activeGroupCalls,
+  DISCONNECT_GRACE_MS,
+  createCallId,
+  getMaxParticipants,
+  serializeParticipant,
+  getActiveCallStatus,
+  verifyGroupAccess,
+  finalizeGroupCallMessage,
+} = require("./utils/groupCalls");
 const { connectDB, disconnectDB, getSharedConnection, getHrmsDB } = require("./config/db");
 const { apiRateLimiter } = require("./middleware/rateLimitMiddleware");
 const { setHrmsIdentityConnection, identityRoutes, tokenService } = require("./Identity");
-const { buildDisplayName, findHrmsUserById } = require("./utils/hrmsIdentityResolver");
+const {
+  buildDisplayName,
+  findHrmsUserById,
+  listAuthorizedChatUsers,
+} = require("./utils/hrmsIdentityResolver");
 const Messages = require("./models/messageModel");
 const Chat = require("./models/chatModel");
 const Channel = require("./models/ChannelModel");
@@ -151,6 +173,7 @@ app.use("/api/notifications", notificationRoute);
 app.use("/api/saved", savedRoute);
 app.use("/api/uploads", uploadRoute);
 app.use("/api/feedback", feedbackRoute);
+app.use("/api/devices", devicesRoute);
 app.use("/api/identity", identityRoutes);
 
 const PORT = process.env.PORT || 5000;
@@ -205,8 +228,10 @@ function gracefulShutdown(signal) {
 process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
 process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 
+const CALL_RING_TIMEOUT_MS = 40000;
 global.onlineUsers = new Map();
 const onlineUserSockets = new Map(); // username -> Set<socketId>
+const pendingCallInvites = new Map(); // username -> { eventName, payload, callerUsername, expiresAt }
 app.set("io", io);
 setSocketContext(io, global.onlineUsers);
 
@@ -228,6 +253,71 @@ function isSameOrgTarget(senderSock, targetSockId) {
     senderOrg === targetOrg ||
     senderSock.identity?.globalRole === "super_admin"
   );
+}
+
+function allowGroupCallEvent(sock) {
+  const now = Date.now();
+  if (!sock._groupCallRate || now - sock._groupCallRate.windowStart >= 1000) {
+    sock._groupCallRate = { windowStart: now, count: 1 };
+    return true;
+  }
+  sock._groupCallRate.count += 1;
+  return sock._groupCallRate.count <= 10;
+}
+
+function endGroupCall(chatId, reason = "completed") {
+  const cid = String(chatId || "").trim();
+  const call = activeGroupCalls.get(cid);
+  if (!call) return;
+
+  if (call.ringTimer) {
+    clearTimeout(call.ringTimer);
+    call.ringTimer = null;
+  }
+  for (const timer of call.disconnectTimers.values()) {
+    clearTimeout(timer);
+  }
+  call.disconnectTimers.clear();
+
+  const notifyIds = new Set(call.ringingUserIds);
+  for (const uid of call.participants.keys()) {
+    notifyIds.add(uid);
+  }
+  for (const uid of notifyIds) {
+    io.to(`user:${uid}`).emit("group-call:ended", {
+      chatId: cid,
+      callId: call.callId,
+      reason,
+    });
+  }
+
+  activeGroupCalls.delete(cid);
+  finalizeGroupCallMessage(call, reason);
+}
+
+function removeParticipantFromGroupCall(chatId, userId) {
+  const cid = String(chatId || "").trim();
+  const uid = String(userId || "").trim();
+  const call = activeGroupCalls.get(cid);
+  if (!call || !call.participants.has(uid)) return;
+
+  const timer = call.disconnectTimers.get(uid);
+  if (timer) {
+    clearTimeout(timer);
+    call.disconnectTimers.delete(uid);
+  }
+
+  call.participants.delete(uid);
+  for (const p of call.participants.values()) {
+    io.to(`user:${p.userId}`).emit("group-call:participant-left", {
+      chatId: cid,
+      userId: uid,
+    });
+  }
+
+  if (call.participants.size === 0) {
+    endGroupCall(cid, "completed");
+  }
 }
 
 io.use(async (sock, next) => {
@@ -304,6 +394,38 @@ io.on("connection", (socket) => {
       io.to(`org:${orgId}`).emit("getOnlineUsers", onlineUsersArray);
     } else {
       io.emit("getOnlineUsers", onlineUsersArray);
+    }
+
+    const pendingInvite = pendingCallInvites.get(verifiedUserId);
+    if (pendingInvite) {
+      pendingCallInvites.delete(verifiedUserId);
+      if (Date.now() < pendingInvite.expiresAt) {
+        socket.emit(pendingInvite.eventName, pendingInvite.payload);
+        const calleeUserId = String(socket.identity?.subjectId || "");
+        if (calleeUserId && pendingInvite.callerUsername) {
+          for (const callerSid of getTargetSocketIds(pendingInvite.callerUsername)) {
+            if (isSameOrgTarget(socket, callerSid)) {
+              io.to(callerSid).emit("call-ringing", { from: calleeUserId });
+            }
+          }
+        }
+      }
+    }
+
+    clearSocketForeground(socket.id);
+    const uidStr = String(socket.identity?.subjectId || "");
+    if (uidStr) {
+      for (const call of activeGroupCalls.values()) {
+        const p = call.participants.get(uidStr);
+        if (p) {
+          p.socketIds.add(socket.id);
+          const pendingTimer = call.disconnectTimers.get(uidStr);
+          if (pendingTimer) {
+            clearTimeout(pendingTimer);
+            call.disconnectTimers.delete(uidStr);
+          }
+        }
+      }
     }
   });
 
@@ -474,6 +596,23 @@ io.on("connection", (socket) => {
       }
       socket.typingActive.clear();
     }
+    clearSocketForeground(socket.id);
+    const uidStr = String(socket.identity?.subjectId || "");
+    if (uidStr) {
+      for (const [cid, call] of activeGroupCalls.entries()) {
+        const p = call.participants.get(uidStr);
+        if (p && p.socketIds.has(socket.id)) {
+          p.socketIds.delete(socket.id);
+          if (p.socketIds.size === 0 && !call.disconnectTimers.has(uidStr)) {
+            const timer = setTimeout(() => {
+              removeParticipantFromGroupCall(cid, uidStr);
+            }, DISCONNECT_GRACE_MS);
+            if (typeof timer.unref === "function") timer.unref();
+            call.disconnectTimers.set(uidStr, timer);
+          }
+        }
+      }
+    }
     const userId = socket.identity?.username || [...onlineUsers].find(
       ([, sockId]) => sockId === socket.id
     )?.[0];
@@ -567,6 +706,9 @@ io.on("connection", (socket) => {
       socket.to(sid).emit("msg-recieve", {
         id: data.id,
         message: data.message,
+        messageType: data.messageType || undefined,
+        feedback: data.feedback || null,
+        attachments: Array.isArray(data.attachments) ? data.attachments : [],
         sender: verifiedFrom,
         replyTo: data.replyTo || null,
         date: data.date || new Date(),
@@ -574,6 +716,7 @@ io.on("connection", (socket) => {
       socket.to(sid).emit("getNotification", {
         senderName: verifiedFrom,
         msg: data.message,
+        messageType: data.messageType || undefined,
         isRead: false,
         date: data.date || new Date(),
       });
@@ -655,6 +798,9 @@ io.on("connection", (socket) => {
     socket.to(room).emit("group-msg-receive", {
       id,
       message,
+      messageType: data?.messageType || undefined,
+      feedback: data?.feedback || null,
+      attachments: Array.isArray(data?.attachments) ? data.attachments : [],
       senderName: verifiedUsername,
       chatName,
       sender: verifiedSubjectId,
@@ -666,6 +812,7 @@ io.on("connection", (socket) => {
     socket.to(room).emit("getGroupNotification", {
       sender: verifiedSubjectId,
       msg: message,
+      messageType: data?.messageType || undefined,
       chatName,
       chatId: room,
       isRead: false,
@@ -739,8 +886,24 @@ io.on("connection", (socket) => {
     }
   });
 
+  // App foreground state for FCM suppression (max 5 events/sec per socket)
+  socket.on("app-state", (data = {}) => {
+    const uid = String(socket.identity?.subjectId || "");
+    if (!uid || !data || typeof data !== "object") return;
+    const now = Date.now();
+    if (!socket._appStateRate || now - socket._appStateRate.windowStart >= 1000) {
+      socket._appStateRate = { windowStart: now, count: 1 };
+    } else {
+      socket._appStateRate.count += 1;
+      if (socket._appStateRate.count > 5) return;
+    }
+    const deviceId = typeof data.deviceId === "string" ? data.deviceId.trim().slice(0, 128) : "";
+    if (!deviceId || typeof data.foreground !== "boolean") return;
+    setDeviceForeground(deviceId, uid, socket.id, data.foreground);
+  });
+
   //voice calling (enforce org isolation, verified sender & delivery ack)
-  socket.on("outgoing-voice-call", (data = {}, ack) => {
+  socket.on("outgoing-voice-call", async (data = {}, ack) => {
     const verifiedFrom = socket.identity?.username;
     if (!verifiedFrom || !data.to) {
       if (typeof ack === "function") ack({ ok: false, offline: true, delivered: false });
@@ -750,6 +913,47 @@ io.on("connection", (socket) => {
       isSameOrgTarget(socket, sid)
     );
     if (targetSockets.length === 0) {
+      try {
+        const orgUsers = await listAuthorizedChatUsers({
+          excludeId: null,
+          orgId: socket.identity?.orgId || "",
+          isGlobalSuper: socket.identity?.globalRole === "super_admin",
+        });
+        const targetLower = String(data.to).trim().toLowerCase();
+        const callee = (orgUsers || []).find(
+          (u) => String(u?.username || "").trim().toLowerCase() === targetLower
+        );
+        const calleeId = callee?._id ? String(callee._id) : "";
+        if (calleeId && (await hasUserCallTokens(calleeId))) {
+          const invitePayload = {
+            from: verifiedFrom,
+            callerId: socket.identity?.subjectId || "",
+            to: data.to,
+            message: data.message,
+            profilePicture: data.profilePicture,
+            callMessageId: data.callMessageId || null,
+          };
+          pendingCallInvites.set(String(data.to), {
+            calleeId,
+            eventName: "incoming-voice-call",
+            payload: invitePayload,
+            callerUsername: verifiedFrom,
+            expiresAt: Date.now() + 30000,
+          });
+          sendFcmCallInvite({
+            calleeId,
+            callType: "voice",
+            callerName: verifiedFrom,
+            callerId: socket.identity?.subjectId || "",
+            callMessageId: data.callMessageId || "",
+            conversationId: socket.identity?.subjectId || "",
+          }).catch(() => {});
+          if (typeof ack === "function") ack({ ok: true, delivered: false, pushed: true });
+          return;
+        }
+      } catch {
+        // fall through to offline ack
+      }
       if (typeof ack === "function") ack({ ok: false, offline: true, delivered: false });
       return;
     }
@@ -767,6 +971,8 @@ io.on("connection", (socket) => {
   });
 
   socket.on("reject-voice-call", (data = {}) => {
+    const verifiedFrom = socket.identity?.username;
+    if (verifiedFrom) pendingCallInvites.delete(verifiedFrom);
     if (!data.to) return;
     for (const sid of getTargetSocketIds(data.to)) {
       if (isSameOrgTarget(socket, sid)) {
@@ -788,6 +994,7 @@ io.on("connection", (socket) => {
   socket.on("accept-incoming-call", (data = {}) => {
     const target = data.to || data.id;
     const verifiedFrom = socket.identity?.username;
+    if (verifiedFrom) pendingCallInvites.delete(verifiedFrom);
     if (!target) return;
     for (const sid of getTargetSocketIds(target)) {
       if (isSameOrgTarget(socket, sid)) {
@@ -803,6 +1010,16 @@ io.on("connection", (socket) => {
   socket.on("end-voice-call", ({ to } = {}) => {
     const verifiedFrom = socket.identity?.username;
     if (!to || !verifiedFrom) return;
+    const pending = pendingCallInvites.get(String(to));
+    if (pending && pending.callerUsername === verifiedFrom) {
+      pendingCallInvites.delete(String(to));
+      if (pending.calleeId) {
+        sendFcmCallCancelled({
+          calleeId: pending.calleeId,
+          callerId: socket.identity?.subjectId || "",
+        }).catch(() => {});
+      }
+    }
     for (const sid of getTargetSocketIds(to)) {
       if (isSameOrgTarget(socket, sid)) {
         io.to(sid).emit("voice-call-ended", { from: verifiedFrom });
@@ -811,7 +1028,7 @@ io.on("connection", (socket) => {
   });
 
   //video call
-  socket.on("outgoing-video-call", (data = {}, ack) => {
+  socket.on("outgoing-video-call", async (data = {}, ack) => {
     const verifiedFrom = socket.identity?.username;
     if (!verifiedFrom || !data.to) {
       if (typeof ack === "function") ack({ ok: false, offline: true, delivered: false });
@@ -821,6 +1038,47 @@ io.on("connection", (socket) => {
       isSameOrgTarget(socket, sid)
     );
     if (targetSockets.length === 0) {
+      try {
+        const orgUsers = await listAuthorizedChatUsers({
+          excludeId: null,
+          orgId: socket.identity?.orgId || "",
+          isGlobalSuper: socket.identity?.globalRole === "super_admin",
+        });
+        const targetLower = String(data.to).trim().toLowerCase();
+        const callee = (orgUsers || []).find(
+          (u) => String(u?.username || "").trim().toLowerCase() === targetLower
+        );
+        const calleeId = callee?._id ? String(callee._id) : "";
+        if (calleeId && (await hasUserCallTokens(calleeId))) {
+          const invitePayload = {
+            from: verifiedFrom,
+            callerId: socket.identity?.subjectId || "",
+            to: data.to,
+            message: data.message,
+            profilePicture: data.profilePicture,
+            callMessageId: data.callMessageId || null,
+          };
+          pendingCallInvites.set(String(data.to), {
+            calleeId,
+            eventName: "incoming-video-call",
+            payload: invitePayload,
+            callerUsername: verifiedFrom,
+            expiresAt: Date.now() + 30000,
+          });
+          sendFcmCallInvite({
+            calleeId,
+            callType: "video",
+            callerName: verifiedFrom,
+            callerId: socket.identity?.subjectId || "",
+            callMessageId: data.callMessageId || "",
+            conversationId: socket.identity?.subjectId || "",
+          }).catch(() => {});
+          if (typeof ack === "function") ack({ ok: true, delivered: false, pushed: true });
+          return;
+        }
+      } catch {
+        // fall through to offline ack
+      }
       if (typeof ack === "function") ack({ ok: false, offline: true, delivered: false });
       return;
     }
@@ -839,6 +1097,7 @@ io.on("connection", (socket) => {
 
   socket.on("reject-video-call", (data = {}) => {
     const verifiedFrom = socket.identity?.username;
+    if (verifiedFrom) pendingCallInvites.delete(verifiedFrom);
     if (!verifiedFrom || !data.to) return;
     for (const sid of getTargetSocketIds(data.to)) {
       if (isSameOrgTarget(socket, sid)) {
@@ -853,9 +1112,55 @@ io.on("connection", (socket) => {
   socket.on("end-video-call", ({ to } = {}) => {
     const verifiedFrom = socket.identity?.username;
     if (!to || !verifiedFrom) return;
+    const pending = pendingCallInvites.get(String(to));
+    if (pending && pending.callerUsername === verifiedFrom) {
+      pendingCallInvites.delete(String(to));
+      if (pending.calleeId) {
+        sendFcmCallCancelled({
+          calleeId: pending.calleeId,
+          callerId: socket.identity?.subjectId || "",
+        }).catch(() => {});
+      }
+    }
     for (const sid of getTargetSocketIds(to)) {
       if (isSameOrgTarget(socket, sid)) {
         io.to(sid).emit("Video-call-ended", { from: verifiedFrom });
+      }
+    }
+  });
+
+  socket.on("call-media-state", (data = {}) => {
+    const verifiedFrom = socket.identity?.username;
+    if (
+      !verifiedFrom ||
+      !data ||
+      typeof data !== "object" ||
+      typeof data.to !== "string" ||
+      !data.to.trim() ||
+      typeof data.muted !== "boolean" ||
+      typeof data.cameraOff !== "boolean"
+    ) {
+      return;
+    }
+
+    const now = Date.now();
+    if (!socket._callMediaRate || now - socket._callMediaRate.windowStart >= 1000) {
+      socket._callMediaRate = { windowStart: now, count: 1 };
+    } else {
+      socket._callMediaRate.count += 1;
+      if (socket._callMediaRate.count > 10) {
+        return;
+      }
+    }
+
+    const target = data.to.trim();
+    for (const sid of getTargetSocketIds(target)) {
+      if (isSameOrgTarget(socket, sid)) {
+        socket.to(sid).emit("call-media-state", {
+          from: verifiedFrom,
+          muted: data.muted,
+          cameraOff: data.cameraOff,
+        });
       }
     }
   });
@@ -915,6 +1220,281 @@ io.on("connection", (socket) => {
   socket.on("participant-picked-up", (data) => {
     const { chatId, pickedUpBy } = data;
     socket.to(chatId).emit("user-picked-up", { userId: pickedUpBy, chatId });
+  });
+
+  // Namespaced 1:N mesh group calls (groups only)
+  socket.on("group-call:start", async (data = {}, ack) => {
+    if (!allowGroupCallEvent(socket)) return;
+    const uid = String(socket.identity?.subjectId || "");
+    const uname = String(socket.identity?.username || "Unknown");
+    const orgId = String(socket.identity?.orgId || "");
+    const isGlobalSuper = socket.identity?.globalRole === "super_admin";
+    const chatId = typeof data?.chatId === "string" ? data.chatId.trim() : "";
+    const type = data?.type === "video" ? "video" : "voice";
+    const callMessageId =
+      typeof data?.callMessageId === "string" ? data.callMessageId.trim() : null;
+
+    if (!uid || !chatId) {
+      if (typeof ack === "function") ack({ ok: false, code: "INVALID_PAYLOAD" });
+      return;
+    }
+
+    const access = await verifyGroupAccess({
+      chatId,
+      userId: uid,
+      orgId,
+      isGlobalSuper,
+    });
+    if (!access.ok) {
+      socket.emit("group-call:error", { code: access.code || "FORBIDDEN" });
+      if (typeof ack === "function") ack({ ok: false, code: access.code || "FORBIDDEN" });
+      return;
+    }
+
+    const existing = activeGroupCalls.get(chatId);
+    if (existing) {
+      socket.emit("group-call:error", {
+        code: "ALREADY_ACTIVE",
+        callId: existing.callId,
+      });
+      if (typeof ack === "function") {
+        ack({ ok: false, code: "ALREADY_ACTIVE", callId: existing.callId });
+      }
+      return;
+    }
+
+    const callId = createCallId();
+    const starterParticipant = {
+      userId: uid,
+      name: uname,
+      avatar: "",
+      peerId: `rq-${uid}`,
+      muted: false,
+      cameraOff: type !== "video",
+      joinedAt: Date.now(),
+      socketIds: new Set([socket.id]),
+    };
+
+    const callObj = {
+      callId,
+      type,
+      organizationId: orgId,
+      starterId: uid,
+      callMessageId,
+      startedAt: new Date(),
+      firstConnectedAt: null,
+      finalized: false,
+      participants: new Map([[uid, starterParticipant]]),
+      ringingUserIds: new Set(),
+      ringTimer: null,
+      disconnectTimers: new Map(),
+    };
+
+    for (const memberId of access.memberIds) {
+      if (memberId === uid) continue;
+      callObj.ringingUserIds.add(memberId);
+      io.to(`user:${memberId}`).emit("group-call:incoming", {
+        chatId,
+        callId,
+        type,
+        groupName: access.groupName,
+        starter: { id: uid, name: uname, avatar: "" },
+      });
+    }
+
+    callObj.ringTimer = setTimeout(() => {
+      const current = activeGroupCalls.get(chatId);
+      if (current && current.callId === callId && current.participants.size <= 1) {
+        endGroupCall(chatId, "no-answer");
+      }
+    }, CALL_RING_TIMEOUT_MS);
+    if (typeof callObj.ringTimer.unref === "function") callObj.ringTimer.unref();
+
+    activeGroupCalls.set(chatId, callObj);
+
+    const serialized = [serializeParticipant(starterParticipant)];
+    if (typeof ack === "function") {
+      ack({ ok: true, callId, participants: serialized });
+    }
+  });
+
+  socket.on("group-call:join", async (data = {}, ack) => {
+    if (!allowGroupCallEvent(socket)) return;
+    const uid = String(socket.identity?.subjectId || "");
+    const uname = String(socket.identity?.username || "Unknown");
+    const orgId = String(socket.identity?.orgId || "");
+    const isGlobalSuper = socket.identity?.globalRole === "super_admin";
+    const chatId = typeof data?.chatId === "string" ? data.chatId.trim() : "";
+
+    if (!uid || !chatId) {
+      if (typeof ack === "function") ack({ ok: false, code: "INVALID_PAYLOAD" });
+      return;
+    }
+
+    const access = await verifyGroupAccess({
+      chatId,
+      userId: uid,
+      orgId,
+      isGlobalSuper,
+    });
+    if (!access.ok) {
+      socket.emit("group-call:error", { code: access.code || "FORBIDDEN" });
+      if (typeof ack === "function") ack({ ok: false, code: access.code || "FORBIDDEN" });
+      return;
+    }
+
+    const call = activeGroupCalls.get(chatId);
+    if (!call) {
+      socket.emit("group-call:error", { code: "NOT_ACTIVE" });
+      if (typeof ack === "function") ack({ ok: false, code: "NOT_ACTIVE" });
+      return;
+    }
+
+    const maxP = getMaxParticipants(call.type);
+    if (!call.participants.has(uid) && call.participants.size >= maxP) {
+      socket.emit("group-call:error", { code: "FULL", callId: call.callId });
+      if (typeof ack === "function") ack({ ok: false, code: "FULL" });
+      return;
+    }
+
+    const pendingTimer = call.disconnectTimers.get(uid);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      call.disconnectTimers.delete(uid);
+    }
+
+    const existingList = Array.from(call.participants.values())
+      .filter((p) => p.userId !== uid)
+      .map(serializeParticipant);
+
+    let participant = call.participants.get(uid);
+    if (!participant) {
+      participant = {
+        userId: uid,
+        name: uname,
+        avatar: "",
+        peerId: `rq-${uid}`,
+        muted: false,
+        cameraOff: call.type !== "video",
+        joinedAt: Date.now(),
+        socketIds: new Set([socket.id]),
+      };
+      call.participants.set(uid, participant);
+    } else {
+      participant.socketIds.add(socket.id);
+    }
+
+    if (!call.firstConnectedAt && call.participants.size >= 2) {
+      call.firstConnectedAt = new Date();
+    }
+    if (call.ringTimer && call.participants.size >= 2) {
+      clearTimeout(call.ringTimer);
+      call.ringTimer = null;
+    }
+
+    const serializedSelf = serializeParticipant(participant);
+    socket.emit("group-call:joined", {
+      chatId,
+      callId: call.callId,
+      type: call.type,
+      participants: existingList,
+    });
+
+    for (const p of call.participants.values()) {
+      if (p.userId !== uid) {
+        io.to(`user:${p.userId}`).emit("group-call:participant-joined", {
+          chatId,
+          participant: serializedSelf,
+        });
+      }
+    }
+
+    if (typeof ack === "function") {
+      ack({ ok: true, callId: call.callId, participants: existingList });
+    }
+  });
+
+  socket.on("group-call:decline", async (data = {}) => {
+    if (!allowGroupCallEvent(socket)) return;
+    const uid = String(socket.identity?.subjectId || "");
+    const chatId = typeof data?.chatId === "string" ? data.chatId.trim() : "";
+    if (!uid || !chatId) return;
+
+    const call = activeGroupCalls.get(chatId);
+    if (!call) return;
+    call.ringingUserIds.delete(uid);
+    if (call.starterId && call.starterId !== uid) {
+      io.to(`user:${call.starterId}`).emit("group-call:participant-declined", {
+        chatId,
+        userId: uid,
+      });
+    }
+  });
+
+  socket.on("group-call:leave", (data = {}) => {
+    if (!allowGroupCallEvent(socket)) return;
+    const uid = String(socket.identity?.subjectId || "");
+    const chatId = typeof data?.chatId === "string" ? data.chatId.trim() : "";
+    if (!uid || !chatId) return;
+    removeParticipantFromGroupCall(chatId, uid);
+  });
+
+  socket.on("group-call:media-state", (data = {}) => {
+    if (!allowGroupCallEvent(socket)) return;
+    const uid = String(socket.identity?.subjectId || "");
+    const chatId = typeof data?.chatId === "string" ? data.chatId.trim() : "";
+    if (
+      !uid ||
+      !chatId ||
+      typeof data?.muted !== "boolean" ||
+      typeof data?.cameraOff !== "boolean"
+    ) {
+      return;
+    }
+
+    const call = activeGroupCalls.get(chatId);
+    if (!call) return;
+    const p = call.participants.get(uid);
+    if (!p) return;
+
+    p.muted = data.muted;
+    p.cameraOff = data.cameraOff;
+
+    for (const other of call.participants.values()) {
+      if (other.userId !== uid) {
+        io.to(`user:${other.userId}`).emit("group-call:participant-media", {
+          chatId,
+          userId: uid,
+          muted: data.muted,
+          cameraOff: data.cameraOff,
+        });
+      }
+    }
+  });
+
+  socket.on("group-call:status", async (data = {}, ack) => {
+    if (!allowGroupCallEvent(socket)) return;
+    const uid = String(socket.identity?.subjectId || "");
+    const orgId = String(socket.identity?.orgId || "");
+    const isGlobalSuper = socket.identity?.globalRole === "super_admin";
+    const chatId = typeof data?.chatId === "string" ? data.chatId.trim() : "";
+    if (!uid || !chatId) {
+      if (typeof ack === "function") ack({ active: false });
+      return;
+    }
+    const access = await verifyGroupAccess({
+      chatId,
+      userId: uid,
+      orgId,
+      isGlobalSuper,
+    });
+    if (!access.ok) {
+      if (typeof ack === "function") ack({ active: false });
+      return;
+    }
+    if (typeof ack === "function") {
+      ack(getActiveCallStatus(chatId));
+    }
   });
 
   // Channels (org-scoped approval notifications & room-validated channel sends)
@@ -987,6 +1567,9 @@ io.on("connection", (socket) => {
     socket.to(room).emit("channel-msg-receive", {
       id,
       message,
+      messageType: data?.messageType || undefined,
+      feedback: data?.feedback || null,
+      attachments: Array.isArray(data?.attachments) ? data.attachments : [],
       senderName: verifiedUsername,
       sender: verifiedSubjectId,
       channelId: room,
@@ -996,6 +1579,7 @@ io.on("connection", (socket) => {
     socket.to(room).emit("getChannelNotification", {
       sender: verifiedSubjectId,
       msg: message,
+      messageType: data?.messageType || undefined,
       channelId: room,
       isRead: false,
       date: date || new Date(),

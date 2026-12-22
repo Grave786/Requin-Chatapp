@@ -41,6 +41,12 @@ import { FileSendDialog } from "./chat/FileSendDialog";
 import { ClearChatDialog } from "./chat/ClearChatDialog";
 import { touchRecent } from "../utilis/recentChats";
 import { uploadFileDirectToSpaces } from "../utilis/uploadToSpaces";
+import {
+  getCached as getCachedMessages,
+  invalidate as invalidateMessageCache,
+  reconcileFreshWindow,
+  setCached as setCachedMessages,
+} from "../utilis/messageCache";
 
 const ThreadPanel = lazyWithRetry(() => import("./chat/ThreadPanel"));
 const ContactChatDetails = lazyWithRetry(() => import("./ContactChatDetails"));
@@ -137,7 +143,7 @@ function mergeUniqueMessages(existing, incoming, { prepend = false } = {}) {
   return result;
 }
 
-function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUsers, typingUsers = [], onOpenSidebar, socketStatus = "connected", socketReconnectKey = 0, onStartVoiceCall, onStartVideoCall, isCallCoveringChat = false, savedMessageIds, onToggleSave, initialThreadParentId = null, onClearInitialThread, jumpToMessageId = null, onClearJumpToMessage, onChatCleared }) {
+function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUsers, typingUsers = [], onOpenSidebar, socketStatus = "connected", socketReconnectKey = 0, onStartVoiceCall, onStartVideoCall, isCallCoveringChat = false, isAnyCallActive = false, activeGroupCallStatus = null, onJoinGroupCall, savedMessageIds, onToggleSave, initialThreadParentId = null, onClearInitialThread, jumpToMessageId = null, onClearJumpToMessage, onChatCleared }) {
   const [messages, setMessages] = useState([]);
   const [arrivalMessage, setArrivalMessage] = useState(null);
   const [OpenContactDetails, setOpenContactDetails] = useState(false);
@@ -190,7 +196,6 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
   const newerInFlightRef = useRef(false);
   const refreshInFlightRef = useRef(false);
   const pendingStatusUpdatesRef = useRef(new Map());
-  const convoCacheRef = useRef(new Map());
 
   const toastOptions = {
     position: "top-right",
@@ -336,19 +341,17 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
     setHasNewIncoming(false);
     lastSelectedIdRef.current = null;
 
-    const convType = currentChat.isGroupChat
-      ? "group"
-      : currentChat.isChannel
-      ? "channel"
-      : "dm";
-    const cacheKey = `${convType}:${currentChat._id}`;
-    const cached = convoCacheRef.current.get(cacheKey);
+    const cached = getCachedMessages(
+      userDetails?.orgId,
+      userDetails?._id,
+      currentChat._id
+    );
 
-    if (cached && Array.isArray(cached.items) && cached.items.length > 0) {
+    if (cached && Array.isArray(cached.messages) && cached.messages.length > 0) {
       scrollModeRef.current = "initial";
-      setMessages(cached.items);
+      setMessages(cached.messages);
       setHasMore(cached.hasMore);
-      setNextCursor(cached.nextCursor);
+      setNextCursor(cached.cursor);
       setHasMoreNewer(false);
       setNewerCursor(null);
       setIsInitialLoading(false);
@@ -356,15 +359,23 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       fetchMessagesPage({ mode: "refresh", signal: controller.signal })
         .then((res) => {
           if (!res || controller.signal.aborted) return;
+          scrollModeRef.current = "none";
           setMessages((prev) => {
-            const merged = mergeUniqueMessages(prev, res.items, { prepend: false });
-            convoCacheRef.current.set(cacheKey, {
-              items: merged,
-              hasMore: cached.hasMore,
-              nextCursor: cached.nextCursor,
-            });
-            return merged;
+            const next = reconcileFreshWindow(prev, res.items);
+            setCachedMessages(
+              userDetails?.orgId,
+              userDetails?._id,
+              currentChat._id,
+              {
+                messages: next.slice(-30),
+                cursor: res.nextCursor || cached.cursor,
+                hasMore: res.hasMore,
+              }
+            );
+            return next;
           });
+          setHasMore(res.hasMore);
+          setNextCursor(res.nextCursor);
         })
         .catch(() => {});
 
@@ -378,11 +389,16 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
     fetchMessagesPage({ mode: "initial", signal: controller.signal })
       .then((res) => {
         if (!res || controller.signal.aborted) return;
-        convoCacheRef.current.set(cacheKey, {
-          items: res.items,
-          hasMore: res.hasMore,
-          nextCursor: res.nextCursor,
-        });
+        setCachedMessages(
+          userDetails?.orgId,
+          userDetails?._id,
+          currentChat._id,
+          {
+            messages: res.items,
+            cursor: res.nextCursor,
+            hasMore: res.hasMore,
+          }
+        );
         setMessages(res.items);
         setHasMore(res.hasMore);
         setNextCursor(res.nextCursor);
@@ -1202,19 +1218,26 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       }
     };
     //handle receiving message
-    const handleMessage = ({ id, message, sender, replyTo, date }) => {
+    const handleMessage = ({ id, message, messageType, feedback, attachments, sender, replyTo, date }) => {
       if (currentChat && currentChat.username === sender) {
         setArrivalMessage({
           id,
           fromSelf: false,
           message,
+          messageType: messageType || undefined,
+          feedback: feedback || null,
+          attachments: Array.isArray(attachments) ? attachments : [],
           replyTo: replyTo || null,
           date: date || new Date(),
         });
 
         if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+          const previewBody =
+            messageType === "feedback"
+              ? `Feedback: ${String(message || "").trim().slice(0, 40)}`
+              : message;
           new Notification(`New message from ${sender}`, {
-            body: message,
+            body: previewBody,
             icon: <IoMdNotifications />,
           });
         }
@@ -1268,7 +1291,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       }
     };
 
-    const handleMessageToGroup = ({ id, message, sender, chatId, chatName, replyTo, date }) => {
+    const handleMessageToGroup = ({ id, message, messageType, feedback, attachments, sender, chatId, chatName, replyTo, date }) => {
       if (currentChat?._id === chatId) {
         const userInChat = users.find(
           (user) => String(user.userId?._id || user.userId) === String(userDetails._id)
@@ -1278,26 +1301,36 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
             id,
             fromSelf: false,
             message,
+            messageType: messageType || undefined,
+            feedback: feedback || null,
+            attachments: Array.isArray(attachments) ? attachments : [],
             replyTo: replyTo || null,
             sender: { username: sender },
             date: date || new Date(),
           });
         }
         if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+          const previewBody =
+            messageType === "feedback"
+              ? `Feedback: ${String(message || "").trim().slice(0, 40)}`
+              : message;
           new Notification(`New message from ${sender}`, {
-            body: `Message in group "${chatName}": ${message}`,
+            body: `Message in group "${chatName}": ${previewBody}`,
             icon: <IoMdNotifications />,
           });
         }
       }
     };
 
-    const handleMessageToChannel = ({ id, message, sender, channelId, replyTo, date }) => {
+    const handleMessageToChannel = ({ id, message, messageType, feedback, attachments, sender, channelId, replyTo, date }) => {
       if (currentChat && currentChat._id === channelId) {
         setArrivalMessage({
           id,
           fromSelf: false,
           message,
+          messageType: messageType || undefined,
+          feedback: feedback || null,
+          attachments: Array.isArray(attachments) ? attachments : [],
           replyTo: replyTo || null,
           sender: { username: sender },
           date: date || new Date(),
@@ -1439,7 +1472,11 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
         curType === conversationType &&
         String(currentChat._id) === String(conversationId)
       ) {
-        convoCacheRef.current.delete(`${curType}:${String(currentChat._id)}`);
+        invalidateMessageCache(
+          userDetails?.orgId,
+          userDetails?._id,
+          currentChat._id
+        );
         scrollModeRef.current = "none";
         setMessages([]);
         setHasMore(false);
@@ -1479,6 +1516,27 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       }
     };
   }, [socket, socketStatus, socketReconnectKey, currentChat, users, userDetails?._id]);
+
+  useEffect(() => {
+    if (!currentChat?._id || !userDetails?._id || isInitialLoading || hasMoreNewer) {
+      return;
+    }
+    if (messages.length === 0) return;
+    setCachedMessages(userDetails?.orgId, userDetails?._id, currentChat._id, {
+      messages: messages.slice(-30),
+      cursor: nextCursor,
+      hasMore,
+    });
+  }, [
+    currentChat?._id,
+    userDetails?._id,
+    userDetails?.orgId,
+    messages,
+    isInitialLoading,
+    hasMoreNewer,
+    nextCursor,
+    hasMore,
+  ]);
 
   // Open requested thread automatically (e.g. from ThreadsView or SavedItemsView)
   useEffect(() => {
@@ -1821,12 +1879,17 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
     if (!mid) return;
     const rawText = String(message?.message || "");
     const isCall = message?.messageType === "call" || Boolean(message?.call?.kind);
+    const isFeedback =
+      message?.messageType === "feedback" || Boolean(message?.feedback?.category);
     let type = "text";
     let snippet = rawText.slice(0, 120);
     let thumbnailUrl = "";
     if (message?.isDeleted) {
       type = "deleted";
       snippet = "Message deleted";
+    } else if (isFeedback) {
+      type = "feedback";
+      snippet = `Feedback: ${rawText.trim().slice(0, 40)}`;
     } else if (isCall) {
       type = "call";
       snippet = message?.call?.kind === "video" ? "Video Call" : "Voice Call";
@@ -2405,14 +2468,18 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
                 disabled={isRefreshing || isInitialLoading}
                 className={isRefreshing ? "animate-spin text-rq-accent" : ""}
               />
-              <VoiceCall
-                currentChat={currentChat}
-                onStartVoiceCall={onStartVoiceCall}
-              />
-              <VideoCall
-                currentChat={currentChat}
-                onStartVideoCall={onStartVideoCall}
-              />
+              {!currentChat.isChannel && !isAnyCallActive && (
+                <>
+                  <VoiceCall
+                    currentChat={currentChat}
+                    onStartVoiceCall={onStartVoiceCall}
+                  />
+                  <VideoCall
+                    currentChat={currentChat}
+                    onStartVideoCall={onStartVideoCall}
+                  />
+                </>
+              )}
               {!currentChat.isChannel && (
                 <IconButton
                   icon={Info}
@@ -2445,6 +2512,23 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
             </div>
           </div>
           )}
+          {currentChat.isGroupChat &&
+            activeGroupCallStatus?.active &&
+            String(activeGroupCallStatus.chatId) === String(currentChat._id) &&
+            !isAnyCallActive && (
+              <div className="flex items-center justify-between px-4 py-2 bg-rq-accent-soft border-b border-rq-line text-xs rq-fade-in">
+                <span className="font-medium text-rq-text">
+                  Group {activeGroupCallStatus.type === "video" ? "video" : "voice"} call in progress ({activeGroupCallStatus.participantCount} in call)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onJoinGroupCall?.(currentChat, activeGroupCallStatus.type)}
+                  className="px-3 py-1 rounded-lg bg-emerald-500 text-white font-semibold hover:bg-emerald-600 transition"
+                >
+                  Join
+                </button>
+              </div>
+            )}
           <ChatSearchBar
             open={isSearchOpen}
             onClose={() => setIsSearchOpen(false)}
@@ -2718,6 +2802,93 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
               onTypingStart={handleTypingStart}
               onTypingStop={handleTypingStop}
               onFilesSelected={(files) => setPendingUploadFiles(files)}
+              onFeedbackSent={(feedbackDoc) => {
+                if (!feedbackDoc || !currentChat) return;
+                const persistedId = feedbackDoc.id || feedbackDoc._id;
+                const persistedDate = feedbackDoc.createdAt || feedbackDoc.date || new Date();
+                const msgText = feedbackDoc.message || "";
+                const feedbackMeta = feedbackDoc.feedback || { category: "comments" };
+                const atts = Array.isArray(feedbackDoc.attachments)
+                  ? feedbackDoc.attachments
+                  : [];
+
+                if (currentChat.isGroupChat) {
+                  try {
+                    touchRecent(userDetails, {
+                      type: "group",
+                      id: currentChat._id,
+                      name: currentChat.chatName || "",
+                    });
+                  } catch (e) {}
+                  emitWithAck("send-group-msg", {
+                    id: persistedId,
+                    chatId: currentChat._id,
+                    from: userDetails?.username,
+                    chatName: currentChat.chatName,
+                    message: msgText,
+                    messageType: "feedback",
+                    feedback: feedbackMeta,
+                    attachments: atts,
+                    date: persistedDate,
+                  });
+                } else if (currentChat.isChannel) {
+                  try {
+                    touchRecent(userDetails, {
+                      type: "channel",
+                      id: currentChat._id,
+                      name: currentChat.name || "",
+                    });
+                  } catch (e) {}
+                  emitWithAck("send-channel-msg", {
+                    id: persistedId,
+                    channelId: currentChat._id,
+                    from: userDetails?.username,
+                    message: msgText,
+                    messageType: "feedback",
+                    feedback: feedbackMeta,
+                    attachments: atts,
+                    date: persistedDate,
+                  });
+                } else {
+                  try {
+                    touchRecent(userDetails, {
+                      type: "dm",
+                      id: currentChat?._id || currentChat?.id || currentChat?.hrmsId,
+                      name: currentChat?.username || "",
+                      avatar: currentChat?.profilePicture || "",
+                    });
+                  } catch (e) {}
+                  emitWithAck("send-msg", {
+                    id: persistedId,
+                    to: currentChat.username,
+                    from: userDetails?.username,
+                    message: msgText,
+                    messageType: "feedback",
+                    feedback: feedbackMeta,
+                    attachments: atts,
+                    date: persistedDate,
+                  });
+                }
+
+                scrollModeRef.current = "append";
+                setMessages((prev) =>
+                  mergeUniqueMessages(prev, [
+                    {
+                      id: persistedId,
+                      fromSelf: true,
+                      message: msgText,
+                      messageType: "feedback",
+                      feedback: feedbackMeta,
+                      attachments: atts,
+                      date: persistedDate,
+                      sender: userDetails,
+                      ...( !currentChat.isGroupChat && !currentChat.isChannel
+                        ? { status: "sent", deliveredAt: null, readAt: null }
+                        : {} ),
+                    },
+                  ])
+                );
+              }}
             />
           </div>
         </div>

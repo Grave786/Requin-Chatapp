@@ -6,6 +6,7 @@ node_modules/
 # Expo
 .expo/
 dist/
+build/
 web-build/
 expo-env.d.ts
 
@@ -13,6 +14,7 @@ expo-env.d.ts
 .kotlin/
 *.orig.*
 *.jks
+*.keystore
 *.p8
 *.p12
 *.key
@@ -31,7 +33,10 @@ yarn-error.*
 *.pem
 
 # local env files
+.env
+.env.*.local
 .env*.local
+!.env.example
 
 # typescript
 *.tsbuildinfo
@@ -39,3 +44,7 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+key.json
+*firebase-adminsdk*.json
+key.json
+*firebase-adminsdk*.json

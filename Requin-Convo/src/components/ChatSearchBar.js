@@ -1,6 +1,5 @@
 import React, { useEffect, useRef } from "react";
 import {
-  ActivityIndicator,
   FlatList,
   Pressable,
   StatusBar,
@@ -12,14 +11,27 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../theme/theme";
-import { formatChatTime } from "../utils/format";
+import { stripRichText } from "../utils/richText";
+import Avatar from "./Avatar";
+import { SkeletonList } from "./Skeleton";
 
 function escapeRegExp(str) {
   return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function formatTime12h(ts) {
+  if (!ts) return "";
+  const d = new Date(ts);
+  if (isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString("en-US", {
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  });
+}
+
 function HighlightedSnippet({ text, query, theme }) {
-  const raw = String(text || "");
+  const raw = stripRichText(String(text || ""));
   const q = String(query || "").trim();
   if (!raw || q.length < 2) {
     return (
@@ -62,11 +74,13 @@ export default function ChatSearchBar({
   hasSearched = false,
   onSelectResult,
   onRetry,
+  keyboardHeight = 0,
 }) {
   const insets = useSafeAreaInsets();
   const { theme } = useTheme();
   const inputRef = useRef(null);
   const paddingTop = Math.max(insets.top, StatusBar.currentHeight || 0) + 8;
+  const bottomPad = keyboardHeight > 0 ? keyboardHeight : insets.bottom;
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -78,7 +92,7 @@ export default function ChatSearchBar({
   const trimmed = query.trim();
 
   return (
-    <View style={styles.wrapper}>
+    <View style={[styles.screen, { backgroundColor: theme.background }]}>
       <View
         style={[
           styles.headerBar,
@@ -115,7 +129,7 @@ export default function ChatSearchBar({
             placeholderTextColor={theme.textSecondary}
             returnKeyType="search"
             autoCorrect={false}
-            style={[styles.input, { color: theme.textPrimary }]}
+            style={[styles.input, { color: theme.text }]}
           />
           {query.length > 0 ? (
             <Pressable
@@ -130,89 +144,130 @@ export default function ChatSearchBar({
         </View>
       </View>
 
-      {(trimmed.length > 0 || loading || error || hasSearched) ? (
-        <View
-          style={[
-            styles.resultsBox,
-            {
-              backgroundColor: theme.surface,
-              borderBottomColor: theme.border,
-            },
-          ]}
-        >
-          {trimmed.length === 1 ? (
-            <Text style={[styles.statusText, { color: theme.textSecondary }]}>
+      <View style={[styles.resultsArea, { paddingBottom: bottomPad }]}>
+        {trimmed.length === 0 ? (
+          <View style={styles.centerState}>
+            <Ionicons
+              name="search-outline"
+              size={38}
+              color={theme.textSecondary}
+            />
+            <Text style={[styles.stateText, { color: theme.textSecondary }]}>
+              Search messages in this conversation
+            </Text>
+          </View>
+        ) : trimmed.length === 1 ? (
+          <View style={styles.centerState}>
+            <Text style={[styles.stateText, { color: theme.textSecondary }]}>
               Type at least 2 characters to search
             </Text>
-          ) : loading ? (
-            <View style={styles.loadingRow}>
-              <ActivityIndicator size="small" color={theme.accent} />
-              <Text style={[styles.statusText, { color: theme.textSecondary }]}>
-                Searching messages...
-              </Text>
-            </View>
-          ) : error ? (
-            <View style={styles.errorRow}>
-              <Text style={[styles.errorText, { color: theme.danger }]}>
-                {error}
-              </Text>
-              {onRetry ? (
-                <Pressable onPress={onRetry} hitSlop={8}>
-                  <Text style={[styles.retryText, { color: theme.primary }]}>
-                    Retry
-                  </Text>
-                </Pressable>
-              ) : null}
-            </View>
-          ) : hasSearched && results.length === 0 ? (
-            <Text style={[styles.statusText, { color: theme.textSecondary }]}>
+          </View>
+        ) : loading ? (
+          <SkeletonList count={6} />
+        ) : error ? (
+          <View style={styles.centerState}>
+            <Ionicons
+              name="alert-circle-outline"
+              size={36}
+              color={theme.danger}
+            />
+            <Text style={[styles.errorText, { color: theme.danger }]}>
+              {error}
+            </Text>
+            {onRetry ? (
+              <Pressable
+                onPress={onRetry}
+                style={[styles.retryBtn, { backgroundColor: theme.primary }]}
+              >
+                <Text style={styles.retryText}>Retry</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : hasSearched && results.length === 0 ? (
+          <View style={styles.centerState}>
+            <Ionicons
+              name="search-outline"
+              size={38}
+              color={theme.textSecondary}
+            />
+            <Text style={[styles.stateText, { color: theme.textSecondary }]}>
               No messages found
             </Text>
-          ) : (
-            <FlatList
-              data={results}
-              keyExtractor={(item, idx) => String(item?.id || idx)}
-              keyboardShouldPersistTaps="handled"
-              style={styles.list}
-              renderItem={({ item }) => (
-                <Pressable
-                  onPress={() => onSelectResult?.(item)}
-                  android_ripple={{ color: theme.surfaceAlt }}
-                  style={({ pressed }) => [
-                    styles.resultRow,
-                    { borderBottomColor: theme.border },
-                    pressed ? { backgroundColor: theme.surfaceAlt } : null,
+          </View>
+        ) : (
+          <FlatList
+            data={results}
+            keyExtractor={(item, idx) => String(item?.id || idx)}
+            keyboardShouldPersistTaps="handled"
+            ListHeaderComponent={
+              results.length > 0 ? (
+                <Text
+                  style={[
+                    styles.countHeader,
+                    { color: theme.textSecondary, borderBottomColor: theme.border },
                   ]}
                 >
-                  <View style={styles.resultTop}>
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.senderName, { color: theme.textPrimary }]}
-                    >
-                      {item?.sender?.name || "Unknown member"}
-                    </Text>
-                    <Text style={[styles.timeText, { color: theme.textSecondary }]}>
-                      {formatChatTime(item?.createdAt)}
-                    </Text>
-                  </View>
-                  <HighlightedSnippet
-                    text={item?.fileName || item?.snippet || ""}
-                    query={trimmed}
-                    theme={theme}
+                  {results.length} {results.length === 1 ? "result" : "results"}
+                </Text>
+              ) : null
+            }
+            renderItem={({ item }) => {
+              const senderName = item?.sender?.name || "Unknown member";
+              return (
+                <View>
+                  <Pressable
+                    onPress={() => onSelectResult?.(item)}
+                    android_ripple={{ color: theme.surfaceAlt }}
+                    style={({ pressed }) => [
+                      styles.resultRow,
+                      pressed ? { backgroundColor: theme.surfaceAlt } : null,
+                    ]}
+                  >
+                    <Avatar
+                      src={item?.sender?.avatar || ""}
+                      name={senderName}
+                      size="sm"
+                    />
+                    <View style={styles.rowBody}>
+                      <View style={styles.resultTop}>
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.senderName, { color: theme.text }]}
+                        >
+                          {senderName}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.timeText,
+                            { color: theme.textSecondary },
+                          ]}
+                        >
+                          {formatTime12h(item?.createdAt)}
+                        </Text>
+                      </View>
+                      <HighlightedSnippet
+                        text={item?.fileName || item?.snippet || ""}
+                        query={trimmed}
+                        theme={theme}
+                      />
+                    </View>
+                  </Pressable>
+                  <View
+                    style={[styles.divider, { backgroundColor: theme.border }]}
                   />
-                </Pressable>
-              )}
-            />
-          )}
-        </View>
-      ) : null}
+                </View>
+              );
+            }}
+          />
+        )}
+      </View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  wrapper: {
-    zIndex: 20,
+  screen: {
+    flex: 1,
   },
   headerBar: {
     paddingHorizontal: 10,
@@ -229,9 +284,9 @@ const styles = StyleSheet.create({
     flex: 1,
     flexDirection: "row",
     alignItems: "center",
-    borderRadius: 20,
+    borderRadius: 22,
     borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 12,
+    paddingHorizontal: 14,
     height: 40,
   },
   input: {
@@ -242,45 +297,26 @@ const styles = StyleSheet.create({
   clearBtn: {
     paddingLeft: 6,
   },
-  resultsBox: {
-    maxHeight: 280,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  list: {
-    maxHeight: 280,
-  },
-  loadingRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    paddingHorizontal: 16,
-    paddingVertical: 14,
-  },
-  errorRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 12,
-    paddingHorizontal: 16,
-    paddingVertical: 14,
-  },
-  errorText: {
+  resultsArea: {
     flex: 1,
-    fontSize: 13,
   },
-  retryText: {
-    fontSize: 13,
+  countHeader: {
+    fontSize: 12,
     fontWeight: "600",
-  },
-  statusText: {
-    fontSize: 13,
     paddingHorizontal: 16,
-    paddingVertical: 14,
+    paddingVertical: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   resultRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
     paddingHorizontal: 16,
-    paddingVertical: 11,
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingVertical: 12,
+  },
+  rowBody: {
+    flex: 1,
+    minWidth: 0,
   },
   resultTop: {
     flexDirection: "row",
@@ -291,14 +327,44 @@ const styles = StyleSheet.create({
   },
   senderName: {
     flex: 1,
-    fontSize: 14,
+    fontSize: 14.5,
     fontWeight: "600",
   },
   timeText: {
-    fontSize: 11,
+    fontSize: 11.5,
   },
   snippet: {
-    fontSize: 13,
+    fontSize: 13.5,
     lineHeight: 18,
+  },
+  divider: {
+    height: StyleSheet.hairlineWidth,
+    marginLeft: 64,
+  },
+  centerState: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 24,
+    gap: 10,
+  },
+  stateText: {
+    fontSize: 14,
+    textAlign: "center",
+  },
+  errorText: {
+    fontSize: 13.5,
+    textAlign: "center",
+  },
+  retryBtn: {
+    marginTop: 4,
+    paddingHorizontal: 18,
+    paddingVertical: 9,
+    borderRadius: 10,
+  },
+  retryText: {
+    color: "#FFFFFF",
+    fontSize: 13.5,
+    fontWeight: "600",
   },
 });

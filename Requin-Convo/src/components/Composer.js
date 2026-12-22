@@ -29,15 +29,29 @@ export default function Composer({
   replyingTo = null,
   onCancelReply,
   disabled = false,
+  focusTrigger = 0,
 }) {
   const { theme } = useTheme();
   const [text, setText] = useState("");
   const [recording, setRecording] = useState(false);
+  const inputRef = useRef(null);
   const typingActiveRef = useRef(false);
   const lastTypingEmitRef = useRef(0);
   const stopTimerRef = useRef(null);
   const scaleAnim = useRef(new Animated.Value(1)).current;
   const prevEnabledRef = useRef(false);
+
+  useEffect(() => {
+    if (replyingTo) {
+      setTimeout(() => inputRef.current?.focus?.(), 40);
+    }
+  }, [replyingTo]);
+
+  useEffect(() => {
+    if (focusTrigger > 0) {
+      setTimeout(() => inputRef.current?.focus?.(), 60);
+    }
+  }, [focusTrigger]);
 
   const hasText = hasVisibleText(text);
   const canSend = hasText && !disabled;
@@ -109,7 +123,10 @@ export default function Composer({
         />
       ) : (
         <View style={styles.bar}>
-          <View
+          <Pressable
+            onPress={() => {
+              if (!disabled) inputRef.current?.focus?.();
+            }}
             style={[
               styles.inputPill,
               {
@@ -119,12 +136,15 @@ export default function Composer({
             ]}
           >
             <TextInput
+              ref={inputRef}
               value={text}
               onChangeText={handleChangeText}
               onBlur={stopTypingNow}
               placeholder={placeholder}
               placeholderTextColor={theme.textSecondary}
               multiline
+              blurOnSubmit={false}
+              showSoftInputOnFocus={true}
               editable={!disabled}
               style={[styles.input, { color: theme.text }]}
             />
@@ -160,7 +180,7 @@ export default function Composer({
                 ) : null}
               </View>
             ) : null}
-          </View>
+          </Pressable>
           <Animated.View style={{ transform: [{ scale: scaleAnim }] }}>
             <Pressable
               onPress={() => {

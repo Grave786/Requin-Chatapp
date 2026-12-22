@@ -27,6 +27,51 @@ const {
 
 const DELETE_FOR_EVERYONE_WINDOW_MS = 48 * 60 * 60 * 1000;
 const MAX_MESSAGE_LENGTH = 20000;
+const FEEDBACK_CATEGORIES = new Set(["comments", "bug", "question"]);
+const FEEDBACK_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+  "image/gif",
+]);
+const FEEDBACK_MAX_FILES = 3;
+const FEEDBACK_MAX_FILE_BYTES = 5 * 1024 * 1024;
+const FEEDBACK_MIN_CHARS = 5;
+const FEEDBACK_MAX_CHARS = 1000;
+const FEEDBACK_MAX_PER_HOUR = 5;
+
+function detectImageMimeFromBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return "";
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return "image/png";
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) {
+    return "image/gif";
+  }
+  if (
+    buf.slice(0, 4).toString("ascii") === "RIFF" &&
+    buf.slice(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  return "";
+}
+
+async function signFeedbackAttachments(attachments) {
+  if (!Array.isArray(attachments) || attachments.length === 0) return [];
+  return Promise.all(
+    attachments.map(async (att) => ({
+      url: att?.url ? await signSpacesUrl(att.url) : "",
+      fileName: att?.fileName || "",
+      fileSize: Number(att?.fileSize || 0),
+      mimeType: att?.mimeType || "",
+    }))
+  );
+}
 
 function isMessageDeletedForEveryone(msg) {
   return Boolean(msg?.isDeletedForEveryone || msg?.isDeleted);
@@ -84,6 +129,16 @@ async function buildReplySnapshot(replyToMessageId, { chatId = null, channelId =
   }
 
   const rawText = String(orig.message?.text || "");
+  if (orig.messageType === "feedback") {
+    return {
+      messageId: orig._id,
+      senderId,
+      senderName,
+      snippet: `Feedback: ${rawText.trim().slice(0, 40)}`,
+      type: "feedback",
+      thumbnailUrl: "",
+    };
+  }
   if (orig.messageType === "call" || orig.call?.kind) {
     return {
       messageId: orig._id,
@@ -459,6 +514,8 @@ const getallMessage = async (req, res) => {
         messageDetails: deleted ? null : msg.messageDetails,
         messageType: deleted ? "text" : msg.messageType || undefined,
         call: deleted ? null : msg.call || null,
+        feedback: deleted ? null : msg.feedback || null,
+        attachments: deleted ? [] : await signFeedbackAttachments(msg.attachments),
         date: msg.createdAt,
         deliveredAt: msg.deliveredAt || null,
         readAt: msg.readAt || null,
@@ -484,12 +541,12 @@ const getallMessage = async (req, res) => {
         Messages.find({ ...query, _id: { $lte: rawAround } })
           .sort({ _id: -1 })
           .limit(half + 1)
-          .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, isDeletedForEveryone: 1, deletedAt: 1, deletedBy: 1, editedAt: 1, replyTo: 1, reactions: 1 })
+          .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, feedback: 1, attachments: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, isDeletedForEveryone: 1, deletedAt: 1, deletedBy: 1, editedAt: 1, replyTo: 1, reactions: 1 })
           .lean(),
         Messages.find({ ...query, _id: { $gt: rawAround } })
           .sort({ _id: 1 })
           .limit(half + 1)
-          .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, isDeletedForEveryone: 1, deletedAt: 1, deletedBy: 1, editedAt: 1, replyTo: 1, reactions: 1 })
+          .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, feedback: 1, attachments: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, isDeletedForEveryone: 1, deletedAt: 1, deletedBy: 1, editedAt: 1, replyTo: 1, reactions: 1 })
           .lean(),
       ]);
       const hasMore = olderDocs.length > half;
@@ -515,7 +572,7 @@ const getallMessage = async (req, res) => {
       const docs = await Messages.find(query)
         .sort({ createdAt: hasAfter ? 1 : -1, _id: hasAfter ? 1 : -1 })
         .limit(safeLimit + 1)
-        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, isDeletedForEveryone: 1, deletedAt: 1, deletedBy: 1, editedAt: 1, replyTo: 1, reactions: 1 })
+        .select({ message: 1, messageDetails: 1, sender: 1, createdAt: 1, deliveredAt: 1, readAt: 1, messageType: 1, call: 1, feedback: 1, attachments: 1, replyCount: 1, lastReplyAt: 1, lastReplySenderName: 1, isDeleted: 1, isDeletedForEveryone: 1, deletedAt: 1, deletedBy: 1, editedAt: 1, replyTo: 1, reactions: 1 })
         .lean();
 
       const hasMore = hasAfter ? false : docs.length > safeLimit;
@@ -1190,6 +1247,9 @@ const getGroupMessages = async (req, res) => {
     const groupSelect = {
       message: 1,
       messageDetails: 1,
+      messageType: 1,
+      feedback: 1,
+      attachments: 1,
       sender: 1,
       createdAt: 1,
       replyCount: 1,
@@ -1250,6 +1310,9 @@ const getGroupMessages = async (req, res) => {
         return {
           message: deleted ? "" : msg.message?.text || "",
           messageDetails: deleted ? null : msg.messageDetails,
+          messageType: deleted ? "text" : msg.messageType || undefined,
+          feedback: deleted ? null : msg.feedback || null,
+          attachments: deleted ? [] : await signFeedbackAttachments(msg.attachments),
           date: msg.createdAt,
           id: msg._id,
           replyCount: Number(msg.replyCount || 0),
@@ -1825,6 +1888,9 @@ const getChannelMessages = async (req, res) => {
     const channelSelect = {
       message: 1,
       messageDetails: 1,
+      messageType: 1,
+      feedback: 1,
+      attachments: 1,
       sender: 1,
       createdAt: 1,
       replyCount: 1,
@@ -1886,6 +1952,9 @@ const getChannelMessages = async (req, res) => {
         return {
           message: deleted ? "" : msg.message?.text || "",
           messageDetails: deleted ? null : msg.messageDetails,
+          messageType: deleted ? "text" : msg.messageType || undefined,
+          feedback: deleted ? null : msg.feedback || null,
+          attachments: deleted ? [] : await signFeedbackAttachments(msg.attachments),
           date: msg.createdAt,
           id: msg._id,
           replyCount: Number(msg.replyCount || 0),
@@ -3380,11 +3449,14 @@ const searchConversationMessages = async (req, res) => {
       const rawText = String(d.message?.text || "");
       const fileName = d.messageDetails?.fileName || "";
       const isUrl = /^https?:\/\//i.test(rawText);
-      const snippet = fileName
-        ? `File: ${fileName}`
-        : isUrl && rawText.includes("digitaloceanspaces.com")
-        ? "Attachment"
-        : rawText.slice(0, 140);
+      const snippet =
+        d.messageType === "feedback"
+          ? `Feedback: ${rawText.trim().slice(0, 40)}`
+          : fileName
+          ? `File: ${fileName}`
+          : isUrl && rawText.includes("digitaloceanspaces.com")
+          ? "Attachment"
+          : rawText.slice(0, 140);
 
       return {
         id: String(d._id),
@@ -3693,6 +3765,279 @@ const bulkDeleteMessages = async (req, res) => {
   }
 };
 
+const sendFeedbackMessage = async (req, res) => {
+  try {
+    const subjectId = String(req.identity?.subjectId || "").trim();
+    const orgId = req.identity?.orgId || "";
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+    if (!subjectId) {
+      return res.status(401).json({ ok: false, msg: "Unauthorized" });
+    }
+
+    const senderUser = await findHrmsUserById(subjectId);
+    if (!senderUser?.username) {
+      return res.status(401).json({ ok: false, msg: "Unauthorized" });
+    }
+
+    const conversationType = String(req.body?.conversationType || "")
+      .trim()
+      .toLowerCase();
+    const conversationId = String(req.body?.conversationId || "").trim();
+    if (!["dm", "group", "channel"].includes(conversationType) || !conversationId) {
+      return res.status(400).json({
+        ok: false,
+        msg: "Valid conversationType and conversationId are required.",
+      });
+    }
+
+    const category = String(req.body?.category || req.body?.type || "")
+      .trim()
+      .toLowerCase();
+    if (!FEEDBACK_CATEGORIES.has(category)) {
+      return res.status(400).json({
+        ok: false,
+        msg: "Feedback category must be comments, bug, or question.",
+      });
+    }
+
+    const text = String(req.body?.message || "").trim();
+    if (text.length < FEEDBACK_MIN_CHARS || text.length > FEEDBACK_MAX_CHARS) {
+      return res.status(400).json({
+        ok: false,
+        msg: `Feedback message must be between ${FEEDBACK_MIN_CHARS} and ${FEEDBACK_MAX_CHARS} characters.`,
+      });
+    }
+
+    const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
+    const recentCount = await Messages.countDocuments({
+      messageType: "feedback",
+      sender: { $in: [subjectId, senderUser.username] },
+      createdAt: { $gte: oneHourAgo },
+    });
+    if (recentCount >= FEEDBACK_MAX_PER_HOUR) {
+      return res.status(429).json({
+        ok: false,
+        msg: "Too many feedback messages. Please try again later.",
+      });
+    }
+
+    let rawFiles = req.files?.files || [];
+    if (!Array.isArray(rawFiles)) {
+      rawFiles = rawFiles ? [rawFiles] : [];
+    }
+    if (rawFiles.length > FEEDBACK_MAX_FILES) {
+      return res.status(400).json({
+        ok: false,
+        msg: `Maximum ${FEEDBACK_MAX_FILES} image attachments allowed.`,
+      });
+    }
+
+    const validatedFiles = [];
+    for (const f of rawFiles) {
+      const validation = validateUploadFile(f, {
+        maxSizeBytes: FEEDBACK_MAX_FILE_BYTES,
+      });
+      if (!validation.ok) {
+        return res.status(400).json({ ok: false, msg: validation.error });
+      }
+      const declaredMime = String(validation.mime || "").toLowerCase();
+      const realMime = detectImageMimeFromBuffer(f.data);
+      if (
+        !realMime ||
+        !FEEDBACK_IMAGE_MIMES.has(realMime) ||
+        !FEEDBACK_IMAGE_MIMES.has(declaredMime)
+      ) {
+        return res.status(400).json({
+          ok: false,
+          msg: "Only valid PNG, JPG, WebP, and GIF images are allowed.",
+        });
+      }
+      validatedFiles.push({
+        file: f,
+        cleanName: validation.cleanName,
+        size: validation.size,
+        mime: realMime,
+      });
+    }
+
+    let dmRecipient = null;
+    let groupChat = null;
+    let channelDoc = null;
+
+    if (conversationType === "dm") {
+      const candidates = await listAuthorizedChatUsers({
+        excludeId: null,
+        orgId,
+        isGlobalSuper,
+      });
+      const targetLower = conversationId.toLowerCase();
+      dmRecipient = (candidates || []).find(
+        (u) =>
+          String(u?._id || "") === conversationId ||
+          String(u?.username || "").trim().toLowerCase() === targetLower
+      );
+      if (!dmRecipient?.username) {
+        return res.status(403).json({
+          ok: false,
+          msg: "Forbidden: Recipient not accessible in your organization.",
+        });
+      }
+    } else if (conversationType === "group") {
+      if (!mongoose.isValidObjectId(conversationId)) {
+        return res.status(400).json({ ok: false, msg: "Invalid group id." });
+      }
+      groupChat = await Chat.findById(conversationId);
+      if (!groupChat || !groupChat.isGroupChat) {
+        return res.status(404).json({ ok: false, msg: "Group chat not found." });
+      }
+      const userInChat = (groupChat.users || []).find(
+        (u) => u?.userId && u.userId.toString() === subjectId
+      );
+      if (!userInChat) {
+        return res.status(403).json({ ok: false, msg: "Forbidden: Not a group member." });
+      }
+      if (userInChat.status === "left") {
+        return res.status(403).json({
+          ok: false,
+          msg: "You have left the group and cannot send messages.",
+        });
+      }
+    } else {
+      if (!mongoose.isValidObjectId(conversationId)) {
+        return res.status(400).json({ ok: false, msg: "Invalid channel id." });
+      }
+      channelDoc = await Channel.findById(conversationId);
+      if (!channelDoc || !channelDoc.isChannel) {
+        return res.status(404).json({ ok: false, msg: "Channel not found." });
+      }
+      const isParticipant = (channelDoc.participants || []).some(
+        (p) => String(p?.user?._id || p?.user || "") === subjectId
+      );
+      const isApprovedPublic =
+        channelDoc.privacy === "public" && channelDoc.status === "approved";
+      if (!isParticipant && !isApprovedPublic && !isGlobalSuper) {
+        return res.status(403).json({ ok: false, msg: "Forbidden: Not a channel member." });
+      }
+      if (!isGlobalSuper && orgId && channelDoc.createdBy) {
+        const creator = await findHrmsUserById(channelDoc.createdBy);
+        if (creator?.orgId && String(creator.orgId) !== String(orgId)) {
+          return res.status(403).json({
+            ok: false,
+            msg: "Forbidden: Cross-organization channel access denied.",
+          });
+        }
+      }
+    }
+
+    const uploadedAttachments = [];
+    for (const item of validatedFiles) {
+      const key = buildUniqueObjectKey("feedback", item.cleanName);
+      const uploaded = await uploadPrivateObject({
+        buffer: item.file.data,
+        key,
+        contentType: item.mime,
+        originalName: item.cleanName,
+      });
+      uploadedAttachments.push({
+        url: uploaded.Location || buildSpacesObjectUrl(key),
+        fileName: item.cleanName,
+        fileSize: item.size,
+        mimeType: item.mime,
+        key,
+      });
+    }
+
+    let createdDoc;
+    if (conversationType === "dm") {
+      createdDoc = await Messages.create({
+        message: { text },
+        messageType: "feedback",
+        feedback: { category },
+        attachments: uploadedAttachments,
+        users: [senderUser.username, dmRecipient.username],
+        sender: senderUser.username,
+      });
+      dispatchDmNotification({
+        req,
+        toUsername: dmRecipient.username,
+        text,
+        messageId: createdDoc._id,
+        type: "feedback",
+      });
+    } else if (conversationType === "group") {
+      createdDoc = await Messages.create({
+        message: { text },
+        messageType: "feedback",
+        feedback: { category },
+        attachments: uploadedAttachments,
+        chatName: groupChat.chatName,
+        chat: groupChat._id,
+        users: groupChat.users,
+        sender: subjectId,
+        senderName: senderUser.username,
+      });
+      groupChat.latestMessage = createdDoc._id;
+      await groupChat.save();
+      dispatchGroupNotification({
+        req,
+        chat: groupChat,
+        senderId: subjectId,
+        senderName: senderUser.username,
+        text,
+        messageId: createdDoc._id,
+        type: "feedback",
+      });
+    } else {
+      createdDoc = await Messages.create({
+        message: { text },
+        messageType: "feedback",
+        feedback: { category },
+        attachments: uploadedAttachments,
+        chatName: channelDoc.name,
+        sender: subjectId,
+        senderName: senderUser.username,
+        users: (channelDoc.participants || []).map((p) =>
+          String(p?.user?._id || p?.user || "")
+        ),
+        channels: channelDoc._id,
+      });
+      channelDoc.messages.push(createdDoc._id);
+      await channelDoc.save();
+      dispatchChannelNotification({
+        req,
+        channel: channelDoc,
+        senderId: subjectId,
+        senderName: senderUser.username,
+        text,
+        messageId: createdDoc._id,
+        type: "feedback",
+      });
+    }
+
+    const signedAttachments = await signFeedbackAttachments(uploadedAttachments);
+
+    return res.status(201).json({
+      ok: true,
+      data: {
+        id: createdDoc._id,
+        _id: createdDoc._id,
+        message: text,
+        messageType: "feedback",
+        feedback: { category },
+        attachments: signedAttachments,
+        date: createdDoc.createdAt,
+        createdAt: createdDoc.createdAt,
+      },
+    });
+  } catch (error) {
+    console.error("sendFeedbackMessage error:", error.message);
+    return res.status(500).json({
+      ok: false,
+      msg: "Could not send feedback. Please try again.",
+    });
+  }
+};
+
 module.exports = {
   addMessage,
   getallMessage,
@@ -3708,6 +4053,7 @@ module.exports = {
   deleteMessage,
   bulkDeleteMessages,
   searchConversationMessages,
+  sendFeedbackMessage,
   getUploadFile,
   getUploadFileUrl,
   sendMessageToGroup,

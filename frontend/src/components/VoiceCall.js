@@ -14,6 +14,7 @@ export function VoiceCallModal({
   peer,
   callDuration,
   isMuted,
+  remoteMuted = false,
   mediaError,
   onAccept,
   onReject,
@@ -76,9 +77,19 @@ export function VoiceCallModal({
           />
         </div>
 
-        <h2 className="text-lg font-semibold text-rq-text truncate max-w-full">
-          {peer?.username || "Unknown User"}
-        </h2>
+        <div className="flex items-center justify-center gap-1.5 max-w-full">
+          <h2 className="text-lg font-semibold text-rq-text truncate">
+            {peer?.username || "Unknown User"}
+          </h2>
+          {isConnected && remoteMuted && (
+            <span
+              title={`${peer?.username || "User"} is muted`}
+              className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-red-500/15 text-red-500 shrink-0"
+            >
+              <MicOff size={12} />
+            </span>
+          )}
+        </div>
         <p
           className={`mt-1 text-sm font-medium ${
             isConnected ? "text-rq-accent tabular-nums" : "text-rq-muted"
@@ -86,6 +97,21 @@ export function VoiceCallModal({
         >
           {statusText}
         </p>
+        {isConnected && (remoteMuted || isMuted) && (
+          <div className="mt-2 flex flex-wrap items-center justify-center gap-1.5">
+            {remoteMuted && (
+              <span className="text-[11px] font-medium text-rq-muted">
+                {peer?.username || "User"} is muted
+              </span>
+            )}
+            {isMuted && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-red-500/30 bg-red-500/15 px-2.5 py-0.5 text-[11px] font-medium text-red-500">
+                <MicOff size={11} />
+                <span>You are muted</span>
+              </span>
+            )}
+          </div>
+        )}
 
         {isError && mediaError && (
           <div className="mt-4 w-full rounded-xl border border-red-500/30 bg-rq-elevated p-3 text-left space-y-2">

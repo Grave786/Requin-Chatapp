@@ -1,11 +1,14 @@
-import React, { useMemo } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Animated, Pressable, StyleSheet, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../theme/theme";
-import { formatMessagePreview, toId } from "../utils/format";
+import { formatMessagePreview, formatMessageTime, toId } from "../utils/format";
 import Avatar from "./Avatar";
 import FileMessage from "./FileMessage";
 import VoiceMessage from "./VoiceMessage";
+import FeedbackMessage from "./FeedbackMessage";
+import CallMessage from "./CallMessage";
+import RichText from "./RichText";
 import { ReplyQuoteInBubble } from "./ReplyPreview";
 
 const SENDER_COLORS = [
@@ -56,11 +59,38 @@ export default function MessageBubble({
   onLongPress,
   onPressQuote,
   onReact,
+  onCallAgain,
+  onPressInfo,
 }) {
   const { theme } = useTheme();
+  const [expanded, setExpanded] = useState(false);
+
+  const isRecentRealtime = useRef(
+    Boolean(
+      message?.date &&
+        Date.now() - new Date(message.date).getTime() < 5000 &&
+        !message?.fromHistory
+    )
+  ).current;
+  const enterAnim = useRef(new Animated.Value(isRecentRealtime ? 0 : 1)).current;
+
+  useEffect(() => {
+    if (!isRecentRealtime) return;
+    Animated.timing(enterAnim, {
+      toValue: 1,
+      duration: 150,
+      useNativeDriver: true,
+    }).start();
+  }, [isRecentRealtime, enterAnim]);
+
+  const enterTranslateY = enterAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [8, 0],
+  });
+
   const isSelf = Boolean(message?.fromSelf);
   const isDeleted = Boolean(message?.isDeletedForEveryone || message?.isDeleted);
-  const timeText = formatShortTime(message?.date);
+  const timeText = formatMessageTime(message?.date);
   const rawUri = String(message?.localUri || message?.message || "").trim();
   const mimeLower = String(
     message?.messageDetails?.mimeType ||
@@ -68,14 +98,29 @@ export default function MessageBubble({
       ""
   ).toLowerCase();
   const explicitKind = message?.messageDetails?.kind;
+  const isFeedbackMessage =
+    !isDeleted &&
+    (message?.messageType === "feedback" ||
+      Boolean(message?.feedback?.category));
+  const isCallMessage =
+    !isDeleted &&
+    !isFeedbackMessage &&
+    (message?.messageType === "call" ||
+      Boolean(message?.call?.kind) ||
+      (!message?.messageType &&
+        (rawUri === "Voice Call" || rawUri === "Video Call")));
   const isVoiceMessage =
     !isDeleted &&
+    !isFeedbackMessage &&
+    !isCallMessage &&
     (explicitKind === "voice" ||
       explicitKind === "audio" ||
       mimeLower.startsWith("audio/") ||
       /\.(webm|weba|ogg|opus|mp3|wav|m4a|aac)(\?|$)/i.test(rawUri));
   const isFileMessage =
     !isDeleted &&
+    !isFeedbackMessage &&
+    !isCallMessage &&
     !isVoiceMessage &&
     (Boolean(message?.localUri) || /^https?:\/\//i.test(rawUri));
 
@@ -125,27 +170,25 @@ export default function MessageBubble({
         <Ionicons name="alert-circle" size={14} color={theme.danger} />
       );
     }
-    if (!isDm) {
-      return (
-        <Ionicons name="checkmark" size={14} color={theme.textSecondary} />
-      );
-    }
-    if (message?.readAt) {
-      return (
-        <Ionicons name="checkmark-done" size={15} color={theme.tickSeen} />
-      );
-    }
-    if (message?.deliveredAt) {
-      return (
-        <Ionicons
-          name="checkmark-done"
-          size={15}
-          color={theme.textSecondary}
-        />
-      );
-    }
-    return (
+    const tickIcon = !isDm ? (
       <Ionicons name="checkmark" size={14} color={theme.textSecondary} />
+    ) : message?.readAt ? (
+      <Ionicons name="checkmark-done" size={15} color={theme.tickSeen} />
+    ) : message?.deliveredAt ? (
+      <Ionicons name="checkmark-done" size={15} color={theme.textSecondary} />
+    ) : (
+      <Ionicons name="checkmark" size={14} color={theme.textSecondary} />
+    );
+
+    if (!onPressInfo || selectionMode) return tickIcon;
+    return (
+      <Pressable
+        onPress={() => onPressInfo(message)}
+        hitSlop={8}
+        accessibilityLabel="Message info"
+      >
+        {tickIcon}
+      </Pressable>
     );
   };
 
@@ -162,7 +205,28 @@ export default function MessageBubble({
   const lightElevation =
     theme.mode === "light" ? styles.lightShadow : null;
 
+  const isVisualMedia =
+    isFileMessage &&
+    (explicitKind === "image" ||
+      explicitKind === "video" ||
+      mimeLower.startsWith("image/") ||
+      mimeLower.startsWith("video/") ||
+      /\.(jpe?g|png|webp|gif|mp4|mov)(\?|$)/i.test(rawUri));
+  const isLongText =
+    !isDeleted &&
+    !isVoiceMessage &&
+    !isFileMessage &&
+    !isCallMessage &&
+    !isFeedbackMessage &&
+    displayText.length > 600;
+
   return (
+    <Animated.View
+      style={{
+        opacity: enterAnim,
+        transform: [{ translateY: enterTranslateY }],
+      }}
+    >
     <Pressable
       onPress={() => {
         if (selectionMode) onPress?.(message);
@@ -185,18 +249,45 @@ export default function MessageBubble({
       ) : null}
 
       <View style={styles.bubbleCol}>
+        {isCallMessage ? (
+          <CallMessage
+            message={message}
+            timeText={timeText}
+            ticksSlot={renderTicks()}
+            selectionMode={selectionMode}
+            onPressSelect={onPress}
+            onLongPress={onLongPress}
+            onCallAgain={onCallAgain}
+          />
+        ) : isFeedbackMessage ? (
+          <FeedbackMessage
+            message={message}
+            isSelf={isSelf}
+            isGroupOrChannel={isGroupOrChannel}
+            showSenderHeader={showSenderHeader}
+            senderName={senderName}
+            timeText={timeText}
+            ticksSlot={renderTicks()}
+            selectionMode={selectionMode}
+            onPressSelect={onPress}
+            onLongPress={onLongPress}
+            onPressQuote={onPressQuote}
+            onOpenMedia={onOpenMedia}
+          />
+        ) : (
         <Pressable
           onPress={() => {
             if (selectionMode) onPress?.(message);
           }}
           onLongPress={() => onLongPress?.(message)}
           delayLongPress={300}
-          style={[
+          style={({ pressed }) => [
             styles.bubble,
             bubbleRadiusStyle,
             lightElevation,
             {
               backgroundColor: isSelf ? theme.bubbleOut : theme.bubbleIn,
+              opacity: pressed ? 0.9 : 1,
             },
           ]}
         >
@@ -212,6 +303,24 @@ export default function MessageBubble({
             </Text>
           ) : null}
 
+          {!isDeleted && message?.forwarded ? (
+            <View style={styles.forwardedRow}>
+              <Ionicons
+                name="arrow-redo"
+                size={12}
+                color={theme.textSecondary}
+              />
+              <Text
+                style={[
+                  styles.forwardedText,
+                  { color: theme.textSecondary },
+                ]}
+              >
+                Forwarded
+              </Text>
+            </View>
+          ) : null}
+
           {!isDeleted && message?.replyTo ? (
             <ReplyQuoteInBubble
               replyTo={message.replyTo}
@@ -223,6 +332,8 @@ export default function MessageBubble({
             <VoiceMessage
               message={message}
               isSelf={isSelf}
+              senderName={senderName}
+              senderAvatar={senderAvatar}
               selectionMode={selectionMode}
               onPressSelect={onPress}
               onCancelUpload={onCancelUpload}
@@ -239,25 +350,55 @@ export default function MessageBubble({
               onRetry={onRetry}
               onOpenMedia={onOpenMedia}
             />
-          ) : (
+          ) : isDeleted ? (
             <Text
               style={[
                 styles.msgText,
-                {
-                  color: isDeleted
-                    ? theme.textSecondary
-                    : isSelf
-                    ? theme.bubbleOutText
-                    : theme.bubbleInText,
-                },
-                isDeleted ? styles.deletedText : null,
+                styles.deletedText,
+                { color: theme.textSecondary },
               ]}
             >
               {displayText}
             </Text>
+          ) : (
+            <View>
+              <RichText
+                text={displayText}
+                numberOfLines={isLongText && !expanded ? 8 : undefined}
+                style={[
+                  styles.msgText,
+                  {
+                    color: isSelf
+                      ? theme.bubbleOutText
+                      : theme.bubbleInText,
+                  },
+                ]}
+              />
+              {isLongText ? (
+                <Pressable
+                  onPress={() => setExpanded((v) => !v)}
+                  hitSlop={6}
+                  style={styles.readMoreBtn}
+                >
+                  <Text
+                    style={[
+                      styles.readMoreText,
+                      { color: theme.tickSeen || theme.accent },
+                    ]}
+                  >
+                    {expanded ? "Show less" : "Read more"}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
           )}
 
-          <View style={styles.metaRow}>
+          <View
+            style={[
+              styles.metaRow,
+              isVisualMedia ? styles.mediaMetaOverlay : null,
+            ]}
+          >
             {message?.status === "failed" ? (
               <Pressable onPress={() => onRetry?.(message)}>
                 <Text style={[styles.retryText, { color: theme.danger }]}>
@@ -265,12 +406,18 @@ export default function MessageBubble({
                 </Text>
               </Pressable>
             ) : null}
-            <Text style={[styles.timeText, { color: theme.textSecondary }]}>
+            <Text
+              style={[
+                styles.timeText,
+                { color: isVisualMedia ? "#FFFFFF" : theme.textSecondary },
+              ]}
+            >
               {timeText}
             </Text>
             {renderTicks()}
           </View>
         </Pressable>
+        )}
 
         {!isDeleted && groupedReactions.length > 0 ? (
           <View
@@ -295,7 +442,7 @@ export default function MessageBubble({
                     backgroundColor: r.reactedByMe
                       ? theme.accentSoft
                       : theme.surface,
-                    borderColor: r.reactedByMe ? theme.primary : theme.border,
+                    borderColor: theme.chatBg,
                   },
                 ]}
               >
@@ -314,6 +461,7 @@ export default function MessageBubble({
         ) : null}
       </View>
     </Pressable>
+    </Animated.View>
   );
 }
 
@@ -352,7 +500,8 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     flexWrap: "wrap",
     gap: 4,
-    marginTop: 4,
+    marginTop: -6,
+    paddingHorizontal: 4,
   },
   reactionsRight: {
     justifyContent: "flex-end",
@@ -388,6 +537,16 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     marginBottom: 2,
   },
+  forwardedRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    marginBottom: 2,
+  },
+  forwardedText: {
+    fontSize: 11.5,
+    fontStyle: "italic",
+  },
   msgText: {
     fontSize: 15,
     lineHeight: 21,
@@ -401,6 +560,24 @@ const styles = StyleSheet.create({
     justifyContent: "flex-end",
     gap: 4,
     marginTop: 3,
+  },
+  mediaMetaOverlay: {
+    position: "absolute",
+    right: 16,
+    bottom: 14,
+    backgroundColor: "rgba(0,0,0,0.58)",
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 10,
+    marginTop: 0,
+  },
+  readMoreBtn: {
+    marginTop: 4,
+    alignSelf: "flex-start",
+  },
+  readMoreText: {
+    fontSize: 13,
+    fontWeight: "600",
   },
   timeText: {
     fontSize: 11,

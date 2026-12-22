@@ -1,0 +1,64 @@
+import { useEffect, useState } from "react";
+import * as Notifications from "expo-notifications";
+
+let totalUnread = 0;
+const unreadListeners = new Set();
+const bannerListeners = new Set();
+
+export function getTotalUnread() {
+  return totalUnread;
+}
+
+export function setTotalUnread(nextCount) {
+  const safe = Math.max(0, Math.floor(Number(nextCount || 0)));
+  if (safe === totalUnread) return;
+  totalUnread = safe;
+  for (const fn of unreadListeners) {
+    try {
+      fn(totalUnread);
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    Notifications.setBadgeCountAsync(totalUnread).catch(() => {});
+  } catch {
+    // ignore if unsupported
+  }
+}
+
+export function subscribe(fn) {
+  if (typeof fn !== "function") return () => {};
+  unreadListeners.add(fn);
+  return () => {
+    unreadListeners.delete(fn);
+  };
+}
+
+export function useUnreadTotal() {
+  const [count, setCount] = useState(totalUnread);
+  useEffect(() => {
+    setCount(totalUnread);
+    return subscribe(setCount);
+  }, []);
+  return count;
+}
+
+export function publishInAppBanner(payload) {
+  if (!payload) return;
+  for (const fn of bannerListeners) {
+    try {
+      fn(payload);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function subscribeInAppBanner(fn) {
+  if (typeof fn !== "function") return () => {};
+  bannerListeners.add(fn);
+  return () => {
+    bannerListeners.delete(fn);
+  };
+}

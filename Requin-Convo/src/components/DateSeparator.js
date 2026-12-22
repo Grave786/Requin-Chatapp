@@ -30,7 +30,12 @@ export default function DateSeparator({ date }) {
 
   return (
     <View style={styles.wrap}>
-      <View style={[styles.pill, { backgroundColor: theme.systemPill }]}>
+      <View
+        style={[
+          styles.pill,
+          { backgroundColor: theme.systemPill, borderColor: theme.border },
+        ]}
+      >
         <Text style={[styles.text, { color: theme.textSecondary }]}>
           {label}
         </Text>
@@ -45,9 +50,10 @@ const styles = StyleSheet.create({
     marginVertical: 10,
   },
   pill: {
-    paddingHorizontal: 12,
-    paddingVertical: 5,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
     borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   text: {
     fontSize: 11.5,

@@ -22,6 +22,13 @@ export function deleteCache(key) {
   store.delete(key);
 }
 
+export function invalidateConversationsCache(orgId, userId) {
+  const uid = userId ? String(userId).trim() : "";
+  if (!uid) return;
+  const oid = orgId ? String(orgId).trim() : "org";
+  store.delete(`chats:list:${oid}:${uid}`);
+}
+
 export function clearCache() {
   store.clear();
 }

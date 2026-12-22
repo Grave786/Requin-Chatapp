@@ -20,6 +20,7 @@ import { renderRichText, stripRichText } from "../../utilis/richText";
 import ReadableBytes from "../../utilis/ReadableBytes";
 import { Avatar, AudioPlayer, SkeletonBox, Spinner } from "../ui";
 import { CallMessageCard } from "./CallMessageCard";
+import { FeedbackMessage } from "../FeedbackMessage";
 
 const EmojiPicker = lazyWithRetry(() => import("emoji-picker-react"));
 const QUICK_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
@@ -149,13 +150,18 @@ function MessageRowInner({
     (!message?.messageType &&
       (text === "Voice Call" || text === "Video Call"));
 
+  const isFeedbackCard =
+    message?.messageType === "feedback" ||
+    Boolean(message?.feedback?.category);
+
   const isDeletedForEveryone = Boolean(
     message?.isDeletedForEveryone || message?.isDeleted
   );
 
   const hasVisibleText =
     String(text || "").replace(/[\s\u200B\u200C\u200D\uFEFF]/g, "").length > 0;
-  const shouldRender = isCallCard || isUrl || hasVisibleText || isDeletedForEveryone;
+  const shouldRender =
+    isCallCard || isFeedbackCard || isUrl || hasVisibleText || isDeletedForEveryone;
 
   const msgId = String(message?.id || message?.Id || message?._id || "");
   const isReactionOpen = Boolean(shouldRender && msgId && activePopoverId === msgId);
@@ -739,7 +745,9 @@ function MessageRowInner({
         </div>
       )}
       <div
-        className={`flex items-end gap-2 min-w-0 max-w-[80%] sm:max-w-[65%] ${
+        className={`flex items-end gap-2 min-w-0 ${
+          isFeedbackCard ? "max-w-[80%]" : "max-w-[80%] sm:max-w-[65%]"
+        } ${
           isSelf ? "flex-row-reverse" : "flex-row"
         }`}
       >
@@ -809,6 +817,20 @@ function MessageRowInner({
                 formattedTime={formattedTime}
                 ticksSlot={renderDmStatusTick()}
                 onCallAgain={onCallAgain}
+              />
+            ) : isFeedbackCard && !isDeletedForEveryone ? (
+              <FeedbackMessage
+                message={message}
+                senderName={senderName}
+                isSelf={isSelf}
+                isDm={isDm}
+                showHeader={showHeader}
+                formattedTime={formattedTime}
+                ticksSlot={renderDmStatusTick()}
+                quotedReply={quotedReply}
+                searchQuery={searchQuery}
+                isCurrentSearchMatch={isCurrentSearchMatch}
+                renderHighlightedText={renderHighlightedText}
               />
             ) : (
               <div

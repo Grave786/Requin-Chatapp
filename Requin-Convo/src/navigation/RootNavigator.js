@@ -15,6 +15,12 @@ import AdminUsersScreen from "../screens/admin/AdminUsersScreen";
 import AdminHistoryScreen from "../screens/admin/AdminHistoryScreen";
 import AdminConversationScreen from "../screens/admin/AdminConversationScreen";
 import MediaViewerScreen from "../screens/MediaViewerScreen";
+import CallScreen from "../screens/CallScreen";
+import GroupCallScreen from "../screens/GroupCallScreen";
+import ForwardScreen from "../screens/ForwardScreen";
+import NewGroupScreen from "../screens/NewGroupScreen";
+import NewChannelScreen from "../screens/NewChannelScreen";
+import NotificationSettingsScreen from "../screens/NotificationSettingsScreen";
 
 const Stack = createNativeStackNavigator();
 
@@ -49,6 +55,7 @@ function AppStack({ isSuperAdmin }) {
           headerShown: false,
           gestureEnabled: true,
           animation: "slide_from_right",
+          animationDuration: 200,
           contentStyle: { backgroundColor: theme.chatBg },
         }}
       />
@@ -95,6 +102,60 @@ function AppStack({ isSuperAdmin }) {
           headerShown: false,
           gestureEnabled: true,
           animation: "fade",
+        }}
+      />
+      <Stack.Screen
+        name="Call"
+        component={CallScreen}
+        options={{
+          headerShown: false,
+          gestureEnabled: false,
+          animation: "fade",
+        }}
+      />
+      <Stack.Screen
+        name="GroupCall"
+        component={GroupCallScreen}
+        options={{
+          headerShown: false,
+          gestureEnabled: false,
+          animation: "fade",
+        }}
+      />
+      <Stack.Screen
+        name="Forward"
+        component={ForwardScreen}
+        options={{
+          headerShown: false,
+          gestureEnabled: true,
+          animation: "slide_from_bottom",
+        }}
+      />
+      <Stack.Screen
+        name="NewGroup"
+        component={NewGroupScreen}
+        options={{
+          headerShown: false,
+          gestureEnabled: true,
+          animation: "slide_from_bottom",
+        }}
+      />
+      <Stack.Screen
+        name="NewChannel"
+        component={NewChannelScreen}
+        options={{
+          headerShown: false,
+          gestureEnabled: true,
+          animation: "slide_from_bottom",
+        }}
+      />
+      <Stack.Screen
+        name="NotificationSettings"
+        component={NotificationSettingsScreen}
+        options={{
+          headerShown: false,
+          gestureEnabled: true,
+          animation: "slide_from_right",
         }}
       />
       {isSuperAdmin ? (

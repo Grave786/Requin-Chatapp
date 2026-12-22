@@ -1,0 +1,194 @@
+import Peer from "peerjs";
+import { getPeerConfig } from "../config/env";
+import { fetchIceServers } from "../api/calls";
+
+let peerInstance = null;
+let peerStatus = "idle"; // "idle" | "connecting" | "open" | "disconnected" | "id-taken" | "error"
+let shouldReconnect = false;
+let reconnectAttempt = 0;
+let reconnectTimer = null;
+let createEpoch = 0;
+
+const incomingCallListeners = new Set();
+const openWaiters = new Set();
+
+function resolveOpenWaiters(ok, err) {
+  for (const waiter of Array.from(openWaiters)) {
+    openWaiters.delete(waiter);
+    if (ok) waiter.resolve(peerInstance);
+    else waiter.reject(err || new Error("Peer failed to open"));
+  }
+}
+
+export function getPeer() {
+  return peerInstance;
+}
+
+export function getPeerStatus() {
+  return peerStatus;
+}
+
+export function onIncomingMediaCall(handler) {
+  if (typeof handler !== "function") return () => {};
+  incomingCallListeners.add(handler);
+  return () => {
+    incomingCallListeners.delete(handler);
+  };
+}
+
+export function destroyPeer() {
+  createEpoch += 1;
+  shouldReconnect = false;
+  reconnectAttempt = 0;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  resolveOpenWaiters(false, new Error("Peer destroyed"));
+  if (peerInstance) {
+    try {
+      peerInstance.destroy();
+    } catch {
+      // ignore
+    }
+    peerInstance = null;
+  }
+  peerStatus = "idle";
+}
+
+export function ensurePeerOpen(timeoutMs = 8000) {
+  if (peerInstance && peerStatus === "open" && !peerInstance.destroyed) {
+    return Promise.resolve(peerInstance);
+  }
+  if (peerStatus === "id-taken") {
+    return Promise.reject(new Error("unavailable-id"));
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      openWaiters.delete(waiter);
+      reject(new Error("Peer open timeout"));
+    }, timeoutMs);
+
+    const waiter = {
+      resolve: (p) => {
+        clearTimeout(timer);
+        resolve(p);
+      },
+      reject: (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    };
+    openWaiters.add(waiter);
+  });
+}
+
+export async function createPeer(userId, { onStatusChange } = {}) {
+  const uid = String(userId || "").trim();
+  if (!uid) return null;
+
+  destroyPeer();
+  const epoch = createEpoch;
+  shouldReconnect = true;
+  peerStatus = "connecting";
+
+  const iceServers = await fetchIceServers();
+  if (epoch !== createEpoch || !shouldReconnect) {
+    return null;
+  }
+
+  const { host, port, path, secure } = getPeerConfig();
+  if (!host) {
+    peerStatus = "error";
+    onStatusChange?.("error", "missing-host");
+    return null;
+  }
+
+  const peer = new Peer(`rq-${uid}`, {
+    host,
+    port,
+    path,
+    secure,
+    config: { iceServers },
+    debug: 0,
+  });
+  peerInstance = peer;
+
+  const scheduleReconnect = () => {
+    if (!shouldReconnect || epoch !== createEpoch || reconnectTimer) return;
+    if (peerStatus === "id-taken") return;
+    const delay = Math.min(1000 * Math.pow(2, reconnectAttempt), 15000);
+    reconnectAttempt += 1;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (!shouldReconnect || epoch !== createEpoch || !peerInstance) return;
+      if (peerStatus === "id-taken") return;
+      try {
+        if (!peerInstance.destroyed) {
+          peerInstance.reconnect();
+        }
+      } catch {
+        // ignore
+      }
+    }, delay);
+  };
+
+  peer.on("open", () => {
+    if (epoch !== createEpoch) return;
+    reconnectAttempt = 0;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    peerStatus = "open";
+    onStatusChange?.("open");
+    resolveOpenWaiters(true);
+  });
+
+  peer.on("call", (mediaCall) => {
+    if (epoch !== createEpoch) return;
+    for (const listener of Array.from(incomingCallListeners)) {
+      try {
+        listener(mediaCall);
+      } catch {
+        // ignore listener errors
+      }
+    }
+  });
+
+  peer.on("disconnected", () => {
+    if (epoch !== createEpoch) return;
+    if (peerStatus !== "id-taken") {
+      peerStatus = "disconnected";
+      onStatusChange?.("disconnected");
+      scheduleReconnect();
+    }
+  });
+
+  peer.on("error", (err) => {
+    if (epoch !== createEpoch) return;
+    const errType = String(err?.type || "unknown");
+    if (errType === "unavailable-id") {
+      shouldReconnect = false;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      peerStatus = "id-taken";
+      onStatusChange?.("id-taken", errType);
+      resolveOpenWaiters(false, err);
+      return;
+    }
+    if (errType === "peer-unavailable") {
+      onStatusChange?.("error", errType);
+      return;
+    }
+    peerStatus = "error";
+    onStatusChange?.("error", errType);
+    if (peer.destroyed && shouldReconnect) {
+      scheduleReconnect();
+    }
+  });
+
+  return peer;
+}

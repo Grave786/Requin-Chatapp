@@ -1,7 +1,82 @@
 const webPush = require("web-push");
+const admin = require("firebase-admin");
 const Notification = require("../models/notificationModel");
 const PushSubscription = require("../models/pushSubscriptionModel");
+const DeviceToken = require("../models/DeviceTokenModel");
 const { findHrmsUsersByIds } = require("./hrmsIdentityResolver");
+
+let fcmMessaging = null;
+let fcmInitAttempted = false;
+
+function getFcmMessaging() {
+  if (fcmInitAttempted) return fcmMessaging;
+  fcmInitAttempted = true;
+  const rawB64 = String(process.env.FIREBASE_SERVICE_ACCOUNT_BASE64 || "").trim();
+  if (!rawB64) {
+    console.warn("[fcm] FIREBASE_SERVICE_ACCOUNT_BASE64 not set; mobile push disabled");
+    return null;
+  }
+  try {
+    const jsonStr = Buffer.from(rawB64, "base64").toString("utf8");
+    const serviceAccount = JSON.parse(jsonStr);
+    if (!admin.apps.length) {
+      admin.initializeApp({
+        credential: admin.credential.cert(serviceAccount),
+      });
+    }
+    fcmMessaging = admin.messaging();
+  } catch {
+    console.warn("[fcm] Invalid FIREBASE_SERVICE_ACCOUNT_BASE64; mobile push disabled");
+    fcmMessaging = null;
+  }
+  return fcmMessaging;
+}
+
+const deviceForegroundMap = new Map(); // deviceId -> { userId, foreground, socketId }
+
+function setDeviceForeground(deviceId, userId, socketId, foreground) {
+  const did = String(deviceId || "").trim();
+  const uid = String(userId || "").trim();
+  if (!did || !uid) return;
+  deviceForegroundMap.set(did, {
+    userId: uid,
+    foreground: Boolean(foreground),
+    socketId: String(socketId || ""),
+  });
+}
+
+function clearSocketForeground(socketId) {
+  const sid = String(socketId || "");
+  if (!sid) return;
+  for (const [did, entry] of deviceForegroundMap.entries()) {
+    if (entry.socketId === sid) {
+      deviceForegroundMap.set(did, { ...entry, foreground: false });
+    }
+  }
+}
+
+function isDeviceForeground(deviceId) {
+  const entry = deviceForegroundMap.get(String(deviceId || "").trim());
+  return Boolean(entry?.foreground);
+}
+
+function hasUserForegroundDevice(userId) {
+  const uid = String(userId || "").trim();
+  if (!uid) return false;
+  for (const entry of deviceForegroundMap.values()) {
+    if (entry.userId === uid && entry.foreground) return true;
+  }
+  return false;
+}
+
+function stripRichMarkers(text) {
+  return String(text || "")
+    .replace(/\+\+([^+\n]+)\+\+/g, "$1")
+    .replace(/\*([^*\n]+)\*/g, "$1")
+    .replace(/_([^_\n]+)_/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
 let ioRef = null;
 let onlineUsersRef = null;
@@ -38,6 +113,10 @@ function buildNotificationPreview({ text = "", messageDetails = null, type = "dm
   }
   if (type === "video_call" || type === "group_video_call") {
     return "Incoming video call";
+  }
+  if (type === "feedback") {
+    const clean = String(text || "").trim();
+    return clean ? `Feedback: ${clean.slice(0, 40)}` : "Feedback";
   }
 
   const raw = String(text || "").trim();
@@ -97,6 +176,250 @@ async function sendWebPushToUsers(recipientIds, payloadObj) {
     );
   } catch (err) {
     console.error("Web Push dispatch error:", err.message);
+  }
+}
+
+async function sendFcmMulticast({ tokens = [], notification, data = {}, android }) {
+  const messaging = getFcmMessaging();
+  if (!messaging || !Array.isArray(tokens) || tokens.length === 0) return { sent: 0 };
+
+  const stringData = {};
+  for (const [k, v] of Object.entries(data || {})) {
+    if (v !== undefined && v !== null) {
+      stringData[k] = String(v);
+    }
+  }
+
+  try {
+    const resp = await messaging.sendEachForMulticast({
+      tokens,
+      ...(notification ? { notification } : {}),
+      data: stringData,
+      ...(android ? { android } : {}),
+    });
+
+    const invalidTokens = [];
+    resp.responses.forEach((r, idx) => {
+      if (!r.success) {
+        const code = r.error?.code || "";
+        if (
+          code === "messaging/registration-token-not-registered" ||
+          code === "messaging/invalid-registration-token"
+        ) {
+          invalidTokens.push(tokens[idx]);
+        }
+      }
+    });
+
+    if (invalidTokens.length > 0) {
+      await DeviceToken.deleteMany({ token: { $in: invalidTokens } }).catch(() => {});
+    }
+    return { sent: resp.successCount || 0 };
+  } catch {
+    return { sent: 0 };
+  }
+}
+
+async function sendFcmMessageNotifications({
+  createdDocs = [],
+  type,
+  conversationId,
+  senderId,
+  title,
+}) {
+  const messaging = getFcmMessaging();
+  if (!messaging || !Array.isArray(createdDocs) || createdDocs.length === 0) return;
+
+  try {
+    const recipientIds = createdDocs.map((d) => String(d.recipientId));
+    const deviceDocs = await DeviceToken.find({
+      userId: { $in: recipientIds },
+      "prefs.messages": { $ne: false },
+    })
+      .select("userId token deviceId prefs")
+      .lean();
+
+    if (!deviceDocs.length) return;
+
+    const previewTokens = [];
+    const hiddenTokens = [];
+    for (const dt of deviceDocs) {
+      if (isDeviceForeground(dt.deviceId)) continue;
+      if (dt.prefs?.showPreview === false) hiddenTokens.push(dt.token);
+      else previewTokens.push(dt.token);
+    }
+
+    const sample = createdDocs[0];
+    const cleanBody = stripRichMarkers(sample.preview);
+    const body =
+      cleanBody.length > 120 ? `${cleanBody.slice(0, 117)}...` : cleanBody || "New message";
+
+    const dataPayload = {
+      type: "message",
+      conversationId: String(conversationId),
+      conversationType: String(type),
+      messageId: sample.messageId ? String(sample.messageId) : "",
+      senderId: String(senderId),
+    };
+    const androidCfg = {
+      priority: "high",
+      notification: {
+        channelId: "messages",
+        tag: String(conversationId),
+      },
+    };
+
+    const tasks = [];
+    if (previewTokens.length > 0) {
+      tasks.push(
+        sendFcmMulticast({
+          tokens: previewTokens,
+          notification: { title, body },
+          data: dataPayload,
+          android: androidCfg,
+        })
+      );
+    }
+    if (hiddenTokens.length > 0) {
+      tasks.push(
+        sendFcmMulticast({
+          tokens: hiddenTokens,
+          notification: { title, body: "New message" },
+          data: dataPayload,
+          android: androidCfg,
+        })
+      );
+    }
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks);
+    }
+  } catch {
+    // fire-and-forget
+  }
+}
+
+async function hasUserCallTokens(calleeId) {
+  const uid = String(calleeId || "").trim();
+  if (!uid || !getFcmMessaging()) return false;
+  try {
+    const count = await DeviceToken.countDocuments({
+      userId: uid,
+      "prefs.calls": { $ne: false },
+    });
+    return count > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function sendFcmCallInvite({
+  calleeId,
+  callType = "voice",
+  callerName = "Someone",
+  callerId = "",
+  callMessageId = "",
+  conversationId = "",
+}) {
+  const uid = String(calleeId || "").trim();
+  if (!uid) return false;
+  try {
+    const docs = await DeviceToken.find({
+      userId: uid,
+      "prefs.calls": { $ne: false },
+    })
+      .select("token")
+      .lean();
+    if (!docs.length) return false;
+
+    const tokens = docs.map((d) => d.token).filter(Boolean);
+    const res = await sendFcmMulticast({
+      tokens,
+      notification: {
+        title: String(callerName || "Incoming call"),
+        body: callType === "video" ? "Incoming video call" : "Incoming voice call",
+      },
+      data: {
+        type: "call",
+        callType: String(callType),
+        callerId: String(callerId || ""),
+        callMessageId: String(callMessageId || ""),
+        conversationId: String(conversationId || callerId || ""),
+      },
+      android: {
+        priority: "high",
+        ttl: 30000,
+        notification: {
+          channelId: "calls",
+        },
+      },
+    });
+    return res.sent > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function sendFcmCallCancelled({ calleeId, callerId = "" }) {
+  const uid = String(calleeId || "").trim();
+  if (!uid) return;
+  try {
+    const docs = await DeviceToken.find({
+      userId: uid,
+      "prefs.calls": { $ne: false },
+    })
+      .select("token")
+      .lean();
+    if (!docs.length) return;
+    await sendFcmMulticast({
+      tokens: docs.map((d) => d.token).filter(Boolean),
+      data: {
+        type: "call-cancelled",
+        callerId: String(callerId || ""),
+      },
+      android: {
+        priority: "high",
+      },
+    });
+  } catch {
+    // ignore
+  }
+}
+
+async function sendFcmMissedCall({
+  calleeId,
+  callType = "voice",
+  callerName = "Someone",
+  conversationId = "",
+}) {
+  const uid = String(calleeId || "").trim();
+  if (!uid || hasUserForegroundDevice(uid)) return;
+  try {
+    const docs = await DeviceToken.find({
+      userId: uid,
+      "prefs.messages": { $ne: false },
+    })
+      .select("token")
+      .lean();
+    if (!docs.length) return;
+    await sendFcmMulticast({
+      tokens: docs.map((d) => d.token).filter(Boolean),
+      notification: {
+        title: String(callerName || "Missed call"),
+        body: callType === "video" ? "Missed video call" : "Missed voice call",
+      },
+      data: {
+        type: "message",
+        conversationId: String(conversationId || ""),
+      },
+      android: {
+        priority: "high",
+        notification: {
+          channelId: "messages",
+        },
+      },
+    });
+  } catch {
+    // ignore
   }
 }
 
@@ -187,7 +510,7 @@ async function createAndDispatchNotifications({
       }
     }
 
-    // Dispatch Web Push in the background (never blocks caller)
+    // Dispatch Web Push & FCM in the background (never blocks caller)
     const first = createdDocs[0];
     const title =
       type === "group" || type === "group_voice_call" || type === "group_video_call"
@@ -200,8 +523,8 @@ async function createAndDispatchNotifications({
       ? `${type}:${String(conversationId)}:${String(messageId)}`
       : String(first._id);
 
-    await Promise.allSettled(
-      createdDocs.map((notifDoc) => {
+    await Promise.allSettled([
+      ...createdDocs.map((notifDoc) => {
         const params = new URLSearchParams({
           notifType: String(type),
           notifConv: String(conversationId),
@@ -227,8 +550,15 @@ async function createAndDispatchNotifications({
             url: `/?${params.toString()}`,
           },
         });
-      })
-    ).catch(() => {});
+      }),
+      sendFcmMessageNotifications({
+        createdDocs,
+        type,
+        conversationId,
+        senderId,
+        title,
+      }),
+    ]).catch(() => {});
 
     return createdDocs;
   } catch (err) {
@@ -243,4 +573,10 @@ module.exports = {
   getVapidPublicKey,
   buildNotificationPreview,
   createAndDispatchNotifications,
+  setDeviceForeground,
+  clearSocketForeground,
+  hasUserCallTokens,
+  sendFcmCallInvite,
+  sendFcmCallCancelled,
+  sendFcmMissedCall,
 };

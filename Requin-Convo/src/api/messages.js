@@ -1,5 +1,6 @@
 import apiClient from "./client";
 import { toId } from "../utils/format";
+import { getCached, setCached } from "../utils/messageCache";
 
 export const MESSAGE_PAGE_SIZE = 30;
 
@@ -106,6 +107,38 @@ export async function fetchMessages({
     nextCursor: res.data?.nextCursor || (items[0] ? toId(items[0]?.Id || items[0]) : null),
     newerCursor: res.data?.newerCursor || null,
   };
+}
+
+export async function prefetchConversationMessages({
+  type = "dm",
+  conversationId,
+  userId,
+  username,
+  peerUsername,
+  signal,
+} = {}) {
+  const uid = toId(userId);
+  const cid = toId(conversationId);
+  if (!uid || !cid) return null;
+  if (getCached(uid, cid)) return null;
+
+  const res = await fetchMessages({
+    type,
+    conversationId: cid,
+    userId: uid,
+    username,
+    peerUsername,
+    limit: MESSAGE_PAGE_SIZE,
+    signal,
+  });
+
+  if (signal?.aborted) return null;
+  const newestFirst = [...(res.items || [])].reverse();
+  return setCached(uid, cid, {
+    messages: newestFirst,
+    cursor: res.nextCursor,
+    hasMore: res.hasMore,
+  });
 }
 
 export async function sendMessage({

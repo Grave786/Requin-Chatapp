@@ -22,6 +22,7 @@ import { getSocket } from "../socket/socket";
 import { formatChatTime, formatMessagePreview, toId } from "../utils/format";
 import ScreenHeader from "../components/ScreenHeader";
 import Avatar from "../components/Avatar";
+import RichText from "../components/RichText";
 import { SkeletonMessageList } from "../components/Skeleton";
 
 function getMsgId(m) {
@@ -241,18 +242,16 @@ export default function ThreadScreen({ route, navigation }) {
                       </Text>
                     </View>
                   </View>
-                  <Text
-                    style={[
-                      styles.parentText,
-                      {
-                        color: parent?.isDeleted
-                          ? theme.textSecondary
-                          : theme.text,
-                      },
-                    ]}
-                  >
-                    {parentContent}
-                  </Text>
+                  {parent?.isDeleted ? (
+                    <Text style={[styles.parentText, { color: theme.textSecondary }]}>
+                      {parentContent}
+                    </Text>
+                  ) : (
+                    <RichText
+                      text={parentContent}
+                      style={[styles.parentText, { color: theme.text }]}
+                    />
+                  )}
                   <Text style={[styles.repliesDivider, { color: theme.primary }]}>
                     {replies.length} {replies.length === 1 ? "reply" : "replies"}
                   </Text>
@@ -305,18 +304,21 @@ export default function ThreadScreen({ route, navigation }) {
                         {senderName}
                       </Text>
                     ) : null}
-                    <Text
-                      style={[
-                        styles.replyText,
-                        {
-                          color: item?.isDeleted
-                            ? theme.textSecondary
-                            : theme.text,
-                        },
-                      ]}
-                    >
-                      {body}
-                    </Text>
+                    {item?.isDeleted ? (
+                      <Text
+                        style={[
+                          styles.replyText,
+                          { color: theme.textSecondary },
+                        ]}
+                      >
+                        {body}
+                      </Text>
+                    ) : (
+                      <RichText
+                        text={body}
+                        style={[styles.replyText, { color: theme.text }]}
+                      />
+                    )}
                     <Text style={[styles.replyTime, { color: theme.textSecondary }]}>
                       {formatChatTime(item?.date)}
                     </Text>

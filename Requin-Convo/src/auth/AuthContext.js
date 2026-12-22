@@ -14,6 +14,7 @@ import apiClient, {
   setInMemoryToken,
 } from "../api/client";
 import { useAlert } from "../components/AppAlert";
+import { clearMessageCache } from "../utils/messageCache";
 import {
   deleteRememberedLogin,
   deleteStoredUserId,
@@ -34,6 +35,7 @@ import {
   disconnectSocket,
   ensureSocketConnected,
 } from "../socket/socket";
+import { unregisterDevice } from "../notifications/pushClient";
 
 const AuthContext = createContext({
   user: null,
@@ -80,6 +82,7 @@ export function AuthProvider({ children }) {
       retryTimerRef.current = null;
     }
     disconnectSocket();
+    clearMessageCache();
     setInMemoryToken(null);
     await Promise.all([
       deleteToken(),
@@ -107,6 +110,7 @@ export function AuthProvider({ children }) {
     const uid = user?._id;
     const rememberPref = await getRememberPref();
     try {
+      await unregisterDevice().catch(() => {});
       if (uid) {
         await apiClient.get(`/api/auth/logoutRoute/${uid}`).catch(() => {});
       }

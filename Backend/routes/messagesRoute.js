@@ -1,4 +1,4 @@
-const {addMessage, getallMessage, getRecentChats, markMessagesDelivered, markMessagesRead, finalizeCallMessage, getMsgHistory, getAdminConversations, getAdminConversationMessages, toggleMessageReaction, downloadMessageFile, deleteMessage, bulkDeleteMessages, searchConversationMessages, getUploadFile, getUploadFileUrl,startCall,startVideoCall, getaudioUrl, sendMessageToGroup, getGroupMessages, getUploadFileForGroup, getAudioUrlForGroup, startGroupCall, startGroupVideoCall, sendMessageToChannel, getChannelMessages, getUploadFileForChannel, getAudioForChannel } = require("../controllers/messagesController");
+const {addMessage, getallMessage, getRecentChats, markMessagesDelivered, markMessagesRead, finalizeCallMessage, getMsgHistory, getAdminConversations, getAdminConversationMessages, toggleMessageReaction, downloadMessageFile, deleteMessage, bulkDeleteMessages, searchConversationMessages, sendFeedbackMessage, getUploadFile, getUploadFileUrl,startCall,startVideoCall, getaudioUrl, sendMessageToGroup, getGroupMessages, getUploadFileForGroup, getAudioUrlForGroup, startGroupCall, startGroupVideoCall, sendMessageToChannel, getChannelMessages, getUploadFileForChannel, getAudioForChannel } = require("../controllers/messagesController");
 const { getThreadReplies, createThreadReply, updateThreadReply, deleteThreadReply, listUserThreads } = require("../controllers/threadController");
 const { verifyToken, requireSuperAdmin, requirePermission } = require("../middleware/authMiddleware");
 const { uploadRateLimiter } = require("../middleware/rateLimitMiddleware");
@@ -24,6 +24,7 @@ router.put("/threads/reply/:replyId", requirePermission("chat:send"), updateThre
 router.delete("/threads/reply/:replyId", requirePermission("chat:send"), deleteThreadReply);
   
 router.post("/addmsg", requirePermission("chat:send"), addMessage);
+router.post("/feedback", requirePermission("chat:send"), uploadRateLimiter, sendFeedbackMessage);
 router.post("/getmsg", requirePermission("chat:read"), getallMessage);
 router.get("/getallmsgHistory", requirePermission("chat:file", "chat:read"), getMsgHistory);
 router.get("/admin/conversations", requireSuperAdmin, getAdminConversations);

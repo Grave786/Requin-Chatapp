@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from "react";
 import { Image, StyleSheet, Text, View } from "react-native";
+import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../theme/theme";
 import { getInitials } from "../utils/format";
+import { getTypeIcon } from "../utils/icons";
 
 const SIZE_MAP = {
   sm: 32,
@@ -10,7 +12,13 @@ const SIZE_MAP = {
   xl: 92,
 };
 
-export default function Avatar({ src, name = "", size = "md", iconText = "" }) {
+export default function Avatar({
+  src,
+  name = "",
+  size = "md",
+  type = "dm",
+  iconText = "",
+}) {
   const { theme } = useTheme();
   const [failed, setFailed] = useState(false);
 
@@ -30,6 +38,9 @@ export default function Avatar({ src, name = "", size = "md", iconText = "" }) {
 
   const showImg = Boolean(normalizedSrc) && !failed;
   const fontSize = Math.max(12, Math.round(pxSize * 0.36));
+  const iconSize = Math.max(16, Math.round(pxSize * 0.5));
+  const isGroupOrChannel = type === "group" || type === "channel";
+  const customTypeIcon = isGroupOrChannel ? getTypeIcon(type) : null;
 
   return (
     <View
@@ -49,6 +60,18 @@ export default function Avatar({ src, name = "", size = "md", iconText = "" }) {
           source={{ uri: normalizedSrc }}
           onError={() => setFailed(true)}
           style={{ width: pxSize, height: pxSize, borderRadius: pxSize / 2 }}
+        />
+      ) : customTypeIcon ? (
+        <Image
+          source={customTypeIcon}
+          style={{ width: iconSize, height: iconSize }}
+          resizeMode="contain"
+        />
+      ) : isGroupOrChannel ? (
+        <Ionicons
+          name={type === "channel" ? "megaphone-outline" : "people-outline"}
+          size={iconSize}
+          color={theme.primary}
         />
       ) : (
         <Text style={[styles.initials, { color: theme.primary, fontSize }]}>

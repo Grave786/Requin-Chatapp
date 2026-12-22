@@ -337,13 +337,7 @@ export default function ProfileScreen({ navigation }) {
             iconBg="#D97706"
             title="Notifications"
             showChevron
-            onPress={() =>
-              showAlert({
-                type: "info",
-                title: "Notifications",
-                message: "Mobile notification settings are coming soon.",
-              })
-            }
+            onPress={() => navigation?.navigate("NotificationSettings")}
             isLast
           />
         </SettingsSection>

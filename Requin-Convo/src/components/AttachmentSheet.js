@@ -1,5 +1,12 @@
-import React from "react";
-import { Modal, Pressable, StyleSheet, Text, View } from "react-native";
+import React, { useEffect, useRef } from "react";
+import {
+  Animated,
+  Modal,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as ImagePicker from "expo-image-picker";
 import * as DocumentPicker from "expo-document-picker";
@@ -30,6 +37,19 @@ export default function AttachmentSheet({
   const insets = useSafeAreaInsets();
   const { theme } = useTheme();
   const { showAlert } = useAlert();
+  const slideAnim = useRef(new Animated.Value(260)).current;
+
+  useEffect(() => {
+    if (visible) {
+      slideAnim.setValue(260);
+      Animated.spring(slideAnim, {
+        toValue: 0,
+        damping: 22,
+        stiffness: 220,
+        useNativeDriver: true,
+      }).start();
+    }
+  }, [visible, slideAnim]);
 
   const handlePickGallery = async () => {
     onClose?.();
@@ -134,43 +154,55 @@ export default function AttachmentSheet({
       visible={visible}
       transparent
       animationType="fade"
+      statusBarTranslucent
       onRequestClose={onClose}
     >
       <Pressable
         style={[styles.backdrop, { backgroundColor: theme.overlay }]}
         onPress={onClose}
       >
-        <Pressable
-          onPress={() => {}}
-          style={[
-            styles.sheet,
-            {
-              backgroundColor: theme.surface,
-              borderColor: theme.border,
-              paddingBottom: Math.max(insets.bottom, 16) + 12,
-            },
-          ]}
+        <Animated.View
+          style={{ transform: [{ translateY: slideAnim }] }}
         >
-          <View style={styles.grid}>
-            {options.map((opt) => (
-              <Pressable
-                key={opt.key}
-                onPress={opt.onPress}
-                style={({ pressed }) => [
-                  styles.item,
-                  pressed ? { opacity: 0.75 } : null,
-                ]}
-              >
-                <View style={[styles.circle, { backgroundColor: opt.bg }]}>
-                  <Ionicons name={opt.icon} size={26} color="#FFFFFF" />
-                </View>
-                <Text style={[styles.label, { color: theme.text }]}>
-                  {opt.label}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-        </Pressable>
+          <Pressable
+            onPress={() => {}}
+            style={[
+              styles.sheet,
+              {
+                backgroundColor: theme.surface,
+                borderColor: theme.border,
+                paddingBottom: Math.max(insets.bottom, 16) + 12,
+              },
+            ]}
+          >
+            <View
+              style={[
+                styles.dragHandle,
+                { backgroundColor: theme.border },
+              ]}
+            />
+
+            <View style={styles.grid}>
+              {options.map((opt) => (
+                <Pressable
+                  key={opt.key}
+                  onPress={opt.onPress}
+                  style={({ pressed }) => [
+                    styles.item,
+                    pressed ? { opacity: 0.78 } : null,
+                  ]}
+                >
+                  <View style={[styles.circle, { backgroundColor: opt.bg }]}>
+                    <Ionicons name={opt.icon} size={26} color="#FFFFFF" />
+                  </View>
+                  <Text style={[styles.label, { color: theme.text }]}>
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          </Pressable>
+        </Animated.View>
       </Pressable>
     </Modal>
   );
@@ -182,11 +214,18 @@ const styles = StyleSheet.create({
     justifyContent: "flex-end",
   },
   sheet: {
-    borderTopLeftRadius: 20,
-    borderTopRightRadius: 20,
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
     borderTopWidth: StyleSheet.hairlineWidth,
-    paddingTop: 22,
+    paddingTop: 10,
     paddingHorizontal: 20,
+  },
+  dragHandle: {
+    width: 36,
+    height: 4,
+    borderRadius: 2,
+    alignSelf: "center",
+    marginBottom: 18,
   },
   grid: {
     flexDirection: "row",
@@ -194,6 +233,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   item: {
+    flex: 1,
     alignItems: "center",
     gap: 8,
   },

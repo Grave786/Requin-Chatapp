@@ -2,6 +2,7 @@ import React, { useMemo } from "react";
 import { View } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import {
+  createNavigationContainerRef,
   DarkTheme,
   DefaultTheme,
   NavigationContainer,
@@ -10,10 +11,19 @@ import { SafeAreaProvider } from "react-native-safe-area-context";
 import { ThemeProvider, useTheme } from "./src/theme/theme";
 import { AlertProvider } from "./src/components/AppAlert";
 import { AuthProvider } from "./src/auth/AuthContext";
+import { CallProvider, useCall } from "./src/calls/CallContext";
+import { useGroupCall } from "./src/calls/GroupCallContext";
+import CallBanner from "./src/components/CallBanner";
+import InAppBanner from "./src/components/InAppBanner";
+import NotificationBootstrap from "./src/notifications/NotificationBootstrap";
 import RootNavigator from "./src/navigation/RootNavigator";
+
+export const navigationRef = createNavigationContainerRef();
 
 function AppShell() {
   const { theme } = useTheme();
+  const { callState, callBannerVisible, returnToCall } = useCall();
+  const { groupCall, groupBannerVisible, returnToGroupCall } = useGroupCall();
 
   const navTheme = useMemo(() => {
     const base = theme.mode === "dark" ? DarkTheme : DefaultTheme;
@@ -34,7 +44,24 @@ function AppShell() {
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.background }}>
-      <NavigationContainer theme={navTheme}>
+      <NotificationBootstrap navigationRef={navigationRef} />
+      <InAppBanner
+        navigationRef={navigationRef}
+        callActive={callState.state !== "idle" || groupCall.status !== "idle"}
+      />
+      <CallBanner
+        visible={callBannerVisible || groupBannerVisible}
+        callType={groupBannerVisible ? groupCall.type : callState.type}
+        peerName={callState.peerUser?.name || "Call"}
+        state={groupBannerVisible ? groupCall.status : callState.state}
+        durationSec={
+          groupBannerVisible ? groupCall.durationSec : callState.durationSec
+        }
+        isGroup={groupBannerVisible}
+        participantCount={groupCall.participants?.size || 0}
+        onPress={groupBannerVisible ? returnToGroupCall : returnToCall}
+      />
+      <NavigationContainer ref={navigationRef} theme={navTheme}>
         <StatusBar
           style={theme.statusBarStyle}
           translucent
@@ -52,7 +79,9 @@ export default function App() {
       <ThemeProvider>
         <AlertProvider>
           <AuthProvider>
-            <AppShell />
+            <CallProvider navigationRef={navigationRef}>
+              <AppShell />
+            </CallProvider>
           </AuthProvider>
         </AlertProvider>
       </ThemeProvider>

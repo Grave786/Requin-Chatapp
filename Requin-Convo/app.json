@@ -8,7 +8,8 @@
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bitcode": false
     },
     "android": {
       "adaptiveIcon": {
@@ -16,7 +17,26 @@
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
-      }
+      },
+      "permissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.CAMERA",
+        "android.permission.INTERNET",
+        "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.WAKE_LOCK",
+        "android.permission.BLUETOOTH",
+        "android.permission.BLUETOOTH_CONNECT",
+        "android.permission.VIBRATE",
+        "android.permission.USE_FULL_SCREEN_INTENT",
+        "android.permission.POST_NOTIFICATIONS"
+      ],
+      "googleServicesFile": "./google-services.json",
+      "package": "com.gaurav_kt_09.requinchat",
+      "versionCode": 1
     },
     "web": {
       "favicon": "./assets/favicon.png"
@@ -26,7 +46,27 @@
       "expo-status-bar",
       "expo-audio",
       "expo-video",
-      "expo-sharing"
-    ]
+      "expo-sharing",
+      "expo-dev-client",
+      [
+        "expo-notifications",
+        {
+          "color": "#00A884",
+          "sounds": ["./assets/sounds/ringtone.mp3"]
+        }
+      ],
+      [
+        "@config-plugins/react-native-webrtc",
+        {
+          "cameraPermission": "Requin Chat needs camera access for video calls",
+          "microphonePermission": "Requin Chat needs microphone access for calls and voice messages"
+        }
+      ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "e2dc8837-208b-4488-9f93-7269e09ca61e"
+      }
+    }
   }
 }

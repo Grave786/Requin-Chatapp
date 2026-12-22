@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  PanResponder,
   Pressable,
   StyleSheet,
   Text,
@@ -13,8 +14,11 @@ import {
 } from "expo-audio";
 import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../theme/theme";
+import Avatar from "./Avatar";
 
 const SPEEDS = [1, 1.5, 2];
+const BAR_COUNT = 32;
+const KNOB_SIZE = 10;
 let activePauseOther = null;
 
 function formatSecs(sec) {
@@ -25,9 +29,29 @@ function formatSecs(sec) {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
+function generateWaveform(seedStr) {
+  const str = String(seedStr || "voice-msg");
+  let hash = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const bars = [];
+  for (let i = 0; i < BAR_COUNT; i++) {
+    hash ^= i + 1;
+    hash = Math.imul(hash, 16777619);
+    const norm = ((hash >>> 0) % 1000) / 1000;
+    const h = Math.round(6 + norm * 18); // 6..24
+    bars.push(h);
+  }
+  return bars;
+}
+
 export default function VoiceMessage({
   message,
   isSelf = false,
+  senderName = "",
+  senderAvatar = "",
   selectionMode = false,
   onPressSelect,
   onCancelUpload,
@@ -42,18 +66,32 @@ export default function VoiceMessage({
     Math.min(100, Number(message?.uploadProgress || 0))
   );
   const fallbackDuration = Number(message?.messageDetails?.durationSec || 0);
+  const seedKey =
+    message?.id || message?.Id || message?._id || message?.tempId || uri;
+
+  const bars = useMemo(() => generateWaveform(seedKey), [seedKey]);
 
   const player = useAudioPlayer(uri ? { uri } : null);
   const status = useAudioPlayerStatus(player);
 
   const [speedIdx, setSpeedIdx] = useState(0);
-  const [barWidth, setBarWidth] = useState(140);
+  const [waveWidth, setWaveWidth] = useState(140);
   const [loadError, setLoadError] = useState(false);
+  const [unplayableFormat, setUnplayableFormat] = useState(false);
+  const [dragRatio, setDragRatio] = useState(null);
   const pauseSelfRef = useRef(null);
+  const waveWidthRef = useRef(140);
+  const durationRef = useRef(0);
+  const selectionModeRef = useRef(selectionMode);
 
   const isPlaying = Boolean(status?.playing);
+  const isBuffering = Boolean(status?.isBuffering);
   const currentTime = Number(status?.currentTime || 0);
   const duration = Number(status?.duration || fallbackDuration || 0);
+
+  waveWidthRef.current = waveWidth;
+  durationRef.current = duration;
+  selectionModeRef.current = selectionMode;
 
   useEffect(() => {
     pauseSelfRef.current = () => {
@@ -78,6 +116,51 @@ export default function VoiceMessage({
     };
   }, [player]);
 
+  const seekByLocationX = async (locX) => {
+    const w = waveWidthRef.current;
+    const dur = durationRef.current;
+    if (!dur || w <= 0) return;
+    const ratio = Math.max(0, Math.min(1, locX / w));
+    try {
+      await player.seekTo(ratio * dur);
+    } catch {
+      // ignore
+    }
+  };
+
+  const panResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => !selectionModeRef.current && durationRef.current > 0,
+      onMoveShouldSetPanResponder: (_, gs) =>
+        !selectionModeRef.current &&
+        durationRef.current > 0 &&
+        Math.abs(gs.dx) > Math.abs(gs.dy),
+      onPanResponderGrant: (evt) => {
+        const w = waveWidthRef.current;
+        if (w <= 0) return;
+        const x = Math.max(0, Math.min(w, evt.nativeEvent.locationX || 0));
+        setDragRatio(x / w);
+      },
+      onPanResponderMove: (evt) => {
+        const w = waveWidthRef.current;
+        if (w <= 0) return;
+        const x = Math.max(0, Math.min(w, evt.nativeEvent.locationX || 0));
+        setDragRatio(x / w);
+      },
+      onPanResponderRelease: async (evt) => {
+        const x = Math.max(
+          0,
+          Math.min(waveWidthRef.current, evt.nativeEvent.locationX || 0)
+        );
+        setDragRatio(null);
+        await seekByLocationX(x);
+      },
+      onPanResponderTerminate: () => {
+        setDragRatio(null);
+      },
+    })
+  ).current;
+
   const handleTogglePlay = async () => {
     if (selectionMode) {
       onPressSelect?.(message);
@@ -89,12 +172,14 @@ export default function VoiceMessage({
       return;
     }
     if (!uri) {
+      setUnplayableFormat(true);
       setLoadError(true);
       return;
     }
 
     try {
       setLoadError(false);
+      setUnplayableFormat(false);
       if (isPlaying) {
         player.pause();
         return;
@@ -114,19 +199,12 @@ export default function VoiceMessage({
         await player.seekTo(0);
       }
       player.play();
-    } catch {
+    } catch (err) {
+      const msgStr = String(err?.message || "").toLowerCase();
+      if (msgStr.includes("format") || msgStr.includes("unsupported")) {
+        setUnplayableFormat(true);
+      }
       setLoadError(true);
-    }
-  };
-
-  const handleSeek = async (evt) => {
-    if (selectionMode || !duration || barWidth <= 0) return;
-    const x = Math.max(0, Math.min(barWidth, evt?.nativeEvent?.locationX || 0));
-    const target = (x / barWidth) * duration;
-    try {
-      await player.seekTo(target);
-    } catch {
-      // ignore
     }
   };
 
@@ -141,31 +219,57 @@ export default function VoiceMessage({
     }
   };
 
-  const ratio =
+  const liveRatio =
     duration > 0 ? Math.max(0, Math.min(1, currentTime / duration)) : 0;
-  const displaySecs = isPlaying
-    ? Math.max(0, duration - currentTime)
-    : duration;
+  const ratio = dragRatio !== null ? dragRatio : liveRatio;
+  const isMidWay =
+    duration > 0 && currentTime > 0.05 && currentTime < duration - 0.15;
+  const showSpeedChip = isPlaying || isMidWay;
+  const displaySecs =
+    isPlaying || isMidWay
+      ? Math.max(0, duration - currentTime)
+      : duration;
+
   const textColor = isSelf ? theme.bubbleOutText : theme.bubbleInText;
+  const playedColor = isSelf ? theme.tickSeen : theme.accent;
+  const playedBarCount = Math.round(ratio * BAR_COUNT);
+  const knobLeft = Math.max(
+    0,
+    Math.min(Math.max(0, waveWidth - KNOB_SIZE), ratio * waveWidth - KNOB_SIZE / 2)
+  );
 
   if (loadError) {
     return (
-      <View style={styles.errorRow}>
-        <Ionicons name="alert-circle-outline" size={18} color={theme.danger} />
-        <Text style={[styles.errorText, { color: theme.textSecondary }]}>
-          Cannot play this voice message
+      <Pressable onPress={handleTogglePlay} style={styles.errorRow}>
+        <Ionicons name="warning-outline" size={18} color={theme.danger} />
+        <Text style={[styles.errorText, { color: textColor }]}>
+          {unplayableFormat
+            ? "Cannot play this voice message"
+            : "Tap to retry"}
         </Text>
-        <Pressable onPress={handleTogglePlay} hitSlop={6}>
-          <Text style={[styles.retryLink, { color: theme.primary }]}>
-            Retry
-          </Text>
-        </Pressable>
-      </View>
+      </Pressable>
     );
   }
 
   return (
     <View style={styles.wrap}>
+      {!isSelf ? (
+        <View style={styles.avatarWrap}>
+          <Avatar src={senderAvatar} name={senderName || "User"} size="sm" />
+          <View
+            style={[
+              styles.micBadge,
+              {
+                backgroundColor: theme.surface,
+                borderColor: theme.border,
+              },
+            ]}
+          >
+            <Ionicons name="mic" size={10} color={theme.accent} />
+          </View>
+        </View>
+      ) : null}
+
       {isUploading ? (
         <Pressable
           onPress={() => onCancelUpload?.(message)}
@@ -182,63 +286,90 @@ export default function VoiceMessage({
           hitSlop={6}
           accessibilityLabel="Retry upload"
         >
-          <Ionicons name="refresh" size={18} color="#FFFFFF" />
+          <Ionicons name="warning-outline" size={20} color="#FFFFFF" />
         </Pressable>
       ) : (
         <Pressable
           onPress={handleTogglePlay}
-          style={[styles.playBtn, { backgroundColor: theme.primary }]}
+          style={[
+            styles.playBtn,
+            { backgroundColor: isSelf ? theme.primary : theme.accent },
+          ]}
           hitSlop={6}
-          accessibilityLabel={isPlaying ? "Pause voice message" : "Play voice message"}
+          accessibilityLabel={
+            isPlaying ? "Pause voice message" : "Play voice message"
+          }
         >
-          <Ionicons
-            name={isPlaying ? "pause" : "play"}
-            size={18}
-            color="#FFFFFF"
-            style={isPlaying ? null : { marginLeft: 2 }}
-          />
+          {isBuffering ? (
+            <ActivityIndicator size="small" color="#FFFFFF" />
+          ) : (
+            <Ionicons
+              name={isPlaying ? "pause" : "play"}
+              size={19}
+              color="#FFFFFF"
+              style={isPlaying ? null : { marginLeft: 2 }}
+            />
+          )}
         </Pressable>
       )}
 
       <View style={styles.centerCol}>
-        <Pressable
-          onPress={handleSeek}
-          onLayout={(e) => setBarWidth(e.nativeEvent.layout.width)}
-          style={styles.trackWrap}
-          hitSlop={8}
+        <View
+          onLayout={(e) => setWaveWidth(e.nativeEvent.layout.width)}
+          style={styles.waveTouchArea}
+          {...panResponder.panHandlers}
         >
-          <View style={[styles.track, { backgroundColor: theme.border }]}>
-            <View
-              style={[
-                styles.fill,
-                {
-                  width: `${Math.round(ratio * 100)}%`,
-                  backgroundColor: theme.primary,
-                },
-              ]}
-            />
+          <View style={styles.barsRow}>
+            {bars.map((h, idx) => {
+              const isPlayed = idx < playedBarCount;
+              return (
+                <View
+                  key={idx}
+                  style={[
+                    styles.bar,
+                    {
+                      height: h,
+                      backgroundColor: isPlayed
+                        ? playedColor
+                        : theme.textSecondary,
+                      opacity: isPlayed ? 1 : 0.45,
+                    },
+                  ]}
+                />
+              );
+            })}
           </View>
-        </Pressable>
+          <View
+            pointerEvents="none"
+            style={[
+              styles.knob,
+              {
+                left: knobLeft,
+                backgroundColor: playedColor,
+              },
+            ]}
+          />
+        </View>
 
         <View style={styles.bottomMeta}>
           <Text style={[styles.durText, { color: textColor }]}>
             {isUploading
               ? `Uploading ${progress}%`
               : isFailed
-              ? "Failed · Tap to retry"
-              : isPlaying
-              ? `-${formatSecs(displaySecs)}`
+              ? "Tap to retry"
               : formatSecs(displaySecs)}
           </Text>
-          <Pressable
-            onPress={handleCycleSpeed}
-            style={[styles.speedPill, { backgroundColor: theme.surfaceAlt }]}
-            hitSlop={6}
-          >
-            <Text style={[styles.speedText, { color: theme.text }]}>
-              {SPEEDS[speedIdx]}x
-            </Text>
-          </Pressable>
+          {showSpeedChip ? (
+            <Pressable
+              onPress={handleCycleSpeed}
+              style={[styles.speedPill, { backgroundColor: theme.surfaceAlt }]}
+              hitSlop={6}
+            >
+              <Text style={[styles.speedText, { color: theme.text }]}>
+                {SPEEDS[speedIdx]}x
+              </Text>
+            </Pressable>
+          ) : null}
         </View>
       </View>
     </View>
@@ -250,43 +381,69 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 10,
-    minWidth: 205,
+    minWidth: 240,
     paddingVertical: 2,
   },
-  playBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+  avatarWrap: {
+    position: "relative",
+    flexShrink: 0,
+  },
+  micBadge: {
+    position: "absolute",
+    right: -2,
+    bottom: -2,
+    width: 17,
+    height: 17,
+    borderRadius: 9,
+    borderWidth: StyleSheet.hairlineWidth,
     alignItems: "center",
     justifyContent: "center",
+  },
+  playBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
   },
   centerCol: {
     flex: 1,
     gap: 4,
   },
-  trackWrap: {
-    paddingVertical: 6,
+  waveTouchArea: {
+    height: 28,
+    justifyContent: "center",
+    position: "relative",
   },
-  track: {
-    height: 4,
-    borderRadius: 2,
-    overflow: "hidden",
+  barsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 2,
   },
-  fill: {
-    height: "100%",
-    borderRadius: 2,
+  bar: {
+    width: 3,
+    borderRadius: 1.5,
+  },
+  knob: {
+    position: "absolute",
+    width: KNOB_SIZE,
+    height: KNOB_SIZE,
+    borderRadius: KNOB_SIZE / 2,
   },
   bottomMeta: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+    minHeight: 18,
   },
   durText: {
     fontSize: 11,
     fontVariant: ["tabular-nums"],
   },
   speedPill: {
-    paddingHorizontal: 6,
+    paddingHorizontal: 7,
     paddingVertical: 2,
     borderRadius: 8,
   },
@@ -298,13 +455,11 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    paddingVertical: 4,
+    minWidth: 220,
+    paddingVertical: 6,
   },
   errorText: {
-    fontSize: 12,
-  },
-  retryLink: {
-    fontSize: 12,
-    fontWeight: "700",
+    fontSize: 12.5,
+    fontWeight: "500",
   },
 });

@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "324895531503",
+    "project_id": "requin-chat",
+    "storage_bucket": "requin-chat.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:324895531503:android:8a6c1ddc1ca2a1790c961a",
+        "android_client_info": {
+          "package_name": "com.gaurav_kt_09.requinchat"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAHoFvCwPW5ld3F6xwFnlQ-Vwjgj7pNUjs"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

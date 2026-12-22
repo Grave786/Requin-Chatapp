@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef } from "react";
 import { Badge } from "./Badge";
 
 export function SidebarItem({
@@ -12,6 +12,31 @@ export function SidebarItem({
   menuSlot,
   trailing,
 }) {
+  const hoverTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
+    };
+  }, []);
+
+  const handleMouseEnter = () => {
+    if (typeof label !== "string" || !label.trim()) return;
+    if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
+    hoverTimerRef.current = setTimeout(() => {
+      window.dispatchEvent(
+        new CustomEvent("rq-prefetch-conv", { detail: { label } })
+      );
+    }, 150);
+  };
+
+  const handleMouseLeave = () => {
+    if (hoverTimerRef.current) {
+      clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  };
+
   const handleKeyDown = (e) => {
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
@@ -25,6 +50,8 @@ export function SidebarItem({
       tabIndex={0}
       onClick={onClick}
       onContextMenu={onContextMenu}
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={handleMouseLeave}
       onKeyDown={handleKeyDown}
       title={typeof label === "string" ? label : undefined}
       className={`group relative h-9 px-3 rounded-lg flex items-center gap-3 cursor-pointer transition duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rq-accent ${

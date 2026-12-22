@@ -5,7 +5,6 @@ import {
   BackHandler,
   DeviceEventEmitter,
   FlatList,
-  KeyboardAvoidingView,
   Platform,
   Pressable,
   StyleSheet,
@@ -20,7 +19,10 @@ import * as ImagePicker from "expo-image-picker";
 import { useIsFocused } from "@react-navigation/native";
 import { useAuth } from "../auth/AuthContext";
 import { useTheme } from "../theme/theme";
+import { useCall } from "../calls/CallContext";
+import { useGroupCall } from "../calls/GroupCallContext";
 import { useAlert } from "../components/AppAlert";
+import GroupCallJoinBar from "../components/GroupCallJoinBar";
 import apiClient, { getFriendlyError } from "../api/client";
 import {
   bulkDeleteMessages,
@@ -36,11 +38,20 @@ import { fetchSavedIds, saveMessage, unsaveMessage } from "../api/saved";
 import { sendFileMessage, uploadFileToSpaces } from "../api/upload";
 import { getSocket } from "../socket/socket";
 import { formatMessagePreview, toId } from "../utils/format";
+import { runAfterTransition } from "../utils/idle";
+import useKeyboardInset from "../hooks/useKeyboardInset";
+import {
+  getCached,
+  invalidate as invalidateMessageCache,
+  reconcileFreshWindow,
+  setCached,
+} from "../utils/messageCache";
 import ChatHeader from "../components/ChatHeader";
 import ChatMenu from "../components/ChatMenu";
 import ChatSearchBar from "../components/ChatSearchBar";
 import ChatSkeleton from "../components/ChatSkeleton";
 import SelectionBar from "../components/SelectionBar";
+import MessageInfoSheet from "../components/MessageInfoSheet";
 import ReactionPicker from "../components/ReactionPicker";
 import SwipeableMessage from "../components/SwipeableMessage";
 import AttachmentSheet from "../components/AttachmentSheet";
@@ -58,6 +69,7 @@ function isDifferentDay(a, b) {
   if (!a || !b) return true;
   const da = new Date(a);
   const db = new Date(b);
+
   return (
     da.getFullYear() !== db.getFullYear() ||
     da.getMonth() !== db.getMonth() ||
@@ -82,8 +94,17 @@ function mergeUniqueMessages(existing, incoming, { prepend = false } = {}) {
 export default function ChatScreen({ route, navigation }) {
   const { user } = useAuth();
   const { theme, colors } = useTheme();
+  const { startCall } = useCall();
+  const {
+    startGroupCall,
+    joinGroupCall,
+    checkGroupCallStatus,
+    groupCall,
+  } = useGroupCall();
+  const [groupCallStatus, setGroupCallStatus] = useState(null);
   const { showAlert, confirm } = useAlert();
   const insets = useSafeAreaInsets();
+  const keyboardHeight = useKeyboardInset();
   const isFocused = useIsFocused();
 
   const {
@@ -97,12 +118,19 @@ export default function ChatScreen({ route, navigation }) {
   const isDm = type === "dm";
   const isGroupOrChannel = type === "group" || type === "channel";
 
-  const [messages, setMessages] = useState([]);
-  const [loadingInitial, setLoadingInitial] = useState(true);
+  const initialCacheEntry = useMemo(
+    () => getCached(user?._id, cid),
+    [user?._id, cid]
+  );
+
+  const [messages, setMessages] = useState(() =>
+    initialCacheEntry ? [...initialCacheEntry.messages].reverse() : []
+  );
+  const [loadingInitial, setLoadingInitial] = useState(!initialCacheEntry);
   const [loadingOlder, setLoadingOlder] = useState(false);
-  const [hasMore, setHasMore] = useState(false);
+  const [hasMore, setHasMore] = useState(Boolean(initialCacheEntry?.hasMore));
   const [hasMoreNewer, setHasMoreNewer] = useState(false);
-  const [nextCursor, setNextCursor] = useState(null);
+  const [nextCursor, setNextCursor] = useState(initialCacheEntry?.cursor || null);
   const [error, setError] = useState("");
   const [typingUsers, setTypingUsers] = useState([]);
   const [appState, setAppState] = useState(AppState.currentState);
@@ -115,6 +143,7 @@ export default function ChatScreen({ route, navigation }) {
   const [showScrollToLatest, setShowScrollToLatest] = useState(false);
   const [scrolledUnreadCount, setScrolledUnreadCount] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [menuAnchor, setMenuAnchor] = useState(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState([]);
@@ -123,12 +152,28 @@ export default function ChatScreen({ route, navigation }) {
   const [hasSearched, setHasSearched] = useState(false);
   const [searchRetryTick, setSearchRetryTick] = useState(0);
   const [highlightedMessageId, setHighlightedMessageId] = useState("");
+  const [infoMessage, setInfoMessage] = useState(null);
+  const [composerFocusTick, setComposerFocusTick] = useState(0);
 
   const olderInFlightRef = useRef(false);
+  const olderLoadedRef = useRef(false);
   const abortRef = useRef(null);
+  const cancelIdleRefreshRef = useRef(null);
   const searchAbortRef = useRef(null);
   const listRef = useRef(null);
   const isScrolledUpRef = useRef(false);
+  const scrollOffsetRef = useRef(0);
+  const prevKeyboardHeightRef = useRef(0);
+
+  useEffect(() => {
+    const prevH = prevKeyboardHeightRef.current;
+    prevKeyboardHeightRef.current = keyboardHeight;
+    if (prevH === 0 && keyboardHeight > 0 && scrollOffsetRef.current <= 300) {
+      requestAnimationFrame(() => {
+        listRef.current?.scrollToOffset?.({ offset: 0, animated: true });
+      });
+    }
+  }, [keyboardHeight]);
 
   const snackbarTimerRef = useRef(null);
   const uploadControllersRef = useRef(new Map());
@@ -176,8 +221,51 @@ export default function ChatScreen({ route, navigation }) {
   const loadInitial = useCallback(async () => {
     if (!user?._id || !cid) return;
     if (abortRef.current) abortRef.current.abort();
+    if (cancelIdleRefreshRef.current) {
+      cancelIdleRefreshRef.current();
+      cancelIdleRefreshRef.current = null;
+    }
     const controller = new AbortController();
     abortRef.current = controller;
+
+    const cached = getCached(user._id, cid);
+    if (cached) {
+      setMessages([...cached.messages].reverse());
+      setHasMore(Boolean(cached.hasMore));
+      setNextCursor(cached.cursor || null);
+      setLoadingInitial(false);
+      setError("");
+
+      cancelIdleRefreshRef.current = runAfterTransition(async () => {
+        if (controller.signal.aborted) return;
+        try {
+          const res = await fetchMessages({
+            type,
+            conversationId: cid,
+            userId: user._id,
+            username: user.username,
+            peerUsername: title,
+            limit: MESSAGE_PAGE_SIZE,
+            signal: controller.signal,
+          });
+          if (controller.signal.aborted) return;
+          setMessages((prev) => reconcileFreshWindow(prev, res.items));
+          if (!olderLoadedRef.current) {
+            setHasMore(res.hasMore);
+            setNextCursor(res.nextCursor);
+          }
+          setHasMoreNewer(Boolean(res.hasMoreNewer));
+          setCached(user._id, cid, {
+            messages: [...(res.items || [])].reverse(),
+            cursor: res.nextCursor,
+            hasMore: res.hasMore,
+          });
+        } catch {
+          // Keep cached messages on silent background refresh failure
+        }
+      });
+      return;
+    }
 
     setLoadingInitial(true);
     setError("");
@@ -197,6 +285,11 @@ export default function ChatScreen({ route, navigation }) {
       setHasMore(res.hasMore);
       setHasMoreNewer(Boolean(res.hasMoreNewer));
       setNextCursor(res.nextCursor);
+      setCached(user._id, cid, {
+        messages: [...(res.items || [])].reverse(),
+        cursor: res.nextCursor,
+        hasMore: res.hasMore,
+      });
     } catch (err) {
       if (err?.name === "CanceledError" || err?.code === "ERR_CANCELED") return;
       setError(
@@ -209,9 +302,25 @@ export default function ChatScreen({ route, navigation }) {
     }
   }, [user?._id, user?.username, cid, type, title]);
 
+  // Keep in-memory cache synchronized after send, receive, delete, or reaction
+  useEffect(() => {
+    if (loadingInitial || !user?._id || !cid) return;
+    if (messages.length === 0) return;
+    const newest30 = messages.slice(-MESSAGE_PAGE_SIZE).reverse();
+    setCached(user._id, cid, {
+      messages: newest30,
+      cursor: nextCursor || getMsgId(newest30[newest30.length - 1]) || null,
+      hasMore,
+    });
+  }, [messages, loadingInitial, user?._id, cid, nextCursor, hasMore]);
+
   useEffect(() => {
     loadInitial();
-    return () => abortRef.current?.abort();
+    return () => {
+      abortRef.current?.abort();
+      cancelIdleRefreshRef.current?.();
+      cancelIdleRefreshRef.current = null;
+    };
   }, [loadInitial]);
 
   const loadOlder = useCallback(async () => {
@@ -228,6 +337,7 @@ export default function ChatScreen({ route, navigation }) {
     if (!cursor) return;
 
     olderInFlightRef.current = true;
+    olderLoadedRef.current = true;
     setLoadingOlder(true);
     try {
       const res = await fetchMessages({
@@ -461,10 +571,28 @@ export default function ChatScreen({ route, navigation }) {
 
     const onChatCleared = ({ conversationType, conversationId: clearedCid }) => {
       if (conversationType === type && toId(clearedCid) === cid) {
+        invalidateMessageCache(user?._id, cid);
         setMessages([]);
         setHasMore(false);
         setNextCursor(null);
       }
+    };
+
+    const onCallUpdated = ({ messageId, id, call, message }) => {
+      const targetId = toId(messageId || id || "");
+      if (!targetId || !call) return;
+      setMessages((prev) =>
+        prev.map((m) =>
+          getMsgId(m) === targetId
+            ? {
+                ...m,
+                messageType: "call",
+                call,
+                ...(message ? { message } : {}),
+              }
+            : m
+        )
+      );
     };
 
     sock.on("connect", onReconnect);
@@ -481,8 +609,72 @@ export default function ChatScreen({ route, navigation }) {
     sock.on("message-deleted", onMessageDeleted);
     sock.on("messages-deleted", onMessagesDeleted);
     sock.on("chat-cleared", onChatCleared);
+    sock.on("messages:call-updated", onCallUpdated);
+
+    const callCreatedSub = DeviceEventEmitter.addListener(
+      "rq-call-created",
+      (doc) => {
+        if (!isDm || !doc?._id) return;
+        setMessages((prev) =>
+          mergeUniqueMessages(prev, [
+            {
+              id: toId(doc._id),
+              fromSelf: true,
+              message:
+                doc?.message?.text ||
+                doc?.message ||
+                (doc?.call?.kind === "video" ? "Video Call" : "Voice Call"),
+              messageType: "call",
+              call: doc?.call || null,
+              date: doc?.createdAt || new Date().toISOString(),
+            },
+          ])
+        );
+      }
+    );
+    const callUpdatedSub = DeviceEventEmitter.addListener(
+      "rq-call-updated",
+      onCallUpdated
+    );
+
+    const onChatRemoved = ({ conversationId: removedCid, silent } = {}) => {
+      if (toId(removedCid) !== cid) return;
+      if (!silent) {
+        showAlert({
+          type: "info",
+          title: "Conversation unavailable",
+          message: "You are no longer a member of this group.",
+        });
+      }
+      navigation.navigate("MainTabs");
+    };
+
+    const onGroupRenamed = ({ conversationId: renamedCid, title: nextTitle, avatar: nextAvatar } = {}) => {
+      if (toId(renamedCid) !== cid) return;
+      navigation.setParams({
+        ...(nextTitle ? { title: nextTitle } : {}),
+        ...(nextAvatar !== undefined ? { avatar: nextAvatar } : {}),
+      });
+    };
+
+    const chatRemovedSub = DeviceEventEmitter.addListener(
+      "rq-chat-removed",
+      onChatRemoved
+    );
+    const groupRenamedSub = DeviceEventEmitter.addListener(
+      "rq-group-renamed",
+      onGroupRenamed
+    );
+    sock.on("group-removed", onChatRemoved);
+    sock.on("participant-removed", onChatRemoved);
 
     return () => {
+      callCreatedSub?.remove?.();
+      callUpdatedSub?.remove?.();
+      chatRemovedSub?.remove?.();
+      groupRenamedSub?.remove?.();
+      sock.off("group-removed", onChatRemoved);
+      sock.off("participant-removed", onChatRemoved);
       sock.off("connect", onReconnect);
       sock.off("msg-recieve", onDmReceive);
       sock.off("file-upload", onDmReceive);
@@ -497,6 +689,7 @@ export default function ChatScreen({ route, navigation }) {
       sock.off("message-deleted", onMessageDeleted);
       sock.off("messages-deleted", onMessagesDeleted);
       sock.off("chat-cleared", onChatCleared);
+      sock.off("messages:call-updated", onCallUpdated);
     };
   }, [cid, type, isDm, title, user?._id, user?.username]);
 
@@ -761,15 +954,43 @@ export default function ChatScreen({ route, navigation }) {
 
   const canDeleteSelected = selectedMessages.length > 0;
 
+  const canForwardSelected = useMemo(
+    () =>
+      selectedMessages.some(
+        (m) =>
+          m &&
+          !m.isDeletedForEveryone &&
+          !m.isDeleted &&
+          m.messageType !== "call" &&
+          !m.call?.kind
+      ),
+    [selectedMessages]
+  );
+
   const canDeleteForEveryone = useMemo(() => {
     if (selectedMessages.length === 0) return false;
     const now = Date.now();
+    const myId = toId(user?._id);
+    const myUsernameLower = String(user?.username || "").trim().toLowerCase();
     return selectedMessages.every((m) => {
-      if (!m.fromSelf || m.isDeletedForEveryone || m.isDeleted) return false;
-      if (!m.date) return false;
-      return now - new Date(m.date).getTime() <= DELETE_FOR_EVERYONE_WINDOW_MS;
+      if (!m || m.isDeletedForEveryone || m.isDeleted) return false;
+      const senderId = toId(m?.sender?.id || m?.sender?._id || m?.sender);
+      const senderNameLower = String(
+        m?.sender?.username || (typeof m?.sender === "string" ? m.sender : "")
+      )
+        .trim()
+        .toLowerCase();
+      const isMine =
+        Boolean(m.fromSelf) ||
+        Boolean(myId && senderId && senderId === myId) ||
+        Boolean(myUsernameLower && senderNameLower && senderNameLower === myUsernameLower);
+      if (!isMine) return false;
+      const rawDate = m.date || m.createdAt;
+      if (!rawDate) return false;
+      const ts = new Date(rawDate).getTime();
+      return Number.isFinite(ts) && now - ts <= DELETE_FOR_EVERYONE_WINDOW_MS;
     });
-  }, [selectedMessages]);
+  }, [selectedMessages, user?._id, user?.username]);
 
   const activeSingleReaction = useMemo(() => {
     if (!singleSelected) return "";
@@ -1224,11 +1445,18 @@ export default function ChatScreen({ route, navigation }) {
         });
 
         const Url = doc?.message?.text || "";
-        const messageDetails = doc?.messageDetails || {
+        const rawDetails = doc?.messageDetails || {
           fileName: fileObj.name,
           fileSize: fileObj.size,
           mimeType: fileObj.type,
           kind: fileObj.kind,
+        };
+        const messageDetails = {
+          ...rawDetails,
+          kind: rawDetails.kind || fileObj.kind,
+          durationSec: Number(
+            rawDetails.durationSec || fileObj.durationSec || 0
+          ),
         };
         const persistedId = toId(doc?._id || doc?.id);
         const sock = getSocket();
@@ -1281,6 +1509,23 @@ export default function ChatScreen({ route, navigation }) {
           setMessages((prev) => prev.filter((m) => m.tempId !== tempId));
           return;
         }
+        if (__DEV__) {
+          const kind = fileObj?.kind === "voice" ? "voice" : "file";
+          const status = err?.response?.status ?? err?.status ?? "none";
+          const code = err?.code || "none";
+          const rawMsg =
+            err?.response?.data?.msg ||
+            err?.response?.data?.message ||
+            err?.message ||
+            "Upload failed";
+          const msg = String(rawMsg).replace(/\s+/g, " ").slice(0, 80);
+          console.log(`[upload] kind=${kind} status=${status} code=${code} msg=${msg}`);
+        }
+        showAlert({
+          type: "danger",
+          title: fileObj?.kind === "voice" ? "Voice note failed" : "Upload failed",
+          message: getFriendlyError(err),
+        });
         setMessages((prev) =>
           prev.map((m) =>
             m.tempId === tempId
@@ -1292,7 +1537,7 @@ export default function ChatScreen({ route, navigation }) {
         uploadControllersRef.current.delete(tempId);
       }
     },
-    [user?._id, user?.username, cid, type, title]
+    [user?._id, user?.username, cid, type, title, showAlert]
   );
 
   const handleSendAttachments = useCallback(
@@ -1332,16 +1577,52 @@ export default function ChatScreen({ route, navigation }) {
     setMessages((prev) => prev.filter((m) => m.tempId !== tid));
   }, []);
 
+  useEffect(() => {
+    if (type !== "group" || !cid || !isFocused) {
+      setGroupCallStatus(null);
+      return;
+    }
+    let cancelled = false;
+    checkGroupCallStatus(cid).then((res) => {
+      if (!cancelled) {
+        setGroupCallStatus(res?.active ? res : null);
+      }
+    });
+    const sock = getSocket();
+    const onEnded = ({ chatId } = {}) => {
+      if (String(chatId) === String(cid)) {
+        setGroupCallStatus(null);
+      }
+    };
+    sock?.on("group-call:ended", onEnded);
+    return () => {
+      cancelled = true;
+      sock?.off("group-call:ended", onEnded);
+    };
+  }, [type, cid, isFocused, checkGroupCallStatus]);
+
   const onStartCall = useCallback(
     (kind) => {
-      showAlert({
-        type: "info",
-        icon: kind === "video" ? "videocam-outline" : "call-outline",
-        title: "Calls coming soon",
-        message: "Voice and video calls will be available in the next update.",
+      const callKind = kind === "video" ? "video" : "voice";
+      if (type === "group") {
+        startGroupCall({
+          chatId: cid,
+          type: callKind,
+          groupName: title,
+        });
+        return;
+      }
+      startCall({
+        conversationId: cid,
+        peerUser: {
+          id: cid,
+          name: title,
+          avatar,
+        },
+        type: callKind,
       });
     },
-    [showAlert]
+    [type, startCall, startGroupCall, cid, title, avatar]
   );
 
   const handleClearChat = useCallback(async () => {
@@ -1396,11 +1677,16 @@ export default function ChatScreen({ route, navigation }) {
         : `${typingUsers[0].name} is typing...`
       : "";
 
+  const keyExtractor = useCallback(
+    (item, idx) => getMsgId(item) || String(idx),
+    []
+  );
+
   return (
     <View
       style={[
         styles.container,
-        { backgroundColor: theme.chatBg, paddingBottom: insets.bottom },
+        { backgroundColor: theme.chatBg },
       ]}
     >
       <StatusBar
@@ -1408,26 +1694,7 @@ export default function ChatScreen({ route, navigation }) {
         backgroundColor={theme.header}
         translucent
       />
-      {selectionMode ? (
-        <SelectionBar
-          selectedCount={selectedMessages.length}
-          singleMessage={singleSelected}
-          isSaved={
-            singleSelected ? savedIds.has(getMsgId(singleSelected)) : false
-          }
-          canCopy={canCopySelected}
-          canDelete={canDeleteSelected}
-          onClose={exitSelection}
-          onReply={() => {
-            if (singleSelected) handleReplySelect(singleSelected);
-            exitSelection();
-          }}
-          onCopy={handleCopySelected}
-          onDelete={handleDeleteSelectedPrompt}
-          onToggleSave={handleToggleSaveSelected}
-          onOpenThread={handleOpenThreadSelected}
-        />
-      ) : searchOpen ? (
+      {searchOpen ? (
         <ChatSearchBar
           query={searchQuery}
           onChangeQuery={setSearchQuery}
@@ -1438,27 +1705,84 @@ export default function ChatScreen({ route, navigation }) {
           hasSearched={hasSearched}
           onSelectResult={handleSelectSearchResult}
           onRetry={() => setSearchRetryTick((t) => t + 1)}
+          keyboardHeight={keyboardHeight}
         />
       ) : (
-        <ChatHeader
-          title={title}
-          avatar={avatar}
-          type={type}
-          subtitle={typingText}
-          isTyping={typingUsers.length > 0}
-          onBack={() => navigation.goBack()}
-          onPressTitle={handleOpenChatInfo}
-          onVoiceCall={isDm ? () => onStartCall("voice") : undefined}
-          onVideoCall={isDm ? () => onStartCall("video") : undefined}
-          onPressMenu={() => setMenuOpen(true)}
-        />
-      )}
+        <>
+          {selectionMode ? (
+            <SelectionBar
+              selectedCount={selectedMessages.length}
+              singleMessage={singleSelected}
+              isSaved={
+                singleSelected ? savedIds.has(getMsgId(singleSelected)) : false
+              }
+              canCopy={canCopySelected}
+              canDelete={canDeleteSelected}
+              canForward={canForwardSelected}
+              onClose={exitSelection}
+              onReply={() => {
+                if (singleSelected) handleReplySelect(singleSelected);
+                exitSelection();
+              }}
+              onCopy={handleCopySelected}
+              onForward={() => {
+                const toForward = [...selectedMessages];
+                exitSelection();
+                navigation.navigate("Forward", { messages: toForward });
+              }}
+              onDelete={handleDeleteSelectedPrompt}
+              onToggleSave={handleToggleSaveSelected}
+              onOpenThread={handleOpenThreadSelected}
+              onInfo={() => {
+                if (singleSelected?.fromSelf) {
+                  setInfoMessage(singleSelected);
+                }
+                exitSelection();
+              }}
+            />
+          ) : (
+            <ChatHeader
+              title={title}
+              avatar={avatar}
+              type={type}
+              subtitle={typingText}
+              isTyping={typingUsers.length > 0}
+              onBack={() => navigation.goBack()}
+              onPressTitle={handleOpenChatInfo}
+              onVoiceCall={
+                type === "dm" || type === "group"
+                  ? () => onStartCall("voice")
+                  : undefined
+              }
+              onVideoCall={
+                type === "dm" || type === "group"
+                  ? () => onStartCall("video")
+                  : undefined
+              }
+              onPressMenu={(anchor) => {
+                setMenuAnchor(anchor || null);
+                setMenuOpen(true);
+              }}
+            />
+          )}
 
-      <KeyboardAvoidingView
-        style={styles.flex}
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-      >
-        <View style={styles.listArea}>
+          <View style={styles.listArea}>
+          <GroupCallJoinBar
+            visible={
+              type === "group" &&
+              Boolean(groupCallStatus?.active) &&
+              groupCall?.status === "idle"
+            }
+            type={groupCallStatus?.type || "voice"}
+            participantCount={groupCallStatus?.participantCount || 0}
+            onJoin={() =>
+              joinGroupCall({
+                chatId: cid,
+                type: groupCallStatus?.type || "voice",
+                groupName: title,
+              })
+            }
+          />
           {singleSelected &&
           !singleSelected.isDeletedForEveryone &&
           !singleSelected.isDeleted ? (
@@ -1488,12 +1812,18 @@ export default function ChatScreen({ route, navigation }) {
               ref={listRef}
               inverted
               data={invertedMessages}
-              keyExtractor={(item, idx) => getMsgId(item) || String(idx)}
+              keyExtractor={keyExtractor}
+              initialNumToRender={12}
+              maxToRenderPerBatch={8}
+              windowSize={9}
+              keyboardShouldPersistTaps="handled"
+              keyboardDismissMode="on-drag"
               onEndReached={loadOlder}
               onEndReachedThreshold={0.25}
               scrollEventThrottle={100}
               onScroll={(e) => {
                 const y = e?.nativeEvent?.contentOffset?.y || 0;
+                scrollOffsetRef.current = y;
                 const scrolledUp = y > 300;
                 isScrolledUpRef.current = scrolledUp;
                 setShowScrollToLatest(scrolledUp);
@@ -1582,6 +1912,8 @@ export default function ChatScreen({ route, navigation }) {
                   item?.status === "sending" ||
                   item?.status === "failed" ||
                   msgId.startsWith("temp-");
+                const isCallMsg =
+                  item?.messageType === "call" || Boolean(item?.call?.kind);
 
                 return (
                   <View
@@ -1594,7 +1926,7 @@ export default function ChatScreen({ route, navigation }) {
                     {showDate ? <DateSeparator date={item.date} /> : null}
                     <SwipeableMessage
                       message={item}
-                      disabled={selectionMode || isDeleted || isUnsent}
+                      disabled={selectionMode || isDeleted || isUnsent || isCallMsg}
                       onReply={handleReplySelect}
                     >
                       <MessageBubble
@@ -1627,6 +1959,8 @@ export default function ChatScreen({ route, navigation }) {
                         }
                         onLongPress={handleEnterSelection}
                         onReact={handleReact}
+                        onCallAgain={isDm ? onStartCall : undefined}
+                        onPressInfo={(m) => setInfoMessage(m)}
                         onPressQuote={(targetId) => {
                           const idx = invertedMessages.findIndex(
                             (m) => getMsgId(m) === toId(targetId)
@@ -1692,18 +2026,26 @@ export default function ChatScreen({ route, navigation }) {
           ) : null}
         </View>
 
-        <Composer
-          placeholder={`Message ${type === "channel" ? `#${title}` : title}`}
-          replyingTo={replyingTo}
-          onCancelReply={() => setReplyingTo(null)}
-          onSend={(text) => handleSend(text)}
-          onSendVoice={handleSendVoice}
-          onTypingStart={() => emitTyping("typing:start")}
-          onTypingStop={() => emitTyping("typing:stop")}
-          onPressAttach={() => setAttachmentSheetOpen(true)}
-          onPressCamera={handleQuickCamera}
-        />
-      </KeyboardAvoidingView>
+        <View
+          style={{
+            paddingBottom: keyboardHeight > 0 ? keyboardHeight : insets.bottom,
+          }}
+        >
+          <Composer
+            placeholder={`Message ${type === "channel" ? `#${title}` : title}`}
+            replyingTo={replyingTo}
+            onCancelReply={() => setReplyingTo(null)}
+            onSend={(text) => handleSend(text)}
+            onSendVoice={handleSendVoice}
+            onTypingStart={() => emitTyping("typing:start")}
+            onTypingStop={() => emitTyping("typing:stop")}
+            onPressAttach={() => setAttachmentSheetOpen(true)}
+            onPressCamera={handleQuickCamera}
+            focusTrigger={composerFocusTick}
+          />
+        </View>
+        </>
+      )}
 
       <AttachmentSheet
         visible={attachmentSheetOpen}
@@ -1714,16 +2056,27 @@ export default function ChatScreen({ route, navigation }) {
       <AttachmentPreview
         visible={previewFiles.length > 0}
         files={previewFiles}
-        onClose={() => setPreviewFiles([])}
+        onClose={() => {
+          setPreviewFiles([]);
+          setComposerFocusTick((t) => t + 1);
+        }}
         onSend={handleSendAttachments}
       />
 
       <ChatMenu
         visible={menuOpen}
+        anchor={menuAnchor}
         onClose={() => setMenuOpen(false)}
         onSearch={() => setSearchOpen(true)}
         onChatInfo={handleOpenChatInfo}
         onClearChat={handleClearChat}
+      />
+
+      <MessageInfoSheet
+        visible={Boolean(infoMessage)}
+        message={infoMessage}
+        isDm={isDm}
+        onClose={() => setInfoMessage(null)}
       />
     </View>
   );

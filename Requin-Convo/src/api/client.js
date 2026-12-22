@@ -51,6 +51,20 @@ apiClient.interceptors.request.use(
         config.headers = config.headers || {};
         config.headers.Authorization = `Bearer ${token}`;
       }
+      if (
+        config.data &&
+        typeof FormData !== "undefined" &&
+        (config.data instanceof FormData || typeof config.data.append === "function")
+      ) {
+        config.headers = config.headers || {};
+        if (typeof config.headers.delete === "function") {
+          config.headers.delete("Content-Type");
+        } else {
+          delete config.headers["Content-Type"];
+          delete config.headers["content-type"];
+        }
+        config.transformRequest = [(data) => data];
+      }
     } catch {
       // ignore storage read errors
     }

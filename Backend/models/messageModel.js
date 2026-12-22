@@ -26,6 +26,28 @@ const ReactionSchema = new mongoose.Schema(
   { _id: false }
 );
 
+const FeedbackMetaSchema = new mongoose.Schema(
+  {
+    category: {
+      type: String,
+      enum: ["comments", "bug", "question"],
+      required: true,
+    },
+  },
+  { _id: false }
+);
+
+const AttachmentSchema = new mongoose.Schema(
+  {
+    url: { type: String, required: true },
+    fileName: { type: String, default: "" },
+    fileSize: { type: Number, default: 0 },
+    mimeType: { type: String, default: "" },
+    key: { type: String, default: "" },
+  },
+  { _id: false }
+);
+
 const MessageSchema = mongoose.Schema(
   {
     message: {
@@ -74,6 +96,14 @@ const MessageSchema = mongoose.Schema(
     call: {
       type: Object,
       default: null,
+    },
+    feedback: {
+      type: FeedbackMetaSchema,
+      default: null,
+    },
+    attachments: {
+      type: [AttachmentSchema],
+      default: [],
     },
     parentMessageId: {
       type: mongoose.Schema.Types.ObjectId,

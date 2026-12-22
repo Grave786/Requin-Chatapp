@@ -10,12 +10,15 @@ export default function SelectionBar({
   isSaved = false,
   canCopy = false,
   canDelete = false,
+  canForward = false,
   onClose,
   onReply,
   onCopy,
   onDelete,
+  onForward,
   onToggleSave,
   onOpenThread,
+  onInfo,
 }) {
   const insets = useSafeAreaInsets();
   const { theme } = useTheme();
@@ -30,6 +33,16 @@ export default function SelectionBar({
 
   const overflowItems = isSingle && !isDeleted
     ? [
+        ...(singleMessage?.fromSelf && onInfo
+          ? [
+              {
+                key: "info",
+                label: "Info",
+                icon: "information-circle-outline",
+                onPress: onInfo,
+              },
+            ]
+          : []),
         {
           key: "save",
           label: isSaved ? "Unsave" : "Save",
@@ -100,6 +113,22 @@ export default function SelectionBar({
               <Ionicons
                 name="copy-outline"
                 size={20}
+                color={theme.headerText}
+              />
+            </Pressable>
+          ) : null}
+
+          {canForward ? (
+            <Pressable
+              onPress={onForward}
+              hitSlop={8}
+              android_ripple={{ color: theme.surfaceAlt, borderless: true }}
+              style={styles.iconBtn}
+              accessibilityLabel="Forward"
+            >
+              <Ionicons
+                name="arrow-redo-outline"
+                size={21}
                 color={theme.headerText}
               />
             </Pressable>

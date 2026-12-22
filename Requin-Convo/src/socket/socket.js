@@ -1,12 +1,32 @@
+import { AppState } from "react-native";
 import { io } from "socket.io-client";
 import { API_URL } from "../config/env";
+import { getDeviceId } from "../notifications/pushClient";
 
 let activeSocket = null;
+let registeredUsername = "";
+
+export async function emitAppState(foreground) {
+  const sock = activeSocket;
+  if (!sock?.connected) return;
+  try {
+    const deviceId = await getDeviceId();
+    sock.emit("app-state", {
+      deviceId,
+      foreground: Boolean(foreground),
+    });
+  } catch {
+    // ignore
+  }
+}
 
 export function createSocket(token, username = "") {
   if (activeSocket) {
     activeSocket.disconnect();
     activeSocket = null;
+  }
+  if (username) {
+    registeredUsername = String(username).trim();
   }
   if (!API_URL || !token) return null;
 
@@ -19,11 +39,12 @@ export function createSocket(token, username = "") {
     reconnectionDelayMax: 10000,
   });
 
-  if (username) {
-    sock.on("connect", () => {
-      sock.emit("add-user", username);
-    });
-  }
+  sock.on("connect", () => {
+    if (registeredUsername) {
+      sock.emit("add-user", registeredUsername);
+    }
+    emitAppState(AppState.currentState === "active");
+  });
 
   activeSocket = sock;
   return sock;
@@ -34,21 +55,48 @@ export function getSocket() {
 }
 
 export function ensureSocketConnected(token, username = "") {
+  if (username) {
+    registeredUsername = String(username).trim();
+  }
   if (!activeSocket) {
-    return createSocket(token, username);
+    return createSocket(token, registeredUsername);
   }
   if (!activeSocket.connected) {
     if (token) {
       activeSocket.auth = { token };
     }
     activeSocket.connect();
-  } else if (username) {
-    activeSocket.emit("add-user", username);
+  } else if (registeredUsername) {
+    activeSocket.emit("add-user", registeredUsername);
   }
   return activeSocket;
 }
 
+export function waitForSocketConnected(timeoutMs = 3000) {
+  const sock = activeSocket;
+  if (!sock) {
+    return Promise.reject(new Error("Socket not initialized"));
+  }
+  if (sock.connected) {
+    return Promise.resolve(sock);
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      sock.off("connect", onConnect);
+      reject(new Error("Socket connect timeout"));
+    }, timeoutMs);
+
+    const onConnect = () => {
+      clearTimeout(timer);
+      resolve(sock);
+    };
+
+    sock.once("connect", onConnect);
+  });
+}
+
 export function disconnectSocket() {
+  registeredUsername = "";
   if (activeSocket) {
     activeSocket.disconnect();
     activeSocket = null;

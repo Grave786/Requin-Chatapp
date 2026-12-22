@@ -18,6 +18,8 @@ function SwipeableMessage({
   const disabledRef = useRef(disabled);
   const messageRef = useRef(message);
   const onReplyRef = useRef(onReply);
+  const swipingRef = useRef(false);
+  const triggeredRef = useRef(false);
 
   useEffect(() => {
     disabledRef.current = disabled;
@@ -32,6 +34,7 @@ function SwipeableMessage({
   }, [onReply]);
 
   const springBack = () => {
+    swipingRef.current = false;
     Animated.spring(translateX, {
       toValue: 0,
       useNativeDriver: true,
@@ -44,12 +47,28 @@ function SwipeableMessage({
     () =>
       PanResponder.create({
         onStartShouldSetPanResponder: () => false,
+        onStartShouldSetPanResponderCapture: () => false,
+        onMoveShouldSetPanResponderCapture: (_, gs) => {
+          if (disabledRef.current) return false;
+          if (gs.x0 <= EDGE_GUARD_PX) return false;
+          const shouldClaim =
+            gs.dx > 10 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.5;
+          if (shouldClaim) {
+            swipingRef.current = true;
+            triggeredRef.current = false;
+          }
+          return shouldClaim;
+        },
         onMoveShouldSetPanResponder: (_, gs) => {
           if (disabledRef.current) return false;
-          if (gs.x0 < EDGE_GUARD_PX) return false;
-          return gs.dx > 12 && Math.abs(gs.dx) > Math.abs(gs.dy) * 2;
+          if (gs.x0 <= EDGE_GUARD_PX) return false;
+          return gs.dx > 10 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.5;
         },
-        onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: () => {
+          swipingRef.current = true;
+          triggeredRef.current = false;
+        },
+        onPanResponderTerminationRequest: () => !swipingRef.current,
         onPanResponderMove: (_, gs) => {
           if (disabledRef.current) return;
           const dx = Math.max(0, gs.dx);
@@ -63,7 +82,12 @@ function SwipeableMessage({
           translateX.setValue(clamped);
         },
         onPanResponderRelease: (_, gs) => {
-          if (!disabledRef.current && gs.dx >= TRIGGER_THRESHOLD) {
+          if (
+            !disabledRef.current &&
+            !triggeredRef.current &&
+            gs.dx >= TRIGGER_THRESHOLD
+          ) {
+            triggeredRef.current = true;
             onReplyRef.current?.(messageRef.current);
           }
           springBack();

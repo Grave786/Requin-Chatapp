@@ -5,7 +5,15 @@ import { Menu, MessageSquareText, Bookmark, RefreshCw } from 'lucide-react';
 import axios from 'axios';
 import { toast } from 'react-toastify';
 import { getStoredUser, getStoredToken } from '../utilis/authStorage';
-import { touchRecent } from '../utilis/recentChats';
+import { touchRecent, loadRecent } from '../utilis/recentChats';
+import {
+  clearAll as clearMessageCache,
+  getCached as getCachedMessages,
+  invalidate as invalidateMessageCache,
+  markPrefetched,
+  setCached as setCachedMessages,
+  shouldPrefetch,
+} from '../utilis/messageCache';
 import {
   syncExistingPushSubscription,
   showForegroundSystemNotification,
@@ -50,15 +58,24 @@ import {
   videoCallRoute,
   markDeliveredRoute,
   finalizeCallRoute,
+  GroupvoiceCallRoute,
+  GroupvideoCallRoute,
+  getAllMessageRoute,
+  getGroupMessagesRoute,
+  getChannelMessagesRoute,
   savedItemsRoute,
   savedItemIdsRoute,
   iceServersRoute,
 } from '../utilis/APIRoutes';
 
+const CALL_RING_TIMEOUT_MS = 40000;
+
 const Notes = lazyWithRetry(() => import('../components/Notes'));
 const ThreadsView = lazyWithRetry(() => import('../components/ThreadsView'));
 const SavedItemsView = lazyWithRetry(() => import('../components/SavedItemsView'));
 const AdminPanel = lazyWithRetry(() => import('./AdminLandingpage'));
+const GroupCallModal = lazyWithRetry(() => import('../components/GroupCallModal'));
+const IncomingGroupCall = lazyWithRetry(() => import('../components/IncomingGroupCall'));
 const VoiceCallModal = lazyWithRetry(() =>
   import('../components/VoiceCall').then((m) => ({ default: m.VoiceCallModal }))
 );
@@ -116,7 +133,21 @@ export default function Chat() {
   const [callPeer, setCallPeer] = useState(null);
   const [callDuration, setCallDuration] = useState(0);
   const [isMuted, setIsMuted] = useState(false);
+  const [groupCall, setGroupCall] = useState(null); // { callId, chatId, groupName, type }
+  const [groupParticipants, setGroupParticipants] = useState([]);
+  const [groupLocalStream, setGroupLocalStream] = useState(null);
+  const [groupRemoteStreams, setGroupRemoteStreams] = useState({});
+  const [groupMuted, setGroupMuted] = useState(false);
+  const [groupCameraOff, setGroupCameraOff] = useState(false);
+  const [incomingGroupCall, setIncomingGroupCall] = useState(null);
+  const [activeGroupCallStatus, setActiveGroupCallStatus] = useState(null);
+  const groupCallRef = useRef(null);
+  const groupParticipantsRef = useRef([]);
+  const groupLocalStreamRef = useRef(null);
+  const groupMediaCallsRef = useRef(new Map()); // userId -> MediaConnection
   const [isCameraOff, setIsCameraOff] = useState(false);
+  const [remoteMuted, setRemoteMuted] = useState(false);
+  const [remoteCameraOff, setRemoteCameraOff] = useState(false);
   const [localStream, setLocalStream] = useState(null);
   const [remoteStream, setRemoteStream] = useState(null);
   const [mediaError, setMediaError] = useState("");
@@ -128,10 +159,21 @@ export default function Chat() {
   const localStreamRef = useRef(null);
   const remoteAudioRef = useRef(null);
   const noAnswerTimerRef = useRef(null);
+  const incomingTimeoutRef = useRef(null);
   const inviteAckTimerRef = useRef(null);
   const connectionTimerRef = useRef(null);
   const durationTimerRef = useRef(null);
+  const iceDisconnectTimerRef = useRef(null);
+  const statsWatchdogRef = useRef(null);
+  const lastInboundBytesRef = useRef(0);
+  const staleStatsCountRef = useRef(0);
   const pendingAcceptRef = useRef(false);
+  const finalizedRef = useRef(false);
+  const endingGuardRef = useRef(false);
+  const pendingEndEmitRef = useRef(null);
+  const pendingEndTimerRef = useRef(null);
+  const isMutedRef = useRef(false);
+  const isCameraOffRef = useRef(false);
   const iceServersRef = useRef([
     { urls: "stun:stun.l.google.com:19302" },
     { urls: "stun:stun1.l.google.com:19302" },
@@ -218,6 +260,14 @@ export default function Chat() {
   useEffect(() => {
     callPeerRef.current = callPeer;
   }, [callPeer]);
+
+  useEffect(() => {
+    isMutedRef.current = isMuted;
+  }, [isMuted]);
+
+  useEffect(() => {
+    isCameraOffRef.current = isCameraOff;
+  }, [isCameraOff]);
 
   useEffect(() => {
     onlineUsersRef.current = Array.isArray(onlineUsers) ? onlineUsers : [];
@@ -317,6 +367,15 @@ export default function Chat() {
     const handleConnect = () => {
       setSocketStatus("connected");
       sock.emit("add-user", username);
+      if (pendingEndEmitRef.current) {
+        const pending = pendingEndEmitRef.current;
+        pendingEndEmitRef.current = null;
+        if (pendingEndTimerRef.current) {
+          clearTimeout(pendingEndTimerRef.current);
+          pendingEndTimerRef.current = null;
+        }
+        sock.emit(pending.event, pending.payload);
+      }
       axios.post(markDeliveredRoute, {}).catch(() => {});
       if (hasConnectedOnceRef.current) {
         setSocketReconnectKey((k) => k + 1);
@@ -396,6 +455,9 @@ export default function Chat() {
         (c) => String(c?.username || "").trim().toLowerCase() === senderKey
       );
       if (matched?._id) {
+        if (String(currentChatRef.current?._id || "") !== String(matched._id)) {
+          invalidateMessageCache(userDetails?.orgId, userDetails._id, matched._id);
+        }
         clearTypingForUser(`dm:${matched._id}`, String(matched._id));
         touchRecent(userDetails._id, {
           type: "dm",
@@ -408,6 +470,9 @@ export default function Chat() {
 
     const touchGroupRecent = (payload) => {
       if (payload?.chatId) {
+        if (String(currentChatRef.current?._id || "") !== String(payload.chatId)) {
+          invalidateMessageCache(userDetails?.orgId, userDetails?._id, payload.chatId);
+        }
         if (payload?.sender) {
           clearTypingForUser(`group:${payload.chatId}`, String(payload.sender));
         }
@@ -423,6 +488,9 @@ export default function Chat() {
 
     const handleChannelMsgTypingClear = (payload) => {
       if (payload?.channelId && payload?.sender) {
+        if (String(currentChatRef.current?._id || "") !== String(payload.channelId)) {
+          invalidateMessageCache(userDetails?.orgId, userDetails?._id, payload.channelId);
+        }
         clearTypingForUser(`channel:${payload.channelId}`, String(payload.sender));
       }
     };
@@ -463,6 +531,9 @@ export default function Chat() {
           String(c?.username || "").trim().toLowerCase() ===
           String(fromName).trim().toLowerCase()
       );
+      finalizedRef.current = false;
+      setRemoteMuted(false);
+      setRemoteCameraOff(false);
       setCallType(type);
       setCallPeer(
         matched || {
@@ -475,6 +546,15 @@ export default function Chat() {
       setCallState("incoming");
       startRingtone();
       showIncomingCallAlert({ callerName: fromName, callType: type });
+      if (incomingTimeoutRef.current) {
+        clearTimeout(incomingTimeoutRef.current);
+      }
+      incomingTimeoutRef.current = setTimeout(() => {
+        incomingTimeoutRef.current = null;
+        if (callStateRef.current === "incoming") {
+          cleanupCallState();
+        }
+      }, CALL_RING_TIMEOUT_MS + 5000);
     };
 
     const onVoiceInvite = handleIncomingSocketCall("voice");
@@ -511,6 +591,150 @@ export default function Chat() {
       }
     };
 
+    const handleCallMediaState = (payload = {}) => {
+      if (callStateRef.current === "idle") return;
+      const peerName = callPeerRef.current?.username;
+      if (
+        peerName &&
+        payload?.from &&
+        String(payload.from).trim().toLowerCase() !==
+          String(peerName).trim().toLowerCase()
+      ) {
+        return;
+      }
+      if (typeof payload?.muted === "boolean") {
+        setRemoteMuted(payload.muted);
+      }
+      if (typeof payload?.cameraOff === "boolean") {
+        setRemoteCameraOff(payload.cameraOff);
+      }
+    };
+
+    const handleCallRinging = (payload = {}) => {
+      if (callStateRef.current !== "outgoing") return;
+      const peerId = String(callPeerRef.current?._id || "");
+      const fromId = String(payload?.from || "");
+      if (peerId && fromId && peerId !== fromId) return;
+      setCallState("ringing");
+      startRingback();
+    };
+
+    const onGroupCallIncoming = (payload = {}) => {
+      if (!payload?.callId || !payload?.chatId) return;
+      if (callStateRef.current !== "idle" || groupCallRef.current) return;
+      setIncomingGroupCall(payload);
+      startRingtone();
+      showIncomingCallAlert({
+        callerName: payload?.starter?.name || payload?.groupName || "Group",
+        callType: payload?.type || "voice",
+      });
+    };
+
+    const onGroupCallParticipantJoined = ({ chatId, participant } = {}) => {
+      if (!groupCallRef.current || String(groupCallRef.current.chatId) !== String(chatId)) {
+        return;
+      }
+      if (!participant?.userId) return;
+      setGroupParticipants((prev) => {
+        if (prev.some((p) => String(p.userId) === String(participant.userId))) {
+          return prev;
+        }
+        const next = [...prev, participant];
+        groupParticipantsRef.current = next;
+        return next;
+      });
+    };
+
+    const onGroupCallParticipantLeft = ({ chatId, userId } = {}) => {
+      if (!groupCallRef.current || String(groupCallRef.current.chatId) !== String(chatId)) {
+        return;
+      }
+      const uid = String(userId || "");
+      const mc = groupMediaCallsRef.current.get(uid);
+      if (mc) {
+        try {
+          mc.close();
+        } catch {
+          // ignore
+        }
+        groupMediaCallsRef.current.delete(uid);
+      }
+      setGroupRemoteStreams((prev) => {
+        const next = { ...prev };
+        delete next[uid];
+        return next;
+      });
+      setGroupParticipants((prev) => {
+        const next = prev.filter((p) => String(p.userId) !== uid);
+        groupParticipantsRef.current = next;
+        return next;
+      });
+    };
+
+    const onGroupCallParticipantMedia = ({ chatId, userId, muted, cameraOff } = {}) => {
+      if (!groupCallRef.current || String(groupCallRef.current.chatId) !== String(chatId)) {
+        return;
+      }
+      const uid = String(userId || "");
+      setGroupParticipants((prev) => {
+        const next = prev.map((p) =>
+          String(p.userId) === uid
+            ? {
+                ...p,
+                ...(typeof muted === "boolean" ? { muted } : {}),
+                ...(typeof cameraOff === "boolean" ? { cameraOff } : {}),
+              }
+            : p
+        );
+        groupParticipantsRef.current = next;
+        return next;
+      });
+    };
+
+    const onGroupCallEnded = ({ chatId, callId } = {}) => {
+      setIncomingGroupCall((prev) =>
+        prev && String(prev.callId) === String(callId) ? null : prev
+      );
+      setActiveGroupCallStatus((prev) =>
+        prev && String(prev.chatId) === String(chatId) ? null : prev
+      );
+      if (groupCallRef.current && String(groupCallRef.current.chatId) === String(chatId)) {
+        stopCallSounds();
+        stopIncomingCallAlert();
+        for (const mc of groupMediaCallsRef.current.values()) {
+          try {
+            mc.close();
+          } catch {
+            // ignore
+          }
+        }
+        groupMediaCallsRef.current.clear();
+        if (groupLocalStreamRef.current) {
+          groupLocalStreamRef.current.getTracks().forEach((t) => {
+            try {
+              t.stop();
+            } catch {
+              // ignore
+            }
+          });
+          groupLocalStreamRef.current = null;
+        }
+        groupCallRef.current = null;
+        groupParticipantsRef.current = [];
+        setGroupLocalStream(null);
+        setGroupRemoteStreams({});
+        setGroupParticipants([]);
+        setGroupCall(null);
+        toast.info("Group call ended", { toastId: "group-call-ended" });
+      }
+    };
+
+    const onGroupCallError = ({ code } = {}) => {
+      if (code === "FULL") {
+        toast.error("Group call is full", { toastId: "group-call-full" });
+      }
+    };
+
     const handleRemoteCallAccepted = ({ from } = {}) => {
       if (callStateRef.current !== "outgoing" && callStateRef.current !== "ringing") {
         return;
@@ -523,6 +747,10 @@ export default function Chat() {
       if (noAnswerTimerRef.current) {
         clearTimeout(noAnswerTimerRef.current);
         noAnswerTimerRef.current = null;
+      }
+      if (incomingTimeoutRef.current) {
+        clearTimeout(incomingTimeoutRef.current);
+        incomingTimeoutRef.current = null;
       }
       setCallState("connecting");
 
@@ -588,6 +816,14 @@ export default function Chat() {
     sock.on("video-call-rejected", handleRemoteCallRejected);
     sock.on("voice-call-ended", handleRemoteCallEnded);
     sock.on("Video-call-ended", handleRemoteCallEnded);
+    sock.on("call-media-state", handleCallMediaState);
+    sock.on("call-ringing", handleCallRinging);
+    sock.on("group-call:incoming", onGroupCallIncoming);
+    sock.on("group-call:participant-joined", onGroupCallParticipantJoined);
+    sock.on("group-call:participant-left", onGroupCallParticipantLeft);
+    sock.on("group-call:participant-media", onGroupCallParticipantMedia);
+    sock.on("group-call:ended", onGroupCallEnded);
+    sock.on("group-call:error", onGroupCallError);
 
     if (sock.connected) {
       handleConnect();
@@ -616,6 +852,14 @@ export default function Chat() {
       sock.off("video-call-rejected", handleRemoteCallRejected);
       sock.off("voice-call-ended", handleRemoteCallEnded);
       sock.off("Video-call-ended", handleRemoteCallEnded);
+      sock.off("call-media-state", handleCallMediaState);
+      sock.off("call-ringing", handleCallRinging);
+      sock.off("group-call:incoming", onGroupCallIncoming);
+      sock.off("group-call:participant-joined", onGroupCallParticipantJoined);
+      sock.off("group-call:participant-left", onGroupCallParticipantLeft);
+      sock.off("group-call:participant-media", onGroupCallParticipantMedia);
+      sock.off("group-call:ended", onGroupCallEnded);
+      sock.off("group-call:error", onGroupCallError);
       sock.disconnect();
       socket.current = null;
       hasConnectedOnceRef.current = false;
@@ -646,9 +890,33 @@ export default function Chat() {
     }
   }, []);
 
+  const emitEndCallWithRetry = useCallback(
+    (type, toUsername) => {
+      if (!toUsername) return;
+      const event = type === "voice" ? "end-voice-call" : "end-video-call";
+      const payload = { from: userDetails?.username, to: toUsername };
+      if (socket.current?.connected) {
+        socket.current.emit(event, payload);
+        return;
+      }
+      pendingEndEmitRef.current = { event, payload };
+      if (pendingEndTimerRef.current) clearTimeout(pendingEndTimerRef.current);
+      pendingEndTimerRef.current = setTimeout(() => {
+        pendingEndTimerRef.current = null;
+        const pending = pendingEndEmitRef.current;
+        if (pending && socket.current?.connected) {
+          pendingEndEmitRef.current = null;
+          socket.current.emit(pending.event, pending.payload);
+        }
+      }, 1500);
+    },
+    [userDetails?.username]
+  );
+
   const finalizeCallRecord = useCallback((status) => {
     const callMsgId = activeCallMessageIdRef.current;
-    if (!callMsgId) return;
+    if (!callMsgId || finalizedRef.current) return;
+    finalizedRef.current = true;
     activeCallMessageIdRef.current = null;
     const connectedAt = callConnectedAtRef.current;
     callConnectedAtRef.current = null;
@@ -676,61 +944,127 @@ export default function Chat() {
   }, []);
 
   const cleanupCallState = useCallback(() => {
-    stopRingtone();
-    activeCallMessageIdRef.current = null;
-    callConnectedAtRef.current = null;
-    pendingAcceptRef.current = false;
-    if (noAnswerTimerRef.current) {
-      clearTimeout(noAnswerTimerRef.current);
-      noAnswerTimerRef.current = null;
-    }
-    if (inviteAckTimerRef.current) {
-      clearTimeout(inviteAckTimerRef.current);
-      inviteAckTimerRef.current = null;
-    }
-    if (connectionTimerRef.current) {
-      clearTimeout(connectionTimerRef.current);
-      connectionTimerRef.current = null;
-    }
-    if (durationTimerRef.current) {
-      clearInterval(durationTimerRef.current);
-      durationTimerRef.current = null;
-    }
-    if (activeMediaCallRef.current) {
-      try {
-        activeMediaCallRef.current.close();
-      } catch {
-        // ignore
+    if (endingGuardRef.current) return;
+    endingGuardRef.current = true;
+    try {
+      stopRingtone();
+      activeCallMessageIdRef.current = null;
+      callConnectedAtRef.current = null;
+      pendingAcceptRef.current = false;
+      if (noAnswerTimerRef.current) {
+        clearTimeout(noAnswerTimerRef.current);
+        noAnswerTimerRef.current = null;
       }
-      activeMediaCallRef.current = null;
-    }
-    if (incomingMediaCallRef.current) {
-      try {
-        incomingMediaCallRef.current.close();
-      } catch {
-        // ignore
+      if (incomingTimeoutRef.current) {
+        clearTimeout(incomingTimeoutRef.current);
+        incomingTimeoutRef.current = null;
       }
-      incomingMediaCallRef.current = null;
+      if (inviteAckTimerRef.current) {
+        clearTimeout(inviteAckTimerRef.current);
+        inviteAckTimerRef.current = null;
+      }
+      if (connectionTimerRef.current) {
+        clearTimeout(connectionTimerRef.current);
+        connectionTimerRef.current = null;
+      }
+      if (durationTimerRef.current) {
+        clearInterval(durationTimerRef.current);
+        durationTimerRef.current = null;
+      }
+      if (iceDisconnectTimerRef.current) {
+        clearTimeout(iceDisconnectTimerRef.current);
+        iceDisconnectTimerRef.current = null;
+      }
+      if (statsWatchdogRef.current) {
+        clearInterval(statsWatchdogRef.current);
+        statsWatchdogRef.current = null;
+      }
+      lastInboundBytesRef.current = 0;
+      staleStatsCountRef.current = 0;
+      if (activeMediaCallRef.current) {
+        try {
+          activeMediaCallRef.current.close();
+        } catch {
+          // ignore
+        }
+        activeMediaCallRef.current = null;
+      }
+      if (incomingMediaCallRef.current) {
+        try {
+          incomingMediaCallRef.current.close();
+        } catch {
+          // ignore
+        }
+        incomingMediaCallRef.current = null;
+      }
+      stopAllMediaTracks();
+      setCallDuration(0);
+      setIsMuted(false);
+      setIsCameraOff(false);
+      setRemoteMuted(false);
+      setRemoteCameraOff(false);
+      setMediaError("");
+      setCallPeer(null);
+      setIsCallMinimized(false);
+      setCallState("idle");
+    } finally {
+      endingGuardRef.current = false;
     }
-    stopAllMediaTracks();
-    setCallDuration(0);
-    setIsMuted(false);
-    setIsCameraOff(false);
-    setMediaError("");
-    setCallPeer(null);
-    setIsCallMinimized(false);
-    setCallState("idle");
   }, [stopRingtone, stopAllMediaTracks]);
 
   const attachMediaCallEvents = useCallback(
     (mediaCall, type) => {
       activeMediaCallRef.current = mediaCall;
       const pc = mediaCall.peerConnection;
+      const handleStateFailure = (status = "failed") => {
+        if (callStateRef.current === "idle") return;
+        const p = callPeerRef.current;
+        const t = callTypeRef.current;
+        finalizeCallRecord(status);
+        if (p?.username) {
+          emitEndCallWithRetry(t, p.username);
+        }
+        cleanupCallState();
+      };
+
       if (pc && typeof pc.addEventListener === "function") {
-        pc.addEventListener("iceconnectionstatechange", () => {
-          console.debug("[WebRTC ICE]", pc.iceConnectionState);
-        });
+        const onIceOrConnChange = () => {
+          const ice = pc.iceConnectionState;
+          const conn = pc.connectionState;
+          if (ice === "failed" || conn === "failed") {
+            handleStateFailure("failed");
+            return;
+          }
+          if (ice === "disconnected" || conn === "disconnected") {
+            if (!iceDisconnectTimerRef.current) {
+              iceDisconnectTimerRef.current = setTimeout(() => {
+                iceDisconnectTimerRef.current = null;
+                if (
+                  callStateRef.current !== "idle" &&
+                  (pc.iceConnectionState === "disconnected" ||
+                    pc.connectionState === "disconnected")
+                ) {
+                  handleStateFailure("failed");
+                }
+              }, 8000);
+            }
+            return;
+          }
+          if (
+            ice === "connected" ||
+            ice === "completed" ||
+            conn === "connected"
+          ) {
+            if (iceDisconnectTimerRef.current) {
+              clearTimeout(iceDisconnectTimerRef.current);
+              iceDisconnectTimerRef.current = null;
+            }
+          }
+        };
+        pc.addEventListener("iceconnectionstatechange", onIceOrConnChange);
+        pc.addEventListener("connectionstatechange", onIceOrConnChange);
       }
+
       mediaCall.on("stream", (stream) => {
         if (noAnswerTimerRef.current) {
           clearTimeout(noAnswerTimerRef.current);
@@ -750,6 +1084,14 @@ export default function Chat() {
         if (!callConnectedAtRef.current) {
           callConnectedAtRef.current = new Date().toISOString();
         }
+        const peerName = callPeerRef.current?.username;
+        if (peerName && socket.current?.connected) {
+          socket.current.emit("call-media-state", {
+            to: peerName,
+            muted: isMutedRef.current,
+            cameraOff: isCameraOffRef.current,
+          });
+        }
         if (type === "voice" && remoteAudioRef.current) {
           remoteAudioRef.current.srcObject = stream;
           remoteAudioRef.current.play().catch(() => {});
@@ -760,18 +1102,48 @@ export default function Chat() {
             setCallDuration((d) => d + 1);
           }, 1000);
         }
+        if (pc && typeof pc.getStats === "function" && !statsWatchdogRef.current) {
+          lastInboundBytesRef.current = 0;
+          staleStatsCountRef.current = 0;
+          statsWatchdogRef.current = setInterval(async () => {
+            if (callStateRef.current !== "connected") return;
+            try {
+              const stats = await pc.getStats();
+              let inboundBytes = 0;
+              stats.forEach((report) => {
+                if (report.type === "inbound-rtp") {
+                  inboundBytes += Number(report.bytesReceived || 0);
+                }
+              });
+              if (inboundBytes > lastInboundBytesRef.current) {
+                lastInboundBytesRef.current = inboundBytes;
+                staleStatsCountRef.current = 0;
+              } else {
+                staleStatsCountRef.current += 1;
+                if (staleStatsCountRef.current >= 3) {
+                  handleStateFailure("failed");
+                }
+              }
+            } catch {
+              // ignore transient getStats errors
+            }
+          }, 5000);
+        }
       });
       mediaCall.on("close", () => {
-        cleanupCallState();
+        if (callStateRef.current !== "idle") {
+          finalizeCallRecord(callConnectedAtRef.current ? "completed" : "failed");
+          cleanupCallState();
+        }
       });
       mediaCall.on("error", () => {
-        if (activeCallMessageIdRef.current && callStateRef.current !== "connected") {
-          finalizeCallRecord("failed");
+        if (callStateRef.current !== "idle") {
+          finalizeCallRecord(callConnectedAtRef.current ? "completed" : "failed");
+          cleanupCallState();
         }
-        cleanupCallState();
       });
     },
-    [stopRingtone, cleanupCallState, finalizeCallRecord]
+    [stopRingtone, cleanupCallState, finalizeCallRecord, emitEndCallWithRetry]
   );
 
   // Single PeerJS instance per authenticated session (configured for Render/production)
@@ -824,6 +1196,42 @@ export default function Chat() {
       });
 
       peer.on("call", (incomingCall) => {
+        const meta = incomingCall.metadata || {};
+        if (meta.groupCallId) {
+          const active = groupCallRef.current;
+          const callerUid = String(incomingCall.peer || "").replace(/^rq-/, "");
+          const isValidMember = groupParticipantsRef.current.some(
+            (p) => String(p.userId) === callerUid
+          );
+          if (
+            !active ||
+            String(active.callId) !== String(meta.groupCallId) ||
+            !isValidMember ||
+            !groupLocalStreamRef.current
+          ) {
+            try {
+              incomingCall.close();
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          incomingCall.answer(groupLocalStreamRef.current);
+          groupMediaCallsRef.current.set(callerUid, incomingCall);
+          incomingCall.on("stream", (remoteStream) => {
+            setGroupRemoteStreams((prev) => ({ ...prev, [callerUid]: remoteStream }));
+          });
+          incomingCall.on("close", () => {
+            groupMediaCallsRef.current.delete(callerUid);
+            setGroupRemoteStreams((prev) => {
+              const next = { ...prev };
+              delete next[callerUid];
+              return next;
+            });
+          });
+          return;
+        }
+
         if (
           callStateRef.current !== "idle" &&
           callStateRef.current !== "incoming" &&
@@ -837,7 +1245,6 @@ export default function Chat() {
           return;
         }
 
-        const meta = incomingCall.metadata || {};
         const type = meta.callType === "video" ? "video" : "voice";
 
         if (
@@ -852,7 +1259,10 @@ export default function Chat() {
 
         incomingMediaCallRef.current = incomingCall;
         if (callStateRef.current === "idle") {
-          setCallType(type);
+          finalizedRef.current = false;
+      setRemoteMuted(false);
+      setRemoteCameraOff(false);
+      setCallType(type);
           setCallPeer({
             _id: meta.callerId || "",
             username: meta.callerName || "Incoming caller",
@@ -947,6 +1357,9 @@ export default function Chat() {
         return;
       }
 
+      finalizedRef.current = false;
+      setRemoteMuted(false);
+      setRemoteCameraOff(false);
       setCallType(type);
       setCallPeer(target);
       setMediaError("");
@@ -999,7 +1412,7 @@ export default function Chat() {
               clearTimeout(inviteAckTimerRef.current);
               inviteAckTimerRef.current = null;
             }
-            if (!ack?.ok || ack?.offline || !ack?.delivered) {
+            if (!ack?.ok || (ack?.offline && !ack?.pushed)) {
               finalizeCallRecord("missed");
               toast.info(`${target.username} is offline / unavailable`, {
                 toastId: "call-offline",
@@ -1007,7 +1420,7 @@ export default function Chat() {
               cleanupCallState();
               return;
             }
-            if (callStateRef.current === "outgoing") {
+            if (ack?.delivered && callStateRef.current === "outgoing") {
               setCallState("ringing");
               startRingback();
             }
@@ -1043,7 +1456,7 @@ export default function Chat() {
             toast.info("No answer", { toastId: "call-no-answer" });
             cleanupCallState();
           }
-        }, 30000);
+        }, CALL_RING_TIMEOUT_MS);
       } catch (err) {
         if (activeCallMessageIdRef.current) {
           finalizeCallRecord("failed");
@@ -1058,6 +1471,10 @@ export default function Chat() {
 
   const handleAcceptCall = useCallback(async () => {
     stopRingtone();
+    if (incomingTimeoutRef.current) {
+      clearTimeout(incomingTimeoutRef.current);
+      incomingTimeoutRef.current = null;
+    }
     const type = callTypeRef.current;
     const peer = callPeerRef.current;
     setMediaError("");
@@ -1146,13 +1563,10 @@ export default function Chat() {
         : "cancelled";
     finalizeCallRecord(finalStatus);
     if (peer?.username) {
-      socket.current?.emit(
-        type === "voice" ? "end-voice-call" : "end-video-call",
-        { from: userDetails?.username, to: peer.username }
-      );
+      emitEndCallWithRetry(type, peer.username);
     }
     cleanupCallState();
-  }, [userDetails?.username, cleanupCallState, finalizeCallRecord]);
+  }, [cleanupCallState, finalizeCallRecord, emitEndCallWithRetry]);
 
   const handleToggleMute = useCallback(() => {
     if (!localStreamRef.current) return;
@@ -1161,6 +1575,14 @@ export default function Chat() {
       t.enabled = !nextMuted;
     });
     setIsMuted(nextMuted);
+    const peerName = callPeerRef.current?.username;
+    if (peerName && socket.current?.connected) {
+      socket.current.emit("call-media-state", {
+        to: peerName,
+        muted: nextMuted,
+        cameraOff: isCameraOffRef.current,
+      });
+    }
   }, [isMuted]);
 
   const handleToggleCamera = useCallback(() => {
@@ -1170,6 +1592,14 @@ export default function Chat() {
       t.enabled = !nextOff;
     });
     setIsCameraOff(nextOff);
+    const peerName = callPeerRef.current?.username;
+    if (peerName && socket.current?.connected) {
+      socket.current.emit("call-media-state", {
+        to: peerName,
+        muted: isMutedRef.current,
+        cameraOff: nextOff,
+      });
+    }
   }, [isCameraOff]);
 
   const handleRetryMedia = useCallback(() => {
@@ -1235,6 +1665,10 @@ export default function Chat() {
   );
 
   useEffect(() => {
+    clearMessageCache();
+  }, [currentUser]);
+
+  useEffect(() => {
     if (currentUser) {
       fetchContactsPage(1, { append: false, background: false });
     }
@@ -1293,6 +1727,10 @@ export default function Chat() {
     } catch {
       // ignore transient fetch errors
     }
+  }, [currentUser]);
+
+  useEffect(() => {
+    clearMessageCache();
   }, [currentUser]);
 
   useEffect(() => {
@@ -1833,9 +2271,123 @@ export default function Chat() {
   const [clearTarget, setClearTarget] = useState(null);
   const [isClearingSidebarChat, setIsClearingSidebarChat] = useState(false);
 
+  const prefetchConversation = useCallback(
+    async ({ type, id, name }) => {
+      const uid = userDetails?._id ? String(userDetails._id) : "";
+      const oid = userDetails?.orgId ? String(userDetails.orgId) : "";
+      const cid = id ? String(id) : "";
+      if (!uid || !cid) return;
+      if (getCachedMessages(oid, uid, cid)) return;
+      if (!shouldPrefetch(oid, uid, cid)) return;
+      markPrefetched(oid, uid, cid);
+
+      try {
+        let items = [];
+        let hasMore = false;
+        let nextCursor = null;
+        if (type === "channel") {
+          const res = await axios.get(`${getChannelMessagesRoute}/${cid}/${uid}`, {
+            params: { limit: 30 },
+          });
+          if (!res.data?.success) return;
+          items = res.data.data || [];
+          hasMore = Boolean(res.data.hasMore);
+          nextCursor = res.data.nextCursor || null;
+        } else if (type === "group") {
+          const res = await axios.get(`${getGroupMessagesRoute}/${cid}/${uid}`, {
+            params: { limit: 30 },
+          });
+          if (!res.data?.success) return;
+          items = res.data.data || [];
+          hasMore = Boolean(res.data.hasMore);
+          nextCursor = res.data.nextCursor || null;
+        } else if (name) {
+          const res = await axios.post(getAllMessageRoute, {
+            from: userDetails?.username,
+            to: name,
+            limit: 30,
+          });
+          items = Array.isArray(res.data) ? res.data : res.data?.data || [];
+          hasMore = Boolean(res.data?.hasMore);
+          nextCursor = res.data?.nextCursor || null;
+        } else {
+          return;
+        }
+
+        setCachedMessages(oid, uid, cid, {
+          messages: items,
+          cursor: nextCursor,
+          hasMore,
+        });
+      } catch {
+        // ignore background prefetch failures
+      }
+    },
+    [userDetails?._id, userDetails?.orgId, userDetails?.username]
+  );
+
+  // Sequential prefetch of top 5 Recent conversations after initial sidebar load
+  useEffect(() => {
+    if (!userDetails?._id || contactsLoading) return undefined;
+    if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+      return undefined;
+    }
+    let cancelled = false;
+    const recent = loadRecent(userDetails._id, userDetails.orgId || "").slice(0, 5);
+    (async () => {
+      for (const entry of recent) {
+        if (cancelled) break;
+        if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+          break;
+        }
+        await prefetchConversation({
+          type: entry.type,
+          id: entry.id,
+          name: entry.name,
+        });
+        if (cancelled) break;
+        await new Promise((r) => setTimeout(r, 180));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [userDetails?._id, userDetails?.orgId, contactsLoading, prefetchConversation]);
+
+  // Hover prefetch from sidebar rows (debounced in SidebarItem)
+  useEffect(() => {
+    const onPrefetchHover = (e) => {
+      const label = String(e?.detail?.label || "").trim().toLowerCase();
+      if (!label || !userDetails?._id) return;
+      const contact = (contactsRef.current || []).find(
+        (c) => String(c?.username || "").trim().toLowerCase() === label
+      );
+      if (contact?._id) {
+        prefetchConversation({ type: "dm", id: contact._id, name: contact.username });
+        return;
+      }
+      const grp = (groupChatsRef.current || []).find(
+        (g) => String(g?.chatName || "").trim().toLowerCase() === label
+      );
+      if (grp?._id) {
+        prefetchConversation({ type: "group", id: grp._id, name: grp.chatName });
+        return;
+      }
+      const ch = (channelsRef.current || []).find(
+        (c) => String(c?.name || "").trim().toLowerCase() === label
+      );
+      if (ch?._id) {
+        prefetchConversation({ type: "channel", id: ch._id, name: ch.name });
+      }
+    };
+    window.addEventListener("rq-prefetch-conv", onPrefetchHover);
+    return () => window.removeEventListener("rq-prefetch-conv", onPrefetchHover);
+  }, [userDetails?._id, prefetchConversation]);
+
   const handleConversationCleared = useCallback((conversationType, conversationId) => {
     const cid = String(conversationId || "");
     if (!cid) return;
+    invalidateMessageCache(userDetails?.orgId, userDetails?._id, cid);
     setNotifications((prev) =>
       prev.map((n) =>
         String(n?.conversationId || "") === cid && !n.isRead
@@ -1973,14 +2525,301 @@ export default function Chat() {
 
 
 
+  const cleanupGroupCall = useCallback(() => {
+    stopRingtone();
+    for (const mc of groupMediaCallsRef.current.values()) {
+      try {
+        mc.close();
+      } catch {
+        // ignore
+      }
+    }
+    groupMediaCallsRef.current.clear();
+    if (groupLocalStreamRef.current) {
+      groupLocalStreamRef.current.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // ignore
+        }
+      });
+      groupLocalStreamRef.current = null;
+    }
+    groupCallRef.current = null;
+    groupParticipantsRef.current = [];
+    setGroupLocalStream(null);
+    setGroupRemoteStreams({});
+    setGroupParticipants([]);
+    setGroupMuted(false);
+    setGroupCameraOff(false);
+    setGroupCall(null);
+  }, [stopRingtone]);
+
+  const callExistingGroupPeers = useCallback((existingList, callId, chatId, type, stream) => {
+    if (!peerRef.current || !stream) return;
+    for (const p of existingList || []) {
+      const targetUid = String(p.userId || "");
+      if (!targetUid || targetUid === String(userDetails?._id || "")) continue;
+      if (groupMediaCallsRef.current.has(targetUid)) continue;
+      const mc = peerRef.current.call(p.peerId || `rq-${targetUid}`, stream, {
+        metadata: {
+          groupCallId: callId,
+          chatId,
+          callType: type,
+        },
+      });
+      if (!mc) continue;
+      groupMediaCallsRef.current.set(targetUid, mc);
+      mc.on("stream", (remoteStream) => {
+        setGroupRemoteStreams((prev) => ({ ...prev, [targetUid]: remoteStream }));
+      });
+      mc.on("close", () => {
+        groupMediaCallsRef.current.delete(targetUid);
+        setGroupRemoteStreams((prev) => {
+          const next = { ...prev };
+          delete next[targetUid];
+          return next;
+        });
+      });
+    }
+  }, [userDetails?._id]);
+
+  const handleStartGroupCall = useCallback(
+    async (targetGroup, type = "voice") => {
+      if (!targetGroup?._id || !userDetails?._id) return;
+      if (callStateRef.current !== "idle" || groupCallRef.current) {
+        toast.info("You are already in a call", { toastId: "call-busy" });
+        return;
+      }
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: type === "video",
+        });
+        groupLocalStreamRef.current = stream;
+        setGroupLocalStream(stream);
+        setGroupMuted(false);
+        setGroupCameraOff(type !== "video");
+
+        let callMessageId = null;
+        try {
+          const msgRes = await axios.post(
+            type === "video" ? GroupvideoCallRoute : GroupvoiceCallRoute,
+            {
+              chatId: targetGroup._id,
+              sender: userDetails._id,
+              message: type === "video" ? "Group Video Call" : "Group Voice Call",
+            }
+          );
+          callMessageId = msgRes.data?.data?._id || null;
+        } catch {
+          // non-fatal
+        }
+
+        socket.current?.emit(
+          "group-call:start",
+          {
+            chatId: String(targetGroup._id),
+            type,
+            ...(callMessageId ? { callMessageId } : {}),
+          },
+          (ack) => {
+            if (!ack?.ok) {
+              cleanupGroupCall();
+              if (ack?.code === "ALREADY_ACTIVE") {
+                toast.info("A call is already active in this group", {
+                  toastId: "group-call-active",
+                });
+              } else {
+                toast.error("Could not start group call", {
+                  toastId: "group-call-start-err",
+                });
+              }
+              return;
+            }
+            const nextCall = {
+              callId: ack.callId,
+              chatId: String(targetGroup._id),
+              groupName: targetGroup.chatName || "Group",
+              type,
+            };
+            groupCallRef.current = nextCall;
+            groupParticipantsRef.current = ack.participants || [];
+            setGroupCall(nextCall);
+            setGroupParticipants(ack.participants || []);
+          }
+        );
+      } catch (err) {
+        cleanupGroupCall();
+        toast.error(getMediaErrorMessage(err), { toastId: "group-media-err" });
+      }
+    },
+    [userDetails?._id, cleanupGroupCall]
+  );
+
+  const handleJoinGroupCall = useCallback(
+    async (targetGroupOrInvite, explicitType = null) => {
+      const chatId = String(
+        targetGroupOrInvite?.chatId || targetGroupOrInvite?._id || ""
+      );
+      if (!chatId || !userDetails?._id) return;
+      const type = explicitType || targetGroupOrInvite?.type || "voice";
+      const groupName =
+        targetGroupOrInvite?.groupName || targetGroupOrInvite?.chatName || "Group";
+
+      stopRingtone();
+      setIncomingGroupCall(null);
+
+      if (callStateRef.current !== "idle" || groupCallRef.current) {
+        toast.info("You are already in a call", { toastId: "call-busy" });
+        return;
+      }
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: type === "video",
+        });
+        groupLocalStreamRef.current = stream;
+        setGroupLocalStream(stream);
+        setGroupMuted(false);
+        setGroupCameraOff(type !== "video");
+
+        socket.current?.emit("group-call:join", { chatId }, (ack) => {
+          if (!ack?.ok) {
+            cleanupGroupCall();
+            toast.error(
+              ack?.code === "FULL"
+                ? "Group call is full"
+                : "Could not join group call",
+              { toastId: "group-join-err" }
+            );
+            return;
+          }
+          const selfEntry = {
+            userId: String(userDetails._id),
+            name: userDetails.username || "You",
+            avatar: userDetails.profilePicture || "",
+            peerId: `rq-${userDetails._id}`,
+            muted: false,
+            cameraOff: type !== "video",
+          };
+          const allParticipants = [...(ack.participants || []), selfEntry];
+          const nextCall = { callId: ack.callId, chatId, groupName, type };
+          groupCallRef.current = nextCall;
+          groupParticipantsRef.current = allParticipants;
+          setGroupCall(nextCall);
+          setGroupParticipants(allParticipants);
+          setActiveGroupCallStatus(null);
+          callExistingGroupPeers(ack.participants || [], ack.callId, chatId, type, stream);
+        });
+      } catch (err) {
+        cleanupGroupCall();
+        toast.error(getMediaErrorMessage(err), { toastId: "group-media-err" });
+      }
+    },
+    [userDetails?._id, userDetails?.username, userDetails?.profilePicture, stopRingtone, cleanupGroupCall, callExistingGroupPeers]
+  );
+
+  const handleDeclineGroupCall = useCallback(
+    (invite, { silent = false } = {}) => {
+      stopRingtone();
+      setIncomingGroupCall(null);
+      if (!silent && invite?.chatId && socket.current?.connected) {
+        socket.current.emit("group-call:decline", {
+          chatId: String(invite.chatId),
+        });
+      }
+    },
+    [stopRingtone]
+  );
+
+  const handleLeaveGroupCall = useCallback(() => {
+    const active = groupCallRef.current;
+    if (active?.chatId && socket.current?.connected) {
+      socket.current.emit("group-call:leave", { chatId: active.chatId });
+    }
+    cleanupGroupCall();
+  }, [cleanupGroupCall]);
+
+  const handleToggleGroupMute = useCallback(() => {
+    if (!groupLocalStreamRef.current || !groupCallRef.current) return;
+    const nextMuted = !groupMuted;
+    groupLocalStreamRef.current.getAudioTracks().forEach((t) => {
+      t.enabled = !nextMuted;
+    });
+    setGroupMuted(nextMuted);
+    setGroupParticipants((prev) =>
+      prev.map((p) =>
+        String(p.userId) === String(userDetails?._id)
+          ? { ...p, muted: nextMuted }
+          : p
+      )
+    );
+    socket.current?.emit("group-call:media-state", {
+      chatId: groupCallRef.current.chatId,
+      muted: nextMuted,
+      cameraOff: groupCameraOff,
+    });
+  }, [groupMuted, groupCameraOff, userDetails?._id]);
+
+  const handleToggleGroupCamera = useCallback(() => {
+    if (!groupLocalStreamRef.current || !groupCallRef.current) return;
+    const nextOff = !groupCameraOff;
+    groupLocalStreamRef.current.getVideoTracks().forEach((t) => {
+      t.enabled = !nextOff;
+    });
+    setGroupCameraOff(nextOff);
+    setGroupParticipants((prev) =>
+      prev.map((p) =>
+        String(p.userId) === String(userDetails?._id)
+          ? { ...p, cameraOff: nextOff }
+          : p
+      )
+    );
+    socket.current?.emit("group-call:media-state", {
+      chatId: groupCallRef.current.chatId,
+      muted: groupMuted,
+      cameraOff: nextOff,
+    });
+  }, [groupCameraOff, groupMuted, userDetails?._id]);
+
+  useEffect(() => {
+    if (!currentChat?._id || !currentChat?.isGroupChat || !socket.current?.connected) {
+      setActiveGroupCallStatus(null);
+      return;
+    }
+    const cid = String(currentChat._id);
+    socket.current.emit("group-call:status", { chatId: cid }, (ack) => {
+      if (ack?.active) {
+        setActiveGroupCallStatus({ ...ack, chatId: cid });
+      } else {
+        setActiveGroupCallStatus(null);
+      }
+    });
+  }, [currentChat?._id, currentChat?.isGroupChat, socketStatus, socketReconnectKey]);
+
   const handleOpenSidebar = useCallback(() => setMobileSidebarOpen(true), []);
   const handleStartVoiceCall = useCallback(
-    (target) => handleStartCall(target, "voice"),
-    [handleStartCall]
+    (target) => {
+      if (target?.isGroupChat) {
+        handleStartGroupCall(target, "voice");
+        return;
+      }
+      handleStartCall(target, "voice");
+    },
+    [handleStartCall, handleStartGroupCall]
   );
   const handleStartVideoCall = useCallback(
-    (target) => handleStartCall(target, "video"),
-    [handleStartCall]
+    (target) => {
+      if (target?.isGroupChat) {
+        handleStartGroupCall(target, "video");
+        return;
+      }
+      handleStartCall(target, "video");
+    },
+    [handleStartCall, handleStartGroupCall]
   );
   const handleClearInitialThread = useCallback(() => setInitialThreadParentId(null), []);
   const handleClearJumpToMessage = useCallback(() => setJumpToMessageId(null), []);
@@ -2260,7 +3099,10 @@ export default function Chat() {
               socketReconnectKey={socketReconnectKey}
               onStartVoiceCall={handleStartVoiceCall}
               onStartVideoCall={handleStartVideoCall}
-              isCallCoveringChat={callState !== "idle" && !isCallMinimized}
+              isCallCoveringChat={(callState !== "idle" && !isCallMinimized) || Boolean(groupCall)}
+              isAnyCallActive={callState !== "idle" || Boolean(groupCall)}
+              activeGroupCallStatus={activeGroupCallStatus}
+              onJoinGroupCall={handleJoinGroupCall}
               savedMessageIds={savedMessageIds}
               onToggleSave={handleToggleSave}
               initialThreadParentId={initialThreadParentId}
@@ -2282,6 +3124,35 @@ export default function Chat() {
         onClose={() => setClearTarget(null)}
       />
 
+      {incomingGroupCall && (
+        <Suspense fallback={null}>
+          <IncomingGroupCall
+            invite={incomingGroupCall}
+            timeoutMs={CALL_RING_TIMEOUT_MS}
+            onJoin={handleJoinGroupCall}
+            onDecline={handleDeclineGroupCall}
+          />
+        </Suspense>
+      )}
+
+      {groupCall && (
+        <Suspense fallback={null}>
+          <GroupCallModal
+            open={Boolean(groupCall)}
+            call={groupCall}
+            currentUserId={userDetails?._id}
+            participants={groupParticipants}
+            localStream={groupLocalStream}
+            remoteStreams={groupRemoteStreams}
+            isMuted={groupMuted}
+            isCameraOff={groupCameraOff}
+            onToggleMute={handleToggleGroupMute}
+            onToggleCamera={handleToggleGroupCamera}
+            onLeave={handleLeaveGroupCall}
+          />
+        </Suspense>
+      )}
+
       {callState !== "idle" && (
         <Suspense fallback={null}>
           <VoiceCallModal
@@ -2290,6 +3161,7 @@ export default function Chat() {
             peer={callPeer}
             callDuration={callDuration}
             isMuted={isMuted}
+            remoteMuted={remoteMuted}
             mediaError={mediaError}
             onAccept={handleAcceptCall}
             onReject={handleRejectCall}
@@ -2307,6 +3179,8 @@ export default function Chat() {
             callDuration={callDuration}
             isMuted={isMuted}
             isCameraOff={isCameraOff}
+            remoteMuted={remoteMuted}
+            remoteCameraOff={remoteCameraOff}
             localStream={localStream}
             remoteStream={remoteStream}
             mediaError={mediaError}

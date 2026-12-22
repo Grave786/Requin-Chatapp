@@ -1,0 +1,42 @@
+import apiClient from "./client";
+
+export async function registerDeviceApi({
+  token,
+  deviceId,
+  platform = "android",
+  appVersion = "",
+} = {}) {
+  const res = await apiClient.post("/api/devices/register", {
+    token,
+    deviceId,
+    platform,
+    appVersion,
+  });
+  return res.data;
+}
+
+export async function unregisterDeviceApi({ token } = {}) {
+  if (!token) return;
+  await apiClient.delete("/api/devices/unregister", {
+    data: { token },
+  });
+}
+
+export async function getDevicePrefsApi(deviceId) {
+  const res = await apiClient.get("/api/devices/prefs", {
+    params: { deviceId },
+  });
+  return res.data?.prefs || {
+    messages: true,
+    calls: true,
+    showPreview: true,
+  };
+}
+
+export async function updateDevicePrefsApi({ deviceId, prefs } = {}) {
+  const res = await apiClient.put("/api/devices/prefs", {
+    deviceId,
+    prefs,
+  });
+  return res.data?.prefs || prefs;
+}

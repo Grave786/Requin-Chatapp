@@ -7,12 +7,8 @@ import {
   Text,
   View,
 } from "react-native";
-import {
-  AudioModule,
-  RecordingPresets,
-  setAudioModeAsync,
-  useAudioRecorder,
-} from "expo-audio";
+import { AudioModule, RecordingPresets, setAudioModeAsync, useAudioRecorder } from "expo-audio";
+import { File } from "expo-file-system";
 import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../theme/theme";
 import { useAlert } from "./AppAlert";
@@ -157,10 +153,28 @@ export default function VoiceRecorder({ onSend, onCancel }) {
           cancelText: "Discard",
         });
         if (keep) {
+          let recordedSize = 0;
+          try {
+            const f = new File(uri);
+            if (f.exists) {
+              recordedSize = Number(f.size || 0);
+            }
+          } catch {
+            recordedSize = 0;
+          }
+          if (recordedSize <= 0) {
+            showAlert({
+              type: "danger",
+              title: "Recording failed",
+              message: "Voice recording could not be saved. Please try again.",
+            });
+            onCancel?.();
+            return;
+          }
           onSend?.({
             uri,
             name: `voice-${Date.now()}.m4a`,
-            size: 0,
+            size: recordedSize,
             type: "audio/mp4",
             durationSec: dur,
           });
@@ -210,10 +224,30 @@ export default function VoiceRecorder({ onSend, onCancel }) {
       return;
     }
 
+    let recordedSize = 0;
+    try {
+      const f = new File(uri);
+      if (f.exists) {
+        recordedSize = Number(f.size || 0);
+      }
+    } catch {
+      recordedSize = 0;
+    }
+
+    if (recordedSize <= 0) {
+      showAlert({
+        type: "danger",
+        title: "Recording failed",
+        message: "Voice recording could not be saved. Please try again.",
+      });
+      onCancel?.();
+      return;
+    }
+
     onSend?.({
       uri,
       name: `voice-${Date.now()}.m4a`,
-      size: 0,
+      size: recordedSize,
       type: "audio/mp4",
       durationSec: dur,
     });

@@ -24,6 +24,7 @@ const ChatInput = ({
   onTypingStart,
   onTypingStop,
   onFilesSelected,
+  onFeedbackSent,
 }) => {
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [msg, setMsg] = useState("");
@@ -428,6 +429,17 @@ const hasVisibleMessageText = (val) =>
       <FeedbackModal
         open={feedbackOpen}
         onClose={() => setFeedbackOpen(false)}
+        conversationType={
+          currentChat?.isGroupChat
+            ? "group"
+            : currentChat?.isChannel
+            ? "channel"
+            : "dm"
+        }
+        conversationId={
+          currentChat?._id || currentChat?.id || currentChat?.username || ""
+        }
+        onSubmitted={onFeedbackSent}
       />
 
       {handleMic && (

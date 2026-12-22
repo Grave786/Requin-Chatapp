@@ -1,15 +1,45 @@
 import React from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Image, Pressable, StyleSheet, Text, View } from "react-native";
 import { useTheme } from "../theme/theme";
+import { stripRichText } from "../utils/richText";
+
+const QUOTE_COLORS = [
+  "#0F766E",
+  "#2563EB",
+  "#9333EA",
+  "#D97706",
+  "#DB2777",
+  "#059669",
+  "#4F46E5",
+  "#DC2626",
+];
+
+function getQuoteSenderColor(key = "") {
+  const str = String(key || "");
+  let hash = 0;
+  for (let i = 0; i < str.length; i++) {
+    hash = (hash * 31 + str.charCodeAt(i)) | 0;
+  }
+  return QUOTE_COLORS[Math.abs(hash) % QUOTE_COLORS.length];
+}
 
 export function ReplyQuoteInBubble({ replyTo, onPress }) {
-  const { colors } = useTheme();
+  const { theme } = useTheme();
   if (!replyTo || !replyTo.messageId) return null;
 
   const isDeleted = replyTo.type === "deleted";
   const snippet = isDeleted
     ? "Message deleted"
-    : String(replyTo.snippet || "Message").split(/\r?\n/)[0];
+    : stripRichText(String(replyTo.snippet || "Message"));
+  const senderColor = getQuoteSenderColor(
+    replyTo.senderId || replyTo.senderName || "Unknown"
+  );
+  const thumbUri =
+    !isDeleted &&
+    (replyTo.type === "image" || replyTo.type === "video") &&
+    replyTo.thumbnailUrl
+      ? String(replyTo.thumbnailUrl)
+      : "";
 
   return (
     <Pressable
@@ -17,25 +47,37 @@ export function ReplyQuoteInBubble({ replyTo, onPress }) {
       style={[
         styles.quoteBox,
         {
-          backgroundColor: colors.panel,
-          borderColor: colors.border,
-          borderLeftColor: colors.accent,
+          backgroundColor: theme.surfaceAlt,
+          borderColor: theme.border,
+          borderLeftColor: senderColor,
         },
       ]}
     >
-      <Text numberOfLines={1} style={[styles.quoteSender, { color: colors.accent }]}>
-        {replyTo.senderName || "Unknown member"}
-      </Text>
-      <Text
-        numberOfLines={1}
-        style={[
-          styles.quoteSnippet,
-          { color: colors.muted },
-          isDeleted ? styles.italic : null,
-        ]}
-      >
-        {snippet}
-      </Text>
+      <View style={styles.quoteContent}>
+        <Text
+          numberOfLines={1}
+          style={[styles.quoteSender, { color: senderColor }]}
+        >
+          {replyTo.senderName || "Unknown member"}
+        </Text>
+        <Text
+          numberOfLines={2}
+          style={[
+            styles.quoteSnippet,
+            { color: theme.textSecondary },
+            isDeleted ? styles.italic : null,
+          ]}
+        >
+          {snippet}
+        </Text>
+      </View>
+      {thumbUri ? (
+        <Image
+          source={{ uri: thumbUri }}
+          style={[styles.thumb, { backgroundColor: theme.border }]}
+          resizeMode="cover"
+        />
+      ) : null}
     </Pressable>
   );
 }
@@ -60,7 +102,7 @@ export function ComposerReplyBar({ replyingTo, onCancel }) {
           Replying to {replyingTo.senderName || "Unknown member"}
         </Text>
         <Text numberOfLines={1} style={[styles.quoteSnippet, { color: colors.muted }]}>
-          {String(replyingTo.snippet || "Message").split(/\r?\n/)[0]}
+          {stripRichText(String(replyingTo.snippet || "Message").split(/\r?\n/)[0])}
         </Text>
       </View>
       <Pressable onPress={onCancel} style={styles.closeBtn}>
@@ -72,12 +114,24 @@ export function ComposerReplyBar({ replyingTo, onCancel }) {
 
 const styles = StyleSheet.create({
   quoteBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
     borderRadius: 8,
     borderWidth: StyleSheet.hairlineWidth,
     borderLeftWidth: 3,
     paddingHorizontal: 8,
     paddingVertical: 6,
     marginBottom: 6,
+  },
+  quoteContent: {
+    flex: 1,
+    minWidth: 0,
+  },
+  thumb: {
+    width: 40,
+    height: 40,
+    borderRadius: 6,
   },
   quoteSender: {
     fontSize: 11.5,

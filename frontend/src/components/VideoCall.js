@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Video,
   VideoOff,
@@ -26,6 +26,8 @@ export function VideoCallModal({
   callDuration,
   isMuted,
   isCameraOff,
+  remoteMuted = false,
+  remoteCameraOff = false,
   localStream,
   remoteStream,
   mediaError,
@@ -41,6 +43,29 @@ export function VideoCallModal({
 }) {
   const localVideoRef = useRef(null);
   const remoteVideoRef = useRef(null);
+  const [, setTrackTick] = useState(0);
+
+  useEffect(() => {
+    if (!remoteStream) return undefined;
+    const bump = () => setTrackTick((t) => t + 1);
+    const tracks = remoteStream.getVideoTracks();
+    tracks.forEach((t) => {
+      t.addEventListener?.("mute", bump);
+      t.addEventListener?.("unmute", bump);
+      t.addEventListener?.("ended", bump);
+    });
+    remoteStream.addEventListener?.("addtrack", bump);
+    remoteStream.addEventListener?.("removetrack", bump);
+    return () => {
+      tracks.forEach((t) => {
+        t.removeEventListener?.("mute", bump);
+        t.removeEventListener?.("unmute", bump);
+        t.removeEventListener?.("ended", bump);
+      });
+      remoteStream.removeEventListener?.("addtrack", bump);
+      remoteStream.removeEventListener?.("removetrack", bump);
+    };
+  }, [remoteStream]);
 
   useEffect(() => {
     if (localVideoRef.current) {
@@ -66,7 +91,10 @@ export function VideoCallModal({
   const isError = callState === "error";
   const hasRemoteVideo =
     Boolean(remoteStream) &&
-    remoteStream.getVideoTracks().some((t) => t.enabled && t.readyState === "live");
+    !remoteCameraOff &&
+    remoteStream
+      .getVideoTracks()
+      .some((t) => t.enabled && !t.muted && t.readyState === "live");
 
   const statusText =
     callState === "outgoing"
@@ -97,15 +125,28 @@ export function VideoCallModal({
             size={36}
           />
           <div className="min-w-0">
-            <h2 className="text-sm font-semibold text-rq-text truncate">
-              {peer?.username || "Unknown User"}
-            </h2>
+            <div className="flex items-center gap-1.5">
+              <h2 className="text-sm font-semibold text-rq-text truncate">
+                {peer?.username || "Unknown User"}
+              </h2>
+              {isConnected && remoteMuted && (
+                <span
+                  title={`${peer?.username || "User"} is muted`}
+                  className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-red-500/15 text-red-500 shrink-0"
+                >
+                  <MicOff size={10} />
+                </span>
+              )}
+            </div>
             <p
               className={`text-xs ${
                 isConnected ? "text-rq-accent font-medium tabular-nums" : "text-rq-muted"
               }`}
             >
               {statusText}
+              {isConnected && remoteMuted
+                ? ` · ${peer?.username || "User"} is muted`
+                : ""}
             </p>
           </div>
         </div>
@@ -150,7 +191,11 @@ export function VideoCallModal({
               <p className="text-base font-semibold text-rq-text">
                 {peer?.username || "Unknown User"}
               </p>
-              <p className="text-xs text-rq-muted">{statusText}</p>
+              <p className="text-xs text-rq-muted">
+                {isConnected && (remoteCameraOff || remoteStream)
+                  ? "Camera off"
+                  : statusText}
+              </p>
             </div>
           )}
 
@@ -217,6 +262,12 @@ export function VideoCallModal({
       {/* Bottom Control Bar */}
       {!isError && (
         <div className="h-20 px-6 border-t border-rq-line bg-rq-sidebar flex items-center justify-center gap-5 shrink-0">
+          {isConnected && isMuted && (
+            <span className="hidden sm:inline-flex items-center gap-1 rounded-full border border-red-500/30 bg-red-500/15 px-2.5 py-1 text-xs font-medium text-red-500">
+              <MicOff size={12} />
+              <span>You are muted</span>
+            </span>
+          )}
           {callState === "incoming" ? (
             <>
               <button

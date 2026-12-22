@@ -1,8 +1,9 @@
-import React from "react";
+import React, { useRef } from "react";
 import { Pressable, StatusBar, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../theme/theme";
+import { useCall } from "../calls/CallContext";
 import Avatar from "./Avatar";
 
 export default function ChatHeader({
@@ -20,7 +21,22 @@ export default function ChatHeader({
 }) {
   const insets = useSafeAreaInsets();
   const { theme } = useTheme();
-  const paddingTop = Math.max(insets.top, StatusBar.currentHeight || 0) + 8;
+  const { callBannerVisible } = useCall();
+  const menuBtnRef = useRef(null);
+  const paddingTop = callBannerVisible
+    ? 8
+    : Math.max(insets.top, StatusBar.currentHeight || 0) + 8;
+
+  const handlePressMenu = () => {
+    if (!onPressMenu) return;
+    if (menuBtnRef.current?.measureInWindow) {
+      menuBtnRef.current.measureInWindow((x, y, width, height) => {
+        onPressMenu({ x, y, width, height, bottom: y + height });
+      });
+    } else {
+      onPressMenu(null);
+    }
+  };
 
   return (
     <View
@@ -62,7 +78,7 @@ export default function ChatHeader({
             src={avatar}
             name={title}
             size="sm"
-            iconText={type === "channel" ? "#" : ""}
+            type={type}
           />
           <View style={styles.textWrap}>
             <Text
@@ -85,10 +101,10 @@ export default function ChatHeader({
           </View>
         </Pressable>
 
-        {(right || onPressMenu || (type === "dm" && (onVoiceCall || onVideoCall))) ? (
+        {(right || onPressMenu || ((type === "dm" || type === "group") && (onVoiceCall || onVideoCall))) ? (
           <View style={styles.rightSlot}>
             {right}
-            {type === "dm" && onVoiceCall ? (
+            {(type === "dm" || type === "group") && onVoiceCall ? (
               <Pressable
                 onPress={onVoiceCall}
                 hitSlop={6}
@@ -106,7 +122,7 @@ export default function ChatHeader({
                 />
               </Pressable>
             ) : null}
-            {type === "dm" && onVideoCall ? (
+            {(type === "dm" || type === "group") && onVideoCall ? (
               <Pressable
                 onPress={onVideoCall}
                 hitSlop={6}
@@ -126,7 +142,8 @@ export default function ChatHeader({
             ) : null}
             {onPressMenu ? (
               <Pressable
-                onPress={onPressMenu}
+                ref={menuBtnRef}
+                onPress={handlePressMenu}
                 hitSlop={6}
                 android_ripple={{ color: theme.surfaceAlt, borderless: true }}
                 style={({ pressed }) => [
