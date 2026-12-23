@@ -1,4 +1,5 @@
 import axios from "axios";
+import { getStoredToken } from "./authStorage";
 import {
   uploadsConfigRoute,
   uploadsInitRoute,
@@ -27,7 +28,15 @@ export async function fetchUploadConfig() {
   return FALLBACK_MAX_UPLOAD_BYTES;
 }
 
-function uploadBlobWithXhr({ url, blob, contentType, onProgress, signal, registerXhr }) {
+function uploadBlobWithXhr({
+  url,
+  blob,
+  contentType,
+  authHeader,
+  onProgress,
+  signal,
+  registerXhr,
+}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       const err = new Error("Aborted");
@@ -49,6 +58,9 @@ function uploadBlobWithXhr({ url, blob, contentType, onProgress, signal, registe
     signal?.addEventListener("abort", onAbortSignal, { once: true });
 
     xhr.open("PUT", url, true);
+    if (authHeader) {
+      xhr.setRequestHeader("Authorization", authHeader);
+    }
     if (contentType) {
       xhr.setRequestHeader("Content-Type", contentType);
     }
@@ -158,10 +170,20 @@ export async function uploadFileDirectToSpaces(
 
   try {
     if (mode === "single") {
+      const dataUrl = uploadsInitRoute.replace(
+        /\/init$/,
+        `/${encodeURIComponent(uploadId)}/data`
+      );
+      const token = getStoredToken();
+      const authHeader =
+        axios.defaults.headers.common?.Authorization ||
+        (token ? `Bearer ${token}` : "");
+
       await uploadBlobWithXhr({
-        url: putUrl,
+        url: dataUrl,
         blob: file,
-        contentType: file.type || "application/octet-stream",
+        contentType: "application/octet-stream",
+        authHeader,
         onProgress: (loaded) => {
           onProgress?.({
             loaded,

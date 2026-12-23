@@ -1,5 +1,6 @@
 const crypto = require("crypto");
 const path = require("path");
+const { PassThrough } = require("stream");
 const express = require("express");
 const mongoose = require("mongoose");
 const router = express.Router();
@@ -301,6 +302,7 @@ router.post(
           fileName: cleanName,
           declaredSize: numericSize,
           mimeType: rawMime || safeContentType,
+          contentType: safeContentType,
           completed: false,
           createdAt: Date.now(),
           expiresAt: Date.now() + UPLOAD_SESSION_TTL_MS,
@@ -380,6 +382,121 @@ router.post(
       return res
         .status(500)
         .json({ status: false, msg: "Failed to initialize upload" });
+    }
+  }
+);
+
+router.put(
+  "/:uploadId/data",
+  requirePermission("chat:file", "chat:send"),
+  async (req, res) => {
+    const userId = String(req.identity?.subjectId || "");
+    const uploadId = String(req.params.uploadId || "");
+    const session = uploadSessions.get(uploadId);
+
+    if (
+      !session ||
+      session.userId !== userId ||
+      session.completed ||
+      Date.now() > session.expiresAt
+    ) {
+      return res
+        .status(404)
+        .json({ status: false, msg: "Upload session not found or expired" });
+    }
+
+    if (!process.env.AWS_BUCKETNAME) {
+      return res
+        .status(500)
+        .json({ status: false, msg: "File storage is not configured" });
+    }
+
+    const pass = new PassThrough();
+    let bytesReceived = 0;
+    let abortedOrFailed = false;
+    let sizeExceeded = false;
+
+    const releaseSlot = async () => {
+      await abortSpacesUploadIfActive(session);
+      uploadSessions.delete(session.uploadId);
+    };
+
+    const onAbort = () => {
+      if (abortedOrFailed) return;
+      abortedOrFailed = true;
+      req.unpipe(pass);
+      pass.destroy(new Error("Client aborted upload"));
+      releaseSlot().catch(() => {});
+    };
+
+    req.on("aborted", onAbort);
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        onAbort();
+      }
+    });
+
+    req.on("data", (chunk) => {
+      bytesReceived += chunk.length;
+      if (bytesReceived > MAX_UPLOAD_BYTES && !sizeExceeded) {
+        sizeExceeded = true;
+        abortedOrFailed = true;
+        req.unpipe(pass);
+        const err = new Error("File exceeds maximum allowed size");
+        err.statusCode = 413;
+        pass.destroy(err);
+      }
+    });
+
+    req.on("error", (err) => {
+      if (abortedOrFailed) return;
+      abortedOrFailed = true;
+      pass.destroy(err);
+    });
+
+    req.pipe(pass);
+
+    try {
+      const uploaded = await s3
+        .upload({
+          Bucket: process.env.AWS_BUCKETNAME,
+          Key: session.key,
+          Body: pass,
+          ContentType:
+            session.contentType ||
+            session.mimeType ||
+            "application/octet-stream",
+        })
+        .promise();
+
+      if (abortedOrFailed || sizeExceeded) {
+        await releaseSlot();
+        if (!res.headersSent) {
+          return res.status(sizeExceeded ? 413 : 499).json({
+            status: false,
+            msg: sizeExceeded
+              ? "File exceeds maximum allowed size"
+              : "Upload aborted",
+          });
+        }
+        return;
+      }
+
+      return res.status(200).json({
+        status: true,
+        etag: uploaded?.ETag || "",
+      });
+    } catch (err) {
+      await releaseSlot();
+      if (!res.headersSent) {
+        const status = sizeExceeded || err?.statusCode === 413 ? 413 : 500;
+        return res.status(status).json({
+          status: false,
+          msg: sizeExceeded
+            ? "File exceeds maximum allowed size"
+            : "Failed to upload file data",
+        });
+      }
     }
   }
 );
