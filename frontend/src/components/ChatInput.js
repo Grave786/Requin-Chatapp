@@ -302,10 +302,7 @@ const hasVisibleMessageText = (val) =>
                 return;
               }
             }
-            const isTouchDevice =
-              typeof window !== "undefined" &&
-              ("ontouchstart" in window || navigator.maxTouchPoints > 0);
-            if (e.key === "Enter" && !e.shiftKey && !isTouchDevice) {
+            if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
               sendChat(e);
             }
