@@ -50,7 +50,9 @@
         "expo-notifications",
         {
           "color": "#00A884",
-          "sounds": ["./assets/ringtone.mp3"]
+          "sounds": [
+            "./assets/ringtone.mp3"
+          ]
         }
       ],
       [
@@ -59,7 +61,9 @@
           "cameraPermission": "Requin Chat needs camera access for video calls",
           "microphonePermission": "Requin Chat needs microphone access for calls and voice messages"
         }
-      ]
+      ],
+      "expo-font",
+      "expo-asset"
     ],
     "extra": {
       "eas": {
