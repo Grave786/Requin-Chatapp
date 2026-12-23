@@ -319,6 +319,7 @@ async function sendFcmCallInvite({
   callerId = "",
   callMessageId = "",
   conversationId = "",
+  ttlMs = 40000,
 }) {
   const uid = String(calleeId || "").trim();
   if (!uid) return false;
@@ -347,7 +348,7 @@ async function sendFcmCallInvite({
       },
       android: {
         priority: "high",
-        ttl: 30000,
+        ttl: Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0 ? Number(ttlMs) : 40000,
         notification: {
           channelId: "calls",
         },

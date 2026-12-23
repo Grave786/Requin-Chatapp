@@ -52,7 +52,7 @@
         "expo-notifications",
         {
           "color": "#00A884",
-          "sounds": ["./assets/sounds/ringtone.mp3"]
+          "sounds": ["./assets/ringtone.mp3"]
         }
       ],
       [

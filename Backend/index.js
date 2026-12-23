@@ -229,9 +229,38 @@ process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
 process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 
 const CALL_RING_TIMEOUT_MS = 40000;
+const MAX_PENDING_INVITES = 500;
 global.onlineUsers = new Map();
 const onlineUserSockets = new Map(); // username -> Set<socketId>
-const pendingCallInvites = new Map(); // username -> { eventName, payload, callerUsername, expiresAt }
+const pendingCallInvites = new Map(); // normalized username -> { calleeId, eventName, payload, callerUsername, expiresAt }
+
+function normalizeInviteKey(name) {
+  return String(name || "").trim().toLowerCase();
+}
+
+function setPendingInvite(targetName, invite) {
+  const key = normalizeInviteKey(targetName);
+  if (!key) return;
+  if (pendingCallInvites.has(key)) {
+    pendingCallInvites.delete(key);
+  } else if (pendingCallInvites.size >= MAX_PENDING_INVITES) {
+    const oldest = pendingCallInvites.keys().next().value;
+    if (oldest) pendingCallInvites.delete(oldest);
+  }
+  pendingCallInvites.set(key, invite);
+}
+
+const pendingInviteSweeper = setInterval(() => {
+  const now = Date.now();
+  for (const [key, invite] of pendingCallInvites.entries()) {
+    if (!invite || now >= invite.expiresAt) {
+      pendingCallInvites.delete(key);
+    }
+  }
+}, 10000);
+if (typeof pendingInviteSweeper.unref === "function") {
+  pendingInviteSweeper.unref();
+}
 app.set("io", io);
 setSocketContext(io, global.onlineUsers);
 
@@ -396,9 +425,10 @@ io.on("connection", (socket) => {
       io.emit("getOnlineUsers", onlineUsersArray);
     }
 
-    const pendingInvite = pendingCallInvites.get(verifiedUserId);
+    const inviteKey = normalizeInviteKey(verifiedUserId);
+    const pendingInvite = inviteKey ? pendingCallInvites.get(inviteKey) : null;
     if (pendingInvite) {
-      pendingCallInvites.delete(verifiedUserId);
+      pendingCallInvites.delete(inviteKey);
       if (Date.now() < pendingInvite.expiresAt) {
         socket.emit(pendingInvite.eventName, pendingInvite.payload);
         const calleeUserId = String(socket.identity?.subjectId || "");
@@ -933,12 +963,12 @@ io.on("connection", (socket) => {
             profilePicture: data.profilePicture,
             callMessageId: data.callMessageId || null,
           };
-          pendingCallInvites.set(String(data.to), {
+          setPendingInvite(data.to, {
             calleeId,
             eventName: "incoming-voice-call",
             payload: invitePayload,
             callerUsername: verifiedFrom,
-            expiresAt: Date.now() + 30000,
+            expiresAt: Date.now() + CALL_RING_TIMEOUT_MS,
           });
           sendFcmCallInvite({
             calleeId,
@@ -947,6 +977,7 @@ io.on("connection", (socket) => {
             callerId: socket.identity?.subjectId || "",
             callMessageId: data.callMessageId || "",
             conversationId: socket.identity?.subjectId || "",
+            ttlMs: CALL_RING_TIMEOUT_MS,
           }).catch(() => {});
           if (typeof ack === "function") ack({ ok: true, delivered: false, pushed: true });
           return;
@@ -970,19 +1001,55 @@ io.on("connection", (socket) => {
     if (typeof ack === "function") ack({ ok: true, delivered: true });
   });
 
+  function allowCallRelay(sock) {
+    const now = Date.now();
+    if (!sock._callRelayRate || now - sock._callRelayRate.windowStart >= 1000) {
+      sock._callRelayRate = { windowStart: now, count: 1 };
+      return true;
+    }
+    sock._callRelayRate.count += 1;
+    return sock._callRelayRate.count <= 10;
+  }
+
+  function emitCallHandledElsewhere(actingSocket, calleeUsername, callerTarget, by) {
+    const cleanCaller = typeof callerTarget === "string" ? callerTarget.trim() : "";
+    let callerId = cleanCaller;
+    if (cleanCaller) {
+      const callerSid = getTargetSocketIds(cleanCaller).find((sid) =>
+        isSameOrgTarget(actingSocket, sid)
+      );
+      const callerUid = callerSid
+        ? String(io.sockets.sockets.get(callerSid)?.identity?.subjectId || "")
+        : "";
+      if (callerUid) callerId = callerUid;
+    }
+    for (const sid of getTargetSocketIds(calleeUsername)) {
+      if (sid !== actingSocket.id) {
+        actingSocket.to(sid).emit("call-handled-elsewhere", {
+          from: callerId,
+          by,
+        });
+      }
+    }
+  }
+
   socket.on("reject-voice-call", (data = {}) => {
     const verifiedFrom = socket.identity?.username;
-    if (verifiedFrom) pendingCallInvites.delete(verifiedFrom);
-    if (!data.to) return;
-    for (const sid of getTargetSocketIds(data.to)) {
+    if (!verifiedFrom || !data || typeof data !== "object" || !allowCallRelay(socket)) return;
+    pendingCallInvites.delete(normalizeInviteKey(verifiedFrom));
+    const target = typeof data.to === "string" ? data.to.trim() : "";
+    if (!target) return;
+    for (const sid of getTargetSocketIds(target)) {
       if (isSameOrgTarget(socket, sid)) {
         socket.to(sid).emit("voice-call-rejected", {});
       }
     }
+    emitCallHandledElsewhere(socket, verifiedFrom, target, "rejected");
   });
 
   socket.on("call-busy", (data = {}) => {
     const verifiedFrom = socket.identity?.username;
+    if (verifiedFrom) pendingCallInvites.delete(normalizeInviteKey(verifiedFrom));
     if (!data.to || !verifiedFrom) return;
     for (const sid of getTargetSocketIds(data.to)) {
       if (isSameOrgTarget(socket, sid)) {
@@ -992,27 +1059,36 @@ io.on("connection", (socket) => {
   });
 
   socket.on("accept-incoming-call", (data = {}) => {
-    const target = data.to || data.id;
     const verifiedFrom = socket.identity?.username;
-    if (verifiedFrom) pendingCallInvites.delete(verifiedFrom);
+    if (!verifiedFrom || !data || typeof data !== "object" || !allowCallRelay(socket)) return;
+    pendingCallInvites.delete(normalizeInviteKey(verifiedFrom));
+    const target =
+      typeof data.to === "string"
+        ? data.to.trim()
+        : typeof data.id === "string"
+        ? data.id.trim()
+        : "";
     if (!target) return;
+    const peerId = typeof data.peerId === "string" ? data.peerId.trim() : undefined;
     for (const sid of getTargetSocketIds(target)) {
       if (isSameOrgTarget(socket, sid)) {
         if (data.callType === "video") {
-          socket.to(sid).emit("accept-video-call", { from: verifiedFrom, peerId: data.peerId });
+          socket.to(sid).emit("accept-video-call", { from: verifiedFrom, peerId });
         } else {
-          socket.to(sid).emit("voice-call-accepted", { from: verifiedFrom, peerId: data.peerId });
+          socket.to(sid).emit("voice-call-accepted", { from: verifiedFrom, peerId });
         }
       }
     }
+    emitCallHandledElsewhere(socket, verifiedFrom, target, "accepted");
   });
 
   socket.on("end-voice-call", ({ to } = {}) => {
     const verifiedFrom = socket.identity?.username;
     if (!to || !verifiedFrom) return;
-    const pending = pendingCallInvites.get(String(to));
+    const inviteKey = normalizeInviteKey(to);
+    const pending = inviteKey ? pendingCallInvites.get(inviteKey) : null;
     if (pending && pending.callerUsername === verifiedFrom) {
-      pendingCallInvites.delete(String(to));
+      pendingCallInvites.delete(inviteKey);
       if (pending.calleeId) {
         sendFcmCallCancelled({
           calleeId: pending.calleeId,
@@ -1058,12 +1134,12 @@ io.on("connection", (socket) => {
             profilePicture: data.profilePicture,
             callMessageId: data.callMessageId || null,
           };
-          pendingCallInvites.set(String(data.to), {
+          setPendingInvite(data.to, {
             calleeId,
             eventName: "incoming-video-call",
             payload: invitePayload,
             callerUsername: verifiedFrom,
-            expiresAt: Date.now() + 30000,
+            expiresAt: Date.now() + CALL_RING_TIMEOUT_MS,
           });
           sendFcmCallInvite({
             calleeId,
@@ -1072,6 +1148,7 @@ io.on("connection", (socket) => {
             callerId: socket.identity?.subjectId || "",
             callMessageId: data.callMessageId || "",
             conversationId: socket.identity?.subjectId || "",
+            ttlMs: CALL_RING_TIMEOUT_MS,
           }).catch(() => {});
           if (typeof ack === "function") ack({ ok: true, delivered: false, pushed: true });
           return;
@@ -1097,24 +1174,28 @@ io.on("connection", (socket) => {
 
   socket.on("reject-video-call", (data = {}) => {
     const verifiedFrom = socket.identity?.username;
-    if (verifiedFrom) pendingCallInvites.delete(verifiedFrom);
-    if (!verifiedFrom || !data.to) return;
-    for (const sid of getTargetSocketIds(data.to)) {
+    if (!verifiedFrom || !data || typeof data !== "object" || !allowCallRelay(socket)) return;
+    pendingCallInvites.delete(normalizeInviteKey(verifiedFrom));
+    const target = typeof data.to === "string" ? data.to.trim() : "";
+    if (!target) return;
+    for (const sid of getTargetSocketIds(target)) {
       if (isSameOrgTarget(socket, sid)) {
         socket.to(sid).emit("video-call-rejected", {
           from: verifiedFrom,
-          to: data.to,
+          to: target,
         });
       }
     }
+    emitCallHandledElsewhere(socket, verifiedFrom, target, "rejected");
   });
 
   socket.on("end-video-call", ({ to } = {}) => {
     const verifiedFrom = socket.identity?.username;
     if (!to || !verifiedFrom) return;
-    const pending = pendingCallInvites.get(String(to));
+    const inviteKey = normalizeInviteKey(to);
+    const pending = inviteKey ? pendingCallInvites.get(inviteKey) : null;
     if (pending && pending.callerUsername === verifiedFrom) {
-      pendingCallInvites.delete(String(to));
+      pendingCallInvites.delete(inviteKey);
       if (pending.calleeId) {
         sendFcmCallCancelled({
           calleeId: pending.calleeId,

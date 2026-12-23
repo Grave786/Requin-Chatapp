@@ -175,6 +175,7 @@ const styles = StyleSheet.create({
     borderRadius: 22,
     alignItems: "center",
     justifyContent: "center",
+    flexShrink: 0,
   },
   callAgainWrap: {
     borderTopWidth: StyleSheet.hairlineWidth,
@@ -191,13 +192,6 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderRadius: 999,
     borderWidth: StyleSheet.hairlineWidth,
-  },
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    alignItems: "center",
-    justifyContent: "center",
-    flexShrink: 0,
   },
   infoCol: {
     flex: 1,
@@ -230,14 +224,6 @@ const styles = StyleSheet.create({
   timeText: {
     fontSize: 10.5,
     fontVariant: ["tabular-nums"],
-  },
-  callAgainBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-    paddingVertical: 8,
-    borderTopWidth: StyleSheet.hairlineWidth,
   },
   callAgainText: {
     fontSize: 12.5,

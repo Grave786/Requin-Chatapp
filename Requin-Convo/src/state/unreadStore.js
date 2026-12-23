@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import * as Notifications from "expo-notifications";
+import { getNotifications, PUSH_ENABLED } from "../config/features";
 
 let totalUnread = 0;
 const unreadListeners = new Set();
@@ -20,10 +20,13 @@ export function setTotalUnread(nextCount) {
       // ignore
     }
   }
-  try {
-    Notifications.setBadgeCountAsync(totalUnread).catch(() => {});
-  } catch {
-    // ignore if unsupported
+  if (PUSH_ENABLED) {
+    try {
+      const Notifications = getNotifications();
+      Notifications?.setBadgeCountAsync?.(totalUnread)?.catch?.(() => {});
+    } catch {
+      // ignore if unsupported
+    }
   }
 }
 

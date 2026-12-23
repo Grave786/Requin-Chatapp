@@ -1,4 +1,13 @@
-import { File, UploadType } from "expo-file-system";
+import { File } from "expo-file-system";
+import {
+  cacheDirectory,
+  copyAsync,
+  createUploadTask,
+  deleteAsync,
+  FileSystemUploadType,
+  getInfoAsync,
+  uploadAsync,
+} from "expo-file-system/legacy";
 import apiClient from "./client";
 import { toId } from "../utils/format";
 
@@ -41,6 +50,76 @@ function resolveSafeContentType(cleanName, mimeType) {
     return rawMime;
   }
   return "application/octet-stream";
+}
+
+function parseS3ErrorXml(bodyText) {
+  const text = String(bodyText || "");
+  const codeMatch = text.match(/<Code>\s*([^<]+?)\s*<\/Code>/i);
+  const msgMatch = text.match(/<Message>\s*([^<]+?)\s*<\/Message>/i);
+  const code = codeMatch ? codeMatch[1].trim() : "";
+  const msg = msgMatch ? msgMatch[1].replace(/\s+/g, " ").trim() : "";
+  return { code, msg };
+}
+
+function buildStorageFailureError(status, bodyText) {
+  const { code, msg } = parseS3ErrorXml(bodyText);
+  if (__DEV__) {
+    const safeMsg = (msg || String(bodyText || "")).replace(/\s+/g, " ").trim().slice(0, 60);
+    console.log(`[storage] status=${status} code=${code || "none"} msg=${safeMsg}`);
+  }
+  let friendly = `Storage upload failed (${status})`;
+  if (status === 403 && code === "SignatureDoesNotMatch") {
+    friendly = "Upload was rejected by storage (signature)";
+  } else if (code) {
+    friendly = `Storage upload failed (${status}: ${code})`;
+  }
+  const err = new Error(friendly);
+  err.status = status;
+  err.s3Code = code;
+  err.response = {
+    status,
+    data: { msg: friendly },
+  };
+  return err;
+}
+
+function buildSignedPutHeaders(url, contentType, extraHeaders) {
+  const headers = {};
+  if (extraHeaders && typeof extraHeaders === "object") {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      if (v !== undefined && v !== null && String(k).toLowerCase() !== "authorization") {
+        headers[k] = String(v);
+      }
+    }
+  }
+  if (contentType) {
+    headers["Content-Type"] = contentType;
+  }
+  try {
+    const parsed = new URL(url);
+    const signedHeadersRaw = parsed.searchParams.get("X-Amz-SignedHeaders") || "";
+    const signedList = signedHeadersRaw
+      .split(";")
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean);
+    if (signedList.includes("x-amz-acl") && !headers["x-amz-acl"] && !headers["X-Amz-Acl"]) {
+      headers["x-amz-acl"] = parsed.searchParams.get("x-amz-acl") || "private";
+    }
+  } catch {
+    // ignore URL parse errors
+  }
+  return headers;
+}
+
+async function ensureFileUri(uri, cleanName) {
+  const raw = String(uri || "");
+  if (raw.startsWith("file://")) {
+    return { fileUri: raw, cleanupUri: null };
+  }
+  const safeBase = sanitizeFileName(cleanName || "upload");
+  const target = `${cacheDirectory}upload-${Date.now()}-${Math.random().toString(36).slice(2, 7)}-${safeBase}`;
+  await copyAsync({ from: raw, to: target });
+  return { fileUri: target, cleanupUri: target };
 }
 
 let cachedMaxUploadBytes = null;
@@ -114,13 +193,7 @@ function uploadBlobWithXhr({ url, blob, contentType, onProgress, signal, registe
         const etag = xhr.getResponseHeader("ETag") || xhr.getResponseHeader("etag") || "";
         resolve(etag.replace(/^"+|"+$/g, "").trim());
       } else {
-        const err = new Error(`Upload failed (${xhr.status})`);
-        err.status = xhr.status;
-        err.response = {
-          status: xhr.status,
-          data: { msg: `Storage upload failed (${xhr.status})` },
-        };
-        reject(err);
+        reject(buildStorageFailureError(xhr.status, xhr.responseText));
       }
     };
 
@@ -175,10 +248,9 @@ async function uploadPartWithRetry({
 }
 
 async function uploadSingleWithTask({
-  localFile,
+  fileUri,
   url,
-  contentType,
-  totalSize,
+  headers,
   onProgress,
   signal,
 }) {
@@ -188,50 +260,58 @@ async function uploadSingleWithTask({
     throw err;
   }
 
-  const taskController = new AbortController();
   let timedOut = false;
   let stallTimer = null;
+  let task = null;
+
+  const abortTask = () => {
+    try {
+      task?.cancelAsync?.();
+    } catch {
+      // ignore
+    }
+  };
 
   const resetStallTimer = () => {
     if (stallTimer) clearTimeout(stallTimer);
     stallTimer = setTimeout(() => {
       timedOut = true;
-      taskController.abort();
+      abortTask();
     }, STALL_TIMEOUT_MS);
   };
 
   const maxTimer = setTimeout(() => {
     timedOut = true;
-    taskController.abort();
+    abortTask();
   }, UPLOAD_TIMEOUT_MS);
 
-  const onOuterAbort = () => taskController.abort();
+  const onOuterAbort = () => abortTask();
   signal?.addEventListener("abort", onOuterAbort, { once: true });
   resetStallTimer();
 
-  const task = localFile.createUploadTask(url, {
+  const uploadOptions = {
     httpMethod: "PUT",
-    uploadType: UploadType.BINARY_CONTENT,
-    headers: {
-      "Content-Type": contentType,
-    },
-    signal: taskController.signal,
-    onProgress: ({ bytesSent }) => {
-      resetStallTimer();
-      onProgress?.(bytesSent);
-    },
-  });
+    uploadType: FileSystemUploadType.BINARY_CONTENT,
+    headers,
+  };
 
   try {
-    const result = await task.uploadAsync();
+    let result;
+    if (typeof createUploadTask === "function") {
+      task = createUploadTask(url, fileUri, uploadOptions, ({ totalBytesSent }) => {
+        resetStallTimer();
+        onProgress?.(totalBytesSent);
+      });
+      result = await task.uploadAsync();
+    } else {
+      result = await uploadAsync(url, fileUri, uploadOptions);
+    }
+
+    if (!result) {
+      throw new Error("Upload cancelled");
+    }
     if (result.status < 200 || result.status >= 300) {
-      const err = new Error(`Storage upload failed (${result.status})`);
-      err.status = result.status;
-      err.response = {
-        status: result.status,
-        data: { msg: `Storage upload failed (${result.status})` },
-      };
-      throw err;
+      throw buildStorageFailureError(result.status, result.body);
     }
     return result;
   } catch (err) {
@@ -250,11 +330,6 @@ async function uploadSingleWithTask({
     if (stallTimer) clearTimeout(stallTimer);
     clearTimeout(maxTimer);
     signal?.removeEventListener("abort", onOuterAbort);
-    try {
-      task.release();
-    } catch {
-      // ignore
-    }
   }
 }
 
@@ -269,29 +344,65 @@ export async function uploadFileToSpaces(
   const mimeType = file?.type || "application/octet-stream";
   const safeContentType = resolveSafeContentType(cleanName, mimeType);
 
-  const localFile = new File(file.uri);
-  if (!localFile.exists) {
-    throw new Error("Selected file could not be read");
+  const { fileUri, cleanupUri } = await ensureFileUri(file.uri, cleanName);
+  let localFile = null;
+  let totalSize = Number(file?.size || 0);
+  try {
+    localFile = new File(fileUri);
+    if (!totalSize) {
+      const info = await getInfoAsync(fileUri, { size: true });
+      if (!info?.exists) {
+        throw new Error("Selected file could not be read");
+      }
+      totalSize = Number(info.size || localFile.size || 0);
+    }
+  } catch (e) {
+    if (cleanupUri) {
+      deleteAsync(cleanupUri, { idempotent: true }).catch(() => {});
+    }
+    throw e;
   }
-  const totalSize = Number(file?.size || localFile.size || 0);
   if (!Number.isFinite(totalSize) || totalSize <= 0) {
+    if (cleanupUri) {
+      deleteAsync(cleanupUri, { idempotent: true }).catch(() => {});
+    }
     throw new Error("File is empty or unreadable");
   }
 
-  const initRes = await apiClient.post(
-    "/api/uploads/init",
-    {
-      fileName: cleanName,
-      size: totalSize,
-      mimeType,
-      conversationType,
-      conversationId: toId(conversationId),
-    },
-    { timeout: UPLOAD_TIMEOUT_MS, signal }
-  );
+  let initRes;
+  try {
+    initRes = await apiClient.post(
+      "/api/uploads/init",
+      {
+        fileName: cleanName,
+        size: totalSize,
+        mimeType,
+        conversationType,
+        conversationId: toId(conversationId),
+      },
+      { timeout: UPLOAD_TIMEOUT_MS, signal }
+    );
+  } catch (e) {
+    if (cleanupUri) {
+      deleteAsync(cleanupUri, { idempotent: true }).catch(() => {});
+    }
+    throw e;
+  }
 
-  const { mode, uploadId, key, partSize, putUrl, parts = [] } = initRes.data || {};
+  const {
+    mode,
+    uploadId,
+    key,
+    partSize,
+    putUrl,
+    parts = [],
+    headers: signedHeaders,
+    contentType: signedContentType,
+  } = initRes.data || {};
   if (!uploadId || !key) {
+    if (cleanupUri) {
+      deleteAsync(cleanupUri, { idempotent: true }).catch(() => {});
+    }
     throw new Error("Invalid upload initialization response");
   }
 
@@ -314,11 +425,12 @@ export async function uploadFileToSpaces(
 
   try {
     if (mode === "single") {
+      const effectiveContentType = signedContentType || safeContentType;
+      const putHeaders = buildSignedPutHeaders(putUrl, effectiveContentType, signedHeaders);
       await uploadSingleWithTask({
-        localFile,
+        fileUri,
         url: putUrl,
-        contentType: safeContentType,
-        totalSize,
+        headers: putHeaders,
         onProgress: (loaded) => {
           onProgress?.({
             loaded,
@@ -399,6 +511,9 @@ export async function uploadFileToSpaces(
     throw err;
   } finally {
     signal?.removeEventListener("abort", abortOnServer);
+    if (cleanupUri) {
+      deleteAsync(cleanupUri, { idempotent: true }).catch(() => {});
+    }
   }
 }
 

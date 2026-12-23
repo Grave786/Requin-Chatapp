@@ -9,7 +9,7 @@ const {
   resolveSenders,
   UNKNOWN_MEMBER_LABEL,
 } = require("../utils/hrmsIdentityResolver");
-const { buildNotificationPreview, createAndDispatchNotifications, setSocketContext } = require("../utils/notificationService");
+const { buildNotificationPreview, createAndDispatchNotifications, setSocketContext, sendFcmMissedCall } = require("../utils/notificationService");
 const {
   SAFE_INLINE_EXTENSIONS,
   validateUploadFile,
@@ -2553,6 +2553,29 @@ const finalizeCallMessage = async (req, res) => {
           if (sockId) {
             io.to(sockId).emit("messages:call-updated", callUpdatePayload);
           }
+        }
+      }
+
+      if (safeStatus === "missed" && !updated.chat && !updated.channels) {
+        try {
+          const callerLower = String(updated.sender || "").trim().toLowerCase();
+          const calleeName = updated.users.find(
+            (u) => u && String(u).trim().toLowerCase() !== callerLower
+          );
+          const calleeId = calleeName
+            ? nameToId.get(String(calleeName).trim().toLowerCase())
+            : "";
+          const callerId = callerLower ? nameToId.get(callerLower) || "" : "";
+          if (calleeId) {
+            sendFcmMissedCall({
+              calleeId,
+              callType: updated.call?.kind || "voice",
+              callerName: updated.sender || "Someone",
+              conversationId: callerId,
+            }).catch(() => {});
+          }
+        } catch {
+          // fire-and-forget
         }
       }
     }

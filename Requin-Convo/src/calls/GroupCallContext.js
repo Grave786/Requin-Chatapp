@@ -36,7 +36,7 @@ import {
   startRingtone,
   stopAll as stopAllCallSounds,
 } from "./sounds";
-import { CALL_RING_TIMEOUT_MS, useCall } from "./CallContext";
+import { CALL_RING_TIMEOUT_MS } from "./constants";
 import IncomingGroupCallModal from "../components/IncomingGroupCallModal";
 
 const KEEP_AWAKE_TAG = "requin-group-call";
@@ -97,18 +97,21 @@ const GroupCallContext = createContext({
   checkGroupCallStatus: async () => ({ active: false }),
 });
 
-export function GroupCallProvider({ navigationRef, children }) {
+export function GroupCallProvider({
+  navigationRef,
+  isOneToOneCallBusy = false,
+  children,
+}) {
   const { user, token } = useAuth();
   const { showAlert, confirm } = useAlert();
-  const { isCallBusy } = useCall();
 
   const [groupCall, setGroupCall] = useState(INITIAL_GROUP_CALL);
 
   const stateRef = useRef(INITIAL_GROUP_CALL);
   stateRef.current = groupCall;
 
-  const isCallBusyRef = useRef(isCallBusy);
-  isCallBusyRef.current = isCallBusy;
+  const isCallBusyRef = useRef(isOneToOneCallBusy);
+  isCallBusyRef.current = isOneToOneCallBusy;
 
   const localStreamRef = useRef(null);
   const mediaCallsRef = useRef(new Map()); // userId -> MediaConnection

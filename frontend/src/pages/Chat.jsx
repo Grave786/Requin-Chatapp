@@ -70,6 +70,31 @@ import {
 
 const CALL_RING_TIMEOUT_MS = 40000;
 
+let fallbackDeviceKey = "";
+function getTabDeviceKey() {
+  try {
+    const existing = sessionStorage.getItem("rq:peer:deviceKey");
+    if (existing && /^[a-z0-9]{8}$/.test(existing)) return existing;
+    const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+    let key = "";
+    for (let i = 0; i < 8; i += 1) {
+      key += chars.charAt(Math.floor(Math.random() * chars.length));
+    }
+    sessionStorage.setItem("rq:peer:deviceKey", key);
+    return key;
+  } catch {
+    if (!fallbackDeviceKey) {
+      const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+      let key = "";
+      for (let i = 0; i < 8; i += 1) {
+        key += chars.charAt(Math.floor(Math.random() * chars.length));
+      }
+      fallbackDeviceKey = key;
+    }
+    return fallbackDeviceKey;
+  }
+}
+
 const Notes = lazyWithRetry(() => import('../components/Notes'));
 const ThreadsView = lazyWithRetry(() => import('../components/ThreadsView'));
 const SavedItemsView = lazyWithRetry(() => import('../components/SavedItemsView'));
@@ -162,6 +187,7 @@ export default function Chat() {
   const incomingTimeoutRef = useRef(null);
   const inviteAckTimerRef = useRef(null);
   const connectionTimerRef = useRef(null);
+  const callRetryTimerRef = useRef(null);
   const durationTimerRef = useRef(null);
   const iceDisconnectTimerRef = useRef(null);
   const statsWatchdogRef = useRef(null);
@@ -619,6 +645,27 @@ export default function Chat() {
       startRingback();
     };
 
+    const handleCallHandledElsewhere = (payload = {}) => {
+      if (callStateRef.current !== "incoming") return;
+      const fromVal = String(payload?.from || "").trim();
+      const activePeer = callPeerRef.current;
+      if (
+        fromVal &&
+        activePeer?._id &&
+        String(activePeer._id) !== fromVal &&
+        String(activePeer.username || "") !== fromVal
+      ) {
+        return;
+      }
+      cleanupCallState();
+      toast.info(
+        payload?.by === "rejected"
+          ? "Declined on another device"
+          : "Answered on another device",
+        { toastId: "call-handled-elsewhere" }
+      );
+    };
+
     const onGroupCallIncoming = (payload = {}) => {
       if (!payload?.callId || !payload?.chatId) return;
       if (callStateRef.current !== "idle" || groupCallRef.current) return;
@@ -735,7 +782,7 @@ export default function Chat() {
       }
     };
 
-    const handleRemoteCallAccepted = ({ from } = {}) => {
+    const handleRemoteCallAccepted = ({ from, peerId } = {}) => {
       if (callStateRef.current !== "outgoing" && callStateRef.current !== "ringing") {
         return;
       }
@@ -774,13 +821,16 @@ export default function Chat() {
 
       const targetPeer = callPeerRef.current;
       const type = callTypeRef.current;
-      if (
-        !activeMediaCallRef.current &&
-        peerRef.current &&
-        targetPeer?._id &&
-        localStreamRef.current
-      ) {
-        const mediaCall = peerRef.current.call(`rq-${targetPeer._id}`, localStreamRef.current, {
+      const targetPeerId =
+        typeof peerId === "string" && peerId.trim()
+          ? peerId.trim()
+          : targetPeer?._id
+          ? `rq-${targetPeer._id}`
+          : "";
+
+      const placeMediaCall = () => {
+        if (!peerRef.current || !targetPeerId || !localStreamRef.current) return;
+        const mediaCall = peerRef.current.call(targetPeerId, localStreamRef.current, {
           metadata: {
             callType: type,
             callerId: userDetails?._id || "",
@@ -791,6 +841,35 @@ export default function Chat() {
         if (mediaCall) {
           attachMediaCallEvents(mediaCall, type);
         }
+      };
+
+      if (!activeMediaCallRef.current && targetPeerId && localStreamRef.current) {
+        placeMediaCall();
+        if (callRetryTimerRef.current) {
+          clearTimeout(callRetryTimerRef.current);
+        }
+        callRetryTimerRef.current = setTimeout(() => {
+          callRetryTimerRef.current = null;
+          if (callStateRef.current !== "connecting") return;
+          const existing = activeMediaCallRef.current;
+          const pc = existing?.peerConnection;
+          const connected =
+            pc &&
+            (pc.iceConnectionState === "connected" ||
+              pc.iceConnectionState === "completed" ||
+              pc.connectionState === "connected");
+          if (!connected) {
+            if (existing) {
+              try {
+                existing.close();
+              } catch {
+                // ignore
+              }
+              activeMediaCallRef.current = null;
+            }
+            placeMediaCall();
+          }
+        }, 2000);
       }
     };
 
@@ -818,6 +897,7 @@ export default function Chat() {
     sock.on("Video-call-ended", handleRemoteCallEnded);
     sock.on("call-media-state", handleCallMediaState);
     sock.on("call-ringing", handleCallRinging);
+    sock.on("call-handled-elsewhere", handleCallHandledElsewhere);
     sock.on("group-call:incoming", onGroupCallIncoming);
     sock.on("group-call:participant-joined", onGroupCallParticipantJoined);
     sock.on("group-call:participant-left", onGroupCallParticipantLeft);
@@ -854,6 +934,7 @@ export default function Chat() {
       sock.off("Video-call-ended", handleRemoteCallEnded);
       sock.off("call-media-state", handleCallMediaState);
       sock.off("call-ringing", handleCallRinging);
+      sock.off("call-handled-elsewhere", handleCallHandledElsewhere);
       sock.off("group-call:incoming", onGroupCallIncoming);
       sock.off("group-call:participant-joined", onGroupCallParticipantJoined);
       sock.off("group-call:participant-left", onGroupCallParticipantLeft);
@@ -967,6 +1048,10 @@ export default function Chat() {
         clearTimeout(connectionTimerRef.current);
         connectionTimerRef.current = null;
       }
+      if (callRetryTimerRef.current) {
+        clearTimeout(callRetryTimerRef.current);
+        callRetryTimerRef.current = null;
+      }
       if (durationTimerRef.current) {
         clearInterval(durationTimerRef.current);
         durationTimerRef.current = null;
@@ -1078,6 +1163,10 @@ export default function Chat() {
           clearTimeout(connectionTimerRef.current);
           connectionTimerRef.current = null;
         }
+        if (callRetryTimerRef.current) {
+          clearTimeout(callRetryTimerRef.current);
+          callRetryTimerRef.current = null;
+        }
         stopRingtone();
         setRemoteStream(stream);
         setCallState("connected");
@@ -1131,12 +1220,14 @@ export default function Chat() {
         }
       });
       mediaCall.on("close", () => {
+        if (activeMediaCallRef.current !== mediaCall) return;
         if (callStateRef.current !== "idle") {
           finalizeCallRecord(callConnectedAtRef.current ? "completed" : "failed");
           cleanupCallState();
         }
       });
       mediaCall.on("error", () => {
+        if (activeMediaCallRef.current !== mediaCall) return;
         if (callStateRef.current !== "idle") {
           finalizeCallRecord(callConnectedAtRef.current ? "completed" : "failed");
           cleanupCallState();
@@ -1146,7 +1237,12 @@ export default function Chat() {
     [stopRingtone, cleanupCallState, finalizeCallRecord, emitEndCallWithRetry]
   );
 
-  // Single PeerJS instance per authenticated session (configured for Render/production)
+  const getMyPeerId = useCallback(() => {
+    if (!userDetails?._id) return "";
+    return `rq-${userDetails._id}-${getTabDeviceKey()}`;
+  }, [userDetails?._id]);
+
+  // Single PeerJS instance per authenticated tab (configured for Render/production)
   useEffect(() => {
     if (!userDetails?._id) return;
     let cancelled = false;
@@ -1182,7 +1278,7 @@ export default function Chat() {
 
     const createPeer = () => {
       if (cancelled) return;
-      const peer = new Peer(`rq-${userDetails._id}`, {
+      const peer = new Peer(getMyPeerId(), {
         ...(peerHost ? { host: peerHost } : {}),
         ...(peerPort ? { port: peerPort } : {}),
         path: peerPath,
@@ -1374,20 +1470,6 @@ export default function Chat() {
         localStreamRef.current = stream;
         setLocalStream(stream);
 
-        if (peerRef.current) {
-          const mediaCall = peerRef.current.call(`rq-${target._id}`, stream, {
-            metadata: {
-              callType: type,
-              callerId: userDetails._id,
-              callerName: userDetails.username,
-              callerAvatar: userDetails.profilePicture || "",
-            },
-          });
-          if (mediaCall) {
-            attachMediaCallEvents(mediaCall, type);
-          }
-        }
-
         const eventName =
           type === "voice" ? "outgoing-voice-call" : "outgoing-video-call";
         let acked = false;
@@ -1510,7 +1592,7 @@ export default function Chat() {
         socket.current?.emit("accept-incoming-call", {
           to: peer.username,
           callType: type,
-          peerId: userDetails?._id ? `rq-${userDetails._id}` : "",
+          peerId: getMyPeerId(),
         });
       }
 
@@ -1537,7 +1619,7 @@ export default function Chat() {
     attachMediaCallEvents,
     stopAllMediaTracks,
     userDetails?.username,
-    userDetails?._id,
+    getMyPeerId,
     finalizeCallRecord,
     cleanupCallState,
   ]);

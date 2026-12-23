@@ -35,6 +35,7 @@ import {
   disconnectSocket,
   ensureSocketConnected,
 } from "../socket/socket";
+import { PUSH_ENABLED } from "../config/features";
 import { unregisterDevice } from "../notifications/pushClient";
 
 const AuthContext = createContext({
@@ -110,7 +111,9 @@ export function AuthProvider({ children }) {
     const uid = user?._id;
     const rememberPref = await getRememberPref();
     try {
-      await unregisterDevice().catch(() => {});
+      if (PUSH_ENABLED) {
+        await unregisterDevice().catch(() => {});
+      }
       if (uid) {
         await apiClient.get(`/api/auth/logoutRoute/${uid}`).catch(() => {});
       }

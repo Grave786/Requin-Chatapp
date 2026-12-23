@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef } from "react";
 import { AppState } from "react-native";
-import * as Notifications from "expo-notifications";
 import { useAuth } from "../auth/AuthContext";
 import { useAlert } from "../components/AppAlert";
 import { emitAppState, waitForSocketConnected } from "../socket/socket";
 import { getCache } from "../utils/cache";
 import { toId } from "../utils/format";
+import { getNotifications, PUSH_ENABLED } from "../config/features";
 import {
   dismissConversationNotifications,
   ensurePermission,
@@ -77,40 +77,58 @@ export default function NotificationBootstrap({ navigationRef }) {
 
   // Setup Android channels on mount
   useEffect(() => {
-    setupNotificationChannels();
+    if (!PUSH_ENABLED) return;
+    Promise.resolve(setupNotificationChannels()).catch(() => {});
   }, []);
 
   // Capture cold-start & runtime notification taps
   useEffect(() => {
-    let mounted = true;
-    Notifications.getLastNotificationResponseAsync()
-      .then((resp) => {
-        if (!mounted || !resp) return;
-        const data = resp?.notification?.request?.content?.data;
-        if (data) {
-          pendingActionRef.current = data;
-          if (user?._id && token && !loading) {
-            const act = pendingActionRef.current;
-            pendingActionRef.current = null;
-            executeNotificationAction(act);
-          }
-        }
-      })
-      .catch(() => {});
+    if (!PUSH_ENABLED) return undefined;
+    const Notifications = getNotifications();
+    if (!Notifications) return undefined;
 
-    const sub = Notifications.addNotificationResponseReceivedListener((resp) => {
-      const data = resp?.notification?.request?.content?.data;
-      if (!data) return;
-      if (user?._id && token && !loading) {
-        executeNotificationAction(data);
-      } else {
-        pendingActionRef.current = data;
-      }
-    });
+    let mounted = true;
+    try {
+      Notifications.getLastNotificationResponseAsync()
+        .then((resp) => {
+          if (!mounted || !resp) return;
+          const data = resp?.notification?.request?.content?.data;
+          if (data) {
+            pendingActionRef.current = data;
+            if (user?._id && token && !loading) {
+              const act = pendingActionRef.current;
+              pendingActionRef.current = null;
+              executeNotificationAction(act);
+            }
+          }
+        })
+        .catch(() => {});
+    } catch {
+      // ignore
+    }
+
+    let sub = null;
+    try {
+      sub = Notifications.addNotificationResponseReceivedListener((resp) => {
+        const data = resp?.notification?.request?.content?.data;
+        if (!data) return;
+        if (user?._id && token && !loading) {
+          executeNotificationAction(data);
+        } else {
+          pendingActionRef.current = data;
+        }
+      });
+    } catch {
+      sub = null;
+    }
 
     return () => {
       mounted = false;
-      sub?.remove?.();
+      try {
+        sub?.remove?.();
+      } catch {
+        // ignore
+      }
     };
   }, [user?._id, token, loading, executeNotificationAction]);
 
@@ -124,31 +142,36 @@ export default function NotificationBootstrap({ navigationRef }) {
 
   // First-time permission prompt + registration
   useEffect(() => {
+    if (!PUSH_ENABLED || !getNotifications()) return;
     if (!user?._id || !token || loading || promptedUserRef.current) return;
     promptedUserRef.current = true;
 
     (async () => {
-      const cur = await getNotificationPermissionStatus();
-      if (cur.granted) {
-        await registerDevice();
-        return;
-      }
-      const alreadyAsked = await hasAskedNotificationPermission();
-      if (alreadyAsked) return;
-
-      await markNotificationPermissionAsked();
-      const allow = await confirm({
-        title: "Enable notifications",
-        message:
-          "Allow notifications so you never miss new messages and incoming calls.",
-        confirmText: "Allow",
-        cancelText: "Not now",
-      });
-      if (allow) {
-        const res = await ensurePermission();
-        if (res.granted) {
-          await registerDevice({ force: true });
+      try {
+        const cur = await getNotificationPermissionStatus();
+        if (cur.granted) {
+          await registerDevice();
+          return;
         }
+        const alreadyAsked = await hasAskedNotificationPermission();
+        if (alreadyAsked) return;
+
+        await markNotificationPermissionAsked();
+        const allow = await confirm({
+          title: "Enable notifications",
+          message:
+            "Allow notifications so you never miss new messages and incoming calls.",
+          confirmText: "Allow",
+          cancelText: "Not now",
+        });
+        if (allow) {
+          const res = await ensurePermission();
+          if (res.granted) {
+            await registerDevice({ force: true });
+          }
+        }
+      } catch {
+        // ignore
       }
     })();
   }, [user?._id, token, loading, confirm]);
@@ -157,29 +180,44 @@ export default function NotificationBootstrap({ navigationRef }) {
   useEffect(() => {
     if (!user?._id || !token) return undefined;
 
-    const tokenSub = Notifications.addPushTokenListener((pushToken) => {
-      const raw = typeof pushToken?.data === "string" ? pushToken.data : "";
-      if (raw) {
-        registerDevice({ force: true, explicitToken: raw });
+    let tokenSub = null;
+    if (PUSH_ENABLED) {
+      try {
+        const Notifications = getNotifications();
+        if (Notifications?.addPushTokenListener) {
+          tokenSub = Notifications.addPushTokenListener((pushToken) => {
+            const raw = typeof pushToken?.data === "string" ? pushToken.data : "";
+            if (raw) {
+              registerDevice({ force: true, explicitToken: raw });
+            }
+          });
+        }
+      } catch {
+        tokenSub = null;
       }
-    });
+    }
 
     const appSub = AppState.addEventListener("change", (nextState) => {
       const isFg = nextState === "active";
       emitAppState(isFg);
-      if (isFg) {
+      if (isFg && PUSH_ENABLED) {
         registerDevice();
       }
     });
 
     return () => {
-      tokenSub?.remove?.();
+      try {
+        tokenSub?.remove?.();
+      } catch {
+        // ignore
+      }
       appSub?.remove?.();
     };
   }, [user?._id, token]);
 
   // Dismiss presented notifications when opening a Chat screen
   useEffect(() => {
+    if (!PUSH_ENABLED) return undefined;
     const ref = navigationRef;
     if (!ref?.addListener) return undefined;
     const unsub = ref.addListener("state", () => {

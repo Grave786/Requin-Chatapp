@@ -415,29 +415,71 @@ router.post(
           .promise();
       }
 
-      const head = await s3
-        .headObject({
-          Bucket: process.env.AWS_BUCKETNAME,
-          Key: session.key,
-        })
-        .promise();
+      const declaredRaw = Number(session.declaredSize);
+      const hasValidDeclared = Number.isFinite(declaredRaw) && declaredRaw > 0;
+      const declaredSize = Number.isFinite(declaredRaw) ? declaredRaw : 0;
 
-      const actualSize = Number(head.ContentLength || 0);
-      if (
-        actualSize <= 0 ||
-        actualSize !== session.declaredSize ||
-        actualSize > MAX_UPLOAD_BYTES
-      ) {
-        await s3
-          .deleteObject({
-            Bucket: process.env.AWS_BUCKETNAME,
-            Key: session.key,
-          })
-          .promise()
-          .catch(() => {});
+      let head = null;
+      let headMissing = false;
+      let actualSize = 0;
+
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        headMissing = false;
+        try {
+          head = await s3
+            .headObject({
+              Bucket: process.env.AWS_BUCKETNAME,
+              Key: session.key,
+            })
+            .promise();
+          actualSize = Number(head?.ContentLength || 0);
+          const sizeMatchesOrAllowed =
+            actualSize > 0 &&
+            actualSize <= MAX_UPLOAD_BYTES &&
+            (!hasValidDeclared || actualSize === declaredSize);
+          if (sizeMatchesOrAllowed) {
+            break;
+          }
+        } catch (headErr) {
+          const code = String(headErr?.code || "");
+          if (
+            headErr?.statusCode === 404 ||
+            code === "NotFound" ||
+            code === "NoSuchKey"
+          ) {
+            headMissing = true;
+            actualSize = 0;
+          } else {
+            throw headErr;
+          }
+        }
+        if (attempt < 3) {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+      }
+
+      const sizeOk =
+        !headMissing &&
+        actualSize > 0 &&
+        actualSize <= MAX_UPLOAD_BYTES &&
+        (!hasValidDeclared || actualSize === declaredSize);
+
+      if (!sizeOk) {
+        if (!headMissing) {
+          await s3
+            .deleteObject({
+              Bucket: process.env.AWS_BUCKETNAME,
+              Key: session.key,
+            })
+            .promise()
+            .catch(() => {});
+        }
         uploadSessions.delete(session.uploadId);
         return res.status(400).json({
           status: false,
+          code: headMissing || actualSize <= 0 ? "NOT_FOUND" : "SIZE_MISMATCH",
+          declared: declaredSize,
+          actual: actualSize,
           msg: "Uploaded file size verification failed",
         });
       }

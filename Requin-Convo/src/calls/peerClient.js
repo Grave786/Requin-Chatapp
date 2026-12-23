@@ -3,6 +3,7 @@ import { getPeerConfig } from "../config/env";
 import { fetchIceServers } from "../api/calls";
 
 let peerInstance = null;
+let currentPeerUid = "";
 let peerStatus = "idle"; // "idle" | "connecting" | "open" | "disconnected" | "id-taken" | "error"
 let shouldReconnect = false;
 let reconnectAttempt = 0;
@@ -38,6 +39,7 @@ export function onIncomingMediaCall(handler) {
 
 export function destroyPeer() {
   createEpoch += 1;
+  currentPeerUid = "";
   shouldReconnect = false;
   reconnectAttempt = 0;
   if (reconnectTimer) {
@@ -87,8 +89,18 @@ export async function createPeer(userId, { onStatusChange } = {}) {
   const uid = String(userId || "").trim();
   if (!uid) return null;
 
+  if (
+    peerInstance &&
+    !peerInstance.destroyed &&
+    currentPeerUid === uid &&
+    (peerStatus === "open" || peerStatus === "connecting")
+  ) {
+    return peerInstance;
+  }
+
   destroyPeer();
   const epoch = createEpoch;
+  currentPeerUid = uid;
   shouldReconnect = true;
   peerStatus = "connecting";
 

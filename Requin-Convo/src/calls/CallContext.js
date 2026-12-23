@@ -40,6 +40,7 @@ import {
 } from "./sounds";
 import IncomingCallModal from "../components/IncomingCallModal";
 import { GroupCallProvider } from "./GroupCallContext";
+import { CALL_RING_TIMEOUT_MS } from "./constants";
 
 function getMediaDevices() {
   if (!isWebRTCAvailable) return null;
@@ -64,7 +65,7 @@ function getInCallManager() {
 }
 
 const KEEP_AWAKE_TAG = "requin-active-call";
-export const CALL_RING_TIMEOUT_MS = 40000;
+export { CALL_RING_TIMEOUT_MS };
 
 const INITIAL_CALL_STATE = {
   state: "idle", // "idle" | "outgoing" | "ringing" | "incoming" | "connecting" | "connected" | "ended" | "error"
@@ -569,6 +570,18 @@ export function CallProvider({ navigationRef, children }) {
 
   useEffect(() => {
     const uid = user?._id;
+    if (!uid || !token) {
+      destroyPeer();
+      return undefined;
+    }
+    if (isWebRTCAvailable) {
+      createPeer(uid);
+    }
+    return undefined;
+  }, [user?._id, token]);
+
+  useEffect(() => {
+    const uid = user?._id;
     const username = user?.username;
     if (!uid || !token) {
       if (callStateRef.current.state !== "idle") {
@@ -579,12 +592,7 @@ export function CallProvider({ navigationRef, children }) {
         finalizeActiveRecord(connectedAtRef.current ? "completed" : "cancelled");
         cleanupCall();
       }
-      destroyPeer();
       return undefined;
-    }
-
-    if (isWebRTCAvailable) {
-      createPeer(uid);
     }
 
     const unsubMedia = onIncomingMediaCall((incomingCall) => {
@@ -1316,7 +1324,10 @@ export function CallProvider({ navigationRef, children }) {
         returnToCall,
       }}
     >
-      <GroupCallProvider navigationRef={navigationRef}>
+      <GroupCallProvider
+        navigationRef={navigationRef}
+        isOneToOneCallBusy={isCallBusy}
+      >
         {children}
       </GroupCallProvider>
       <IncomingCallModal

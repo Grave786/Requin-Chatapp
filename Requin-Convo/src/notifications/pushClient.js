@@ -1,8 +1,10 @@
 import { Platform } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import * as Notifications from "expo-notifications";
 import Constants from "expo-constants";
 import { registerDeviceApi, unregisterDeviceApi } from "../api/devices";
+import { getNotifications, PUSH_ENABLED } from "../config/features";
+
+export { getNotifications, PUSH_ENABLED };
 
 const DEVICE_ID_KEY = "requin:push:deviceId";
 const LAST_TOKEN_KEY = "requin:push:lastToken";
@@ -10,20 +12,20 @@ const LAST_REG_AT_KEY = "requin:push:lastRegAt";
 const ASKED_PERM_KEY = "requin:push:askedPerm";
 const REG_TTL_MS = 24 * 60 * 60 * 1000;
 
-Notifications.setNotificationHandler({
-  handleNotification: async () => ({
-    shouldShowAlert: false,
-    shouldPlaySound: false,
-    shouldSetBadge: false,
-    shouldShowBanner: false,
-    shouldShowList: false,
-  }),
-});
+export function isExpoGo() {
+  return Constants?.executionEnvironment === "storeClient";
+}
+
+export function isPushNotificationsAvailable() {
+  return PUSH_ENABLED && Boolean(getNotifications());
+}
 
 let channelsReady = false;
 
 export async function setupNotificationChannels() {
-  if (Platform.OS !== "android" || channelsReady) return;
+  if (!PUSH_ENABLED || Platform.OS !== "android" || channelsReady) return;
+  const Notifications = getNotifications();
+  if (!Notifications) return;
   channelsReady = true;
   try {
     await Notifications.setNotificationChannelAsync("messages", {
@@ -64,6 +66,13 @@ export async function getDeviceId() {
 }
 
 export async function getNotificationPermissionStatus() {
+  if (!PUSH_ENABLED) {
+    return { status: "unsupported", granted: false, canAskAgain: false };
+  }
+  const Notifications = getNotifications();
+  if (!Notifications) {
+    return { status: "unsupported", granted: false, canAskAgain: false };
+  }
   try {
     return await Notifications.getPermissionsAsync();
   } catch {
@@ -72,6 +81,13 @@ export async function getNotificationPermissionStatus() {
 }
 
 export async function ensurePermission() {
+  if (!PUSH_ENABLED) {
+    return { status: "unsupported", granted: false, canAskAgain: false };
+  }
+  const Notifications = getNotifications();
+  if (!Notifications) {
+    return { status: "unsupported", granted: false, canAskAgain: false };
+  }
   try {
     const cur = await Notifications.getPermissionsAsync();
     if (cur.granted) return cur;
@@ -100,7 +116,9 @@ export async function markNotificationPermissionAsked() {
 }
 
 export async function registerDevice({ force = false, explicitToken = "" } = {}) {
-  if (Platform.OS !== "android") return false;
+  if (!PUSH_ENABLED || Platform.OS !== "android") return false;
+  const Notifications = getNotifications();
+  if (!Notifications) return false;
   try {
     const perm = await Notifications.getPermissionsAsync();
     if (!perm.granted) return false;
@@ -147,6 +165,7 @@ export async function registerDevice({ force = false, explicitToken = "" } = {})
 }
 
 export async function unregisterDevice() {
+  if (!PUSH_ENABLED) return;
   try {
     const lastToken = await AsyncStorage.getItem(LAST_TOKEN_KEY);
     if (!lastToken) return;
@@ -158,8 +177,10 @@ export async function unregisterDevice() {
 }
 
 export async function dismissConversationNotifications(conversationId) {
+  if (!PUSH_ENABLED) return;
+  const Notifications = getNotifications();
   const cid = String(conversationId || "").trim();
-  if (!cid) return;
+  if (!Notifications || !cid) return;
   try {
     const presented = await Notifications.getPresentedNotificationsAsync();
     for (const item of presented || []) {

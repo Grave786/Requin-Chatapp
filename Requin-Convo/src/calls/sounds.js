@@ -45,7 +45,7 @@ export async function startRingtone() {
   if (activeKind !== "ringtone") return;
 
   try {
-    const player = createAudioPlayer(require("../../assets/sounds/ringtone.mp3"));
+    const player = createAudioPlayer(require("../../assets/ringtone.mp3"));
     player.loop = true;
     activePlayer = player;
     player.play();

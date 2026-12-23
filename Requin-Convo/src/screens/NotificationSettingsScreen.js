@@ -15,6 +15,7 @@ import { useTheme } from "../theme/theme";
 import { useAlert } from "../components/AppAlert";
 import { getFriendlyError } from "../api/client";
 import { getDevicePrefsApi, updateDevicePrefsApi } from "../api/devices";
+import { PUSH_ENABLED } from "../config/features";
 import {
   ensurePermission,
   getDeviceId,
@@ -38,6 +39,10 @@ export default function NotificationSettingsScreen({ navigation }) {
   const [deviceId, setDeviceId] = useState("");
 
   const loadState = useCallback(async () => {
+    if (!PUSH_ENABLED) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const [pStatus, did] = await Promise.all([
@@ -60,6 +65,7 @@ export default function NotificationSettingsScreen({ navigation }) {
   }, [loadState]);
 
   const handleRequestPermission = async () => {
+    if (!PUSH_ENABLED) return;
     if (!perm.granted && perm.canAskAgain === false) {
       await Linking.openSettings();
       return;
@@ -72,6 +78,7 @@ export default function NotificationSettingsScreen({ navigation }) {
   };
 
   const handleToggle = async (key, nextVal) => {
+    if (!PUSH_ENABLED) return;
     const prev = prefs;
     const updated = { ...prefs, [key]: nextVal };
     setPrefs(updated);
@@ -122,64 +129,98 @@ export default function NotificationSettingsScreen({ navigation }) {
           { paddingBottom: Math.max(insets.bottom, 20) + 16 },
         ]}
       >
-        <View
-          style={[
-            styles.statusCard,
-            { backgroundColor: theme.surface, borderColor: theme.border },
-          ]}
-        >
-          <View style={styles.statusHeader}>
-            <View
-              style={[
-                styles.statusIcon,
-                {
-                  backgroundColor: perm.granted
-                    ? `${theme.success}1F`
-                    : `${theme.danger}1F`,
-                },
-              ]}
-            >
-              <Ionicons
-                name={
-                  perm.granted
-                    ? "notifications-outline"
-                    : "notifications-off-outline"
-                }
-                size={22}
-                color={perm.granted ? theme.success : theme.danger}
-              />
-            </View>
-            <View style={styles.statusBody}>
-              <Text style={[styles.statusTitle, { color: theme.text }]}>
-                {perm.granted
-                  ? "Notifications enabled"
-                  : "Notifications are off"}
-              </Text>
-              <Text
-                style={[styles.statusSub, { color: theme.textSecondary }]}
+        {!PUSH_ENABLED ? (
+          <View
+            style={[
+              styles.statusCard,
+              { backgroundColor: theme.surface, borderColor: theme.border },
+            ]}
+          >
+            <View style={styles.statusHeader}>
+              <View
+                style={[
+                  styles.statusIcon,
+                  { backgroundColor: `${theme.primary}1F` },
+                ]}
               >
-                {perm.granted
-                  ? "You will receive message and call alerts on this device."
-                  : perm.canAskAgain === false
-                  ? "Permission is blocked in system settings."
-                  : "Allow notifications to receive alerts."}
-              </Text>
+                <Ionicons
+                  name="information-circle-outline"
+                  size={22}
+                  color={theme.primary}
+                />
+              </View>
+              <View style={styles.statusBody}>
+                <Text style={[styles.statusTitle, { color: theme.text }]}>
+                  Unavailable in Expo Go
+                </Text>
+                <Text
+                  style={[styles.statusSub, { color: theme.textSecondary }]}
+                >
+                  Push notifications work only in the installed Requin Chat app (development build or APK), not in Expo Go.
+                </Text>
+              </View>
             </View>
           </View>
+        ) : (
+          <View
+            style={[
+              styles.statusCard,
+              { backgroundColor: theme.surface, borderColor: theme.border },
+            ]}
+          >
+            <View style={styles.statusHeader}>
+              <View
+                style={[
+                  styles.statusIcon,
+                  {
+                    backgroundColor: perm.granted
+                      ? `${theme.success}1F`
+                      : `${theme.danger}1F`,
+                  },
+                ]}
+              >
+                <Ionicons
+                  name={
+                    perm.granted
+                      ? "notifications-outline"
+                      : "notifications-off-outline"
+                  }
+                  size={22}
+                  color={perm.granted ? theme.success : theme.danger}
+                />
+              </View>
+              <View style={styles.statusBody}>
+                <Text style={[styles.statusTitle, { color: theme.text }]}>
+                  {perm.granted
+                    ? "Notifications enabled"
+                    : "Notifications are off"}
+                </Text>
+                <Text
+                  style={[styles.statusSub, { color: theme.textSecondary }]}
+                >
+                  {perm.granted
+                    ? "You will receive message and call alerts on this device."
+                    : perm.canAskAgain === false
+                    ? "Permission is blocked in system settings."
+                    : "Allow notifications to receive alerts."}
+                </Text>
+              </View>
+            </View>
 
-          {!perm.granted ? (
-            <Pressable
-              onPress={handleRequestPermission}
-              style={[styles.permBtn, { backgroundColor: theme.primary }]}
-            >
-              <Text style={styles.permBtnText}>
-                {perm.canAskAgain === false
-                  ? "Open system settings"
-                  : "Allow notifications"}
-              </Text>
-            </Pressable>
-          ) : null}
-        </View>
+            {!perm.granted ? (
+              <Pressable
+                onPress={handleRequestPermission}
+                style={[styles.permBtn, { backgroundColor: theme.primary }]}
+              >
+                <Text style={styles.permBtnText}>
+                  {perm.canAskAgain === false
+                    ? "Open system settings"
+                    : "Allow notifications"}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        )}
 
         <View
           style={[
@@ -224,6 +265,7 @@ export default function NotificationSettingsScreen({ navigation }) {
                 <Switch
                   value={Boolean(prefs[r.key])}
                   onValueChange={(val) => handleToggle(r.key, val)}
+                  disabled={!PUSH_ENABLED}
                   trackColor={{ false: theme.border, true: theme.primary }}
                   thumbColor="#FFFFFF"
                 />
