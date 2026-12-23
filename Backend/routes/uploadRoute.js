@@ -24,6 +24,7 @@ const DEFAULT_PART_SIZE = 8 * 1024 * 1024; // 8 MB
 const MAX_PART_SIZE = 16 * 1024 * 1024; // 16 MB
 const MAX_PARTS = 10000;
 const UPLOAD_SESSION_TTL_MS = 60 * 60 * 1000; // 1 hour
+const PENDING_COUNT_TTL_MS = 10 * 60 * 1000; // 10 min for concurrency count
 const COMPLETED_RETENTION_MS = 10 * 60 * 1000; // 10 min for message attach
 const MAX_CONCURRENT_PER_USER = 3;
 
@@ -33,7 +34,13 @@ function countActiveUploadsForUser(userId) {
   let count = 0;
   const now = Date.now();
   for (const s of uploadSessions.values()) {
-    if (s.userId === userId && !s.completed && s.expiresAt > now) {
+    const ageMs = now - Number(s.createdAt || 0);
+    if (
+      s.userId === userId &&
+      !s.completed &&
+      s.expiresAt > now &&
+      ageMs < PENDING_COUNT_TTL_MS
+    ) {
       count += 1;
     }
   }
@@ -280,7 +287,6 @@ router.post(
         const putUrl = await s3.getSignedUrlPromise("putObject", {
           Bucket: process.env.AWS_BUCKETNAME,
           Key: key,
-          ACL: "private",
           ContentType: safeContentType,
           Expires: 3600,
         });
@@ -296,6 +302,7 @@ router.post(
           declaredSize: numericSize,
           mimeType: rawMime || safeContentType,
           completed: false,
+          createdAt: Date.now(),
           expiresAt: Date.now() + UPLOAD_SESSION_TTL_MS,
         });
         scheduleSessionCleanup(uploadId, UPLOAD_SESSION_TTL_MS);
@@ -354,6 +361,7 @@ router.post(
         declaredSize: numericSize,
         mimeType: rawMime || safeContentType,
         completed: false,
+        createdAt: Date.now(),
         expiresAt: Date.now() + UPLOAD_SESSION_TTL_MS,
       });
       scheduleSessionCleanup(uploadId, UPLOAD_SESSION_TTL_MS);
@@ -505,6 +513,13 @@ router.post(
       });
     } catch (err) {
       console.error("uploads/complete error:", err.message);
+      const { key, uploadId } = req.body || {};
+      const sess = uploadSessions.get(String(uploadId || ""));
+      const userId = String(req.identity?.subjectId || "");
+      if (sess && sess.userId === userId && sess.key === String(key || "") && !sess.completed) {
+        await abortSpacesUploadIfActive(sess);
+        uploadSessions.delete(sess.uploadId);
+      }
       return res
         .status(500)
         .json({ status: false, msg: "Failed to complete upload" });

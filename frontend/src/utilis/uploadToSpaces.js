@@ -137,6 +137,7 @@ export async function uploadFileDirectToSpaces(
 
   const activeXhrs = new Set();
   const registerXhr = (xhr) => activeXhrs.add(xhr);
+  let slotReleased = false;
 
   const abortOnServer = () => {
     for (const xhr of activeXhrs) {
@@ -147,7 +148,10 @@ export async function uploadFileDirectToSpaces(
       }
     }
     activeXhrs.clear();
-    axios.post(uploadsAbortRoute, { key, uploadId }).catch(() => {});
+    if (!slotReleased) {
+      slotReleased = true;
+      axios.post(uploadsAbortRoute, { key, uploadId }).catch(() => {});
+    }
   };
 
   signal?.addEventListener("abort", abortOnServer, { once: true });
@@ -227,9 +231,7 @@ export async function uploadFileDirectToSpaces(
     onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
     return compRes.data?.file;
   } catch (err) {
-    if (err?.name === "CanceledError" || signal?.aborted) {
-      abortOnServer();
-    }
+    abortOnServer();
     throw err;
   } finally {
     signal?.removeEventListener("abort", abortOnServer);
