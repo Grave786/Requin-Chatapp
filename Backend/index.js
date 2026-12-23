@@ -874,7 +874,7 @@ io.on("connection", (socket) => {
     });
     socket.to(room).emit("getGroupNotification", {
       sender: verifiedSubjectId,
-      msg: message,
+      msg: data?.messageDetails?.caption || message,
       chatName,
       chatId: room,
       isRead: false,
@@ -906,7 +906,7 @@ io.on("connection", (socket) => {
 
       socket.to(sid).emit("getNotification", {
         senderName: verifiedFrom,
-        msg: data.message,
+        msg: data?.messageDetails?.caption || data.message,
         isRead: false,
         date: data.date || new Date(),
       });
@@ -1344,12 +1344,19 @@ io.on("connection", (socket) => {
       return;
     }
 
+    const rawPeerId = typeof data?.peerId === "string" ? data.peerId.trim() : "";
+    const peerPrefix = `rq-${uid}`;
+    const validPeerId =
+      rawPeerId === peerPrefix || rawPeerId.startsWith(`${peerPrefix}-`)
+        ? rawPeerId
+        : peerPrefix;
+
     const callId = createCallId();
     const starterParticipant = {
       userId: uid,
       name: uname,
       avatar: "",
-      peerId: `rq-${uid}`,
+      peerId: validPeerId,
       muted: false,
       cameraOff: type !== "video",
       joinedAt: Date.now(),
@@ -1448,13 +1455,20 @@ io.on("connection", (socket) => {
       .filter((p) => p.userId !== uid)
       .map(serializeParticipant);
 
+    const rawPeerId = typeof data?.peerId === "string" ? data.peerId.trim() : "";
+    const peerPrefix = `rq-${uid}`;
+    const validPeerId =
+      rawPeerId === peerPrefix || rawPeerId.startsWith(`${peerPrefix}-`)
+        ? rawPeerId
+        : peerPrefix;
+
     let participant = call.participants.get(uid);
     if (!participant) {
       participant = {
         userId: uid,
         name: uname,
         avatar: "",
-        peerId: `rq-${uid}`,
+        peerId: validPeerId,
         muted: false,
         cameraOff: call.type !== "video",
         joinedAt: Date.now(),
@@ -1462,6 +1476,7 @@ io.on("connection", (socket) => {
       };
       call.participants.set(uid, participant);
     } else {
+      participant.peerId = validPeerId;
       participant.socketIds.add(socket.id);
     }
 
@@ -1691,7 +1706,7 @@ io.on("connection", (socket) => {
 
     socket.to(room).emit("getChannelNotification", {
       sender: verifiedSubjectId,
-      msg: message,
+      msg: data?.messageDetails?.caption || message,
       channelId: room,
       isRead: false,
       date: date || new Date(),

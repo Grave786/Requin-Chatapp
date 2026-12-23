@@ -5,6 +5,25 @@ import { getDeviceId } from "../notifications/pushClient";
 
 let activeSocket = null;
 let registeredUsername = "";
+const socketListeners = new Set();
+
+function notifySocketListeners() {
+  for (const fn of socketListeners) {
+    try {
+      fn(activeSocket);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function onSocketChange(fn) {
+  if (typeof fn !== "function") return () => {};
+  socketListeners.add(fn);
+  return () => {
+    socketListeners.delete(fn);
+  };
+}
 
 export async function emitAppState(foreground) {
   const sock = activeSocket;
@@ -24,6 +43,7 @@ export function createSocket(token, username = "") {
   if (activeSocket) {
     activeSocket.disconnect();
     activeSocket = null;
+    notifySocketListeners();
   }
   if (username) {
     registeredUsername = String(username).trim();
@@ -32,7 +52,6 @@ export function createSocket(token, username = "") {
 
   const sock = io(API_URL, {
     auth: { token },
-    transports: ["websocket"],
     reconnection: true,
     reconnectionAttempts: Infinity,
     reconnectionDelay: 1000,
@@ -47,6 +66,7 @@ export function createSocket(token, username = "") {
   });
 
   activeSocket = sock;
+  notifySocketListeners();
   return sock;
 }
 
@@ -66,8 +86,11 @@ export function ensureSocketConnected(token, username = "") {
       activeSocket.auth = { token };
     }
     activeSocket.connect();
-  } else if (registeredUsername) {
-    activeSocket.emit("add-user", registeredUsername);
+  } else {
+    if (registeredUsername) {
+      activeSocket.emit("add-user", registeredUsername);
+    }
+    emitAppState(AppState.currentState === "active");
   }
   return activeSocket;
 }
@@ -100,5 +123,6 @@ export function disconnectSocket() {
   if (activeSocket) {
     activeSocket.disconnect();
     activeSocket = null;
+    notifySocketListeners();
   }
 }

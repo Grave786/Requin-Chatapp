@@ -4,11 +4,29 @@ import { fetchIceServers } from "../api/calls";
 
 let peerInstance = null;
 let currentPeerUid = "";
+let currentDeviceKey = "";
 let peerStatus = "idle"; // "idle" | "connecting" | "open" | "disconnected" | "id-taken" | "error"
 let shouldReconnect = false;
 let reconnectAttempt = 0;
 let reconnectTimer = null;
 let createEpoch = 0;
+
+function getDeviceKey() {
+  if (!currentDeviceKey) {
+    const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+    let key = "";
+    for (let i = 0; i < 8; i += 1) {
+      key += chars.charAt(Math.floor(Math.random() * chars.length));
+    }
+    currentDeviceKey = key;
+  }
+  return currentDeviceKey;
+}
+
+export function getMyPeerId() {
+  if (!currentPeerUid) return "";
+  return `rq-${currentPeerUid}-${getDeviceKey()}`;
+}
 
 const incomingCallListeners = new Set();
 const openWaiters = new Set();
@@ -116,7 +134,7 @@ export async function createPeer(userId, { onStatusChange } = {}) {
     return null;
   }
 
-  const peer = new Peer(`rq-${uid}`, {
+  const peer = new Peer(`rq-${uid}-${getDeviceKey()}`, {
     host,
     port,
     path,

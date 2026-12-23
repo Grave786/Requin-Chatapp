@@ -899,7 +899,8 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
 
   // sending file function (direct browser -> Spaces multipart/single upload)
   const handleSendFile = async (sendfile, opts = {}) => {
-    const { onProgress, signal, rethrowOnError = false } = opts || {};
+    const { onProgress, signal, rethrowOnError = false, caption = "" } = opts || {};
+    const cleanCaption = typeof caption === "string" ? caption.trim().slice(0, 1000) : "";
     setIsUploadingFile(true);
 
     try {
@@ -915,6 +916,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
         uploadId: uploaded?.uploadId,
         sender: userDetails?._id,
         from: userDetails?.username,
+        ...(cleanCaption ? { caption: cleanCaption } : {}),
         ...(currentChat.isGroupChat
           ? {
               chatId: currentChat._id,
@@ -935,7 +937,12 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
         throw new Error("File URL missing in server response");
       }
 
-      const messageDetails = response.data?.data?.messageDetails;
+      const rawDetails = response.data?.data?.messageDetails || {};
+      const messageDetails = {
+        ...rawDetails,
+        ...(cleanCaption && !rawDetails.caption ? { caption: cleanCaption } : {}),
+      };
+      const persistedId = response.data?.data?._id;
 
       if (response.status === 200) {
         try {
@@ -956,6 +963,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
         } catch (e) {}
         if (currentChat.isGroupChat) {
           socket.current?.emit("group-file-upload", {
+            id: persistedId,
             chatId: currentChat._id,
             chatName: currentChat.chatName,
             from: userDetails?.username,
@@ -965,6 +973,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
           });
         } else {
           socket.current?.emit("send-file", {
+            id: persistedId,
             to: currentChat.username,
             from: userDetails?.username,
             Url,
@@ -998,7 +1007,8 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
   };
 
   const handleChannelFile = async (sendChannelFile, opts = {}) => {
-    const { onProgress, signal, rethrowOnError = false } = opts || {};
+    const { onProgress, signal, rethrowOnError = false, caption = "" } = opts || {};
+    const cleanCaption = typeof caption === "string" ? caption.trim().slice(0, 1000) : "";
     setIsUploadingFile(true);
     try {
       const uploaded = await uploadFileDirectToSpaces(sendChannelFile, {
@@ -1017,6 +1027,7 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
           senderName: userDetails?.username,
           from: userDetails?.username,
           channelId: currentChat._id,
+          ...(cleanCaption ? { caption: cleanCaption } : {}),
         },
         { signal }
       );
@@ -1024,8 +1035,14 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       if (!Url) {
         throw new Error("Channel file URL missing in server response");
       }
-      const messageDetails = response.data?.data?.messageDetails;
+      const rawDetails = response.data?.data?.messageDetails || {};
+      const messageDetails = {
+        ...rawDetails,
+        ...(cleanCaption && !rawDetails.caption ? { caption: cleanCaption } : {}),
+      };
+      const persistedId = response.data?.data?._id;
       socket.current?.emit("channel-file-upload", {
+        id: persistedId,
         channelId: currentChat._id,
         from: userDetails?.username,
         Url,

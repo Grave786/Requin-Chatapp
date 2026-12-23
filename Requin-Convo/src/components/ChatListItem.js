@@ -9,6 +9,7 @@ import Avatar from "./Avatar";
 function ChatListItem({
   item,
   isSelected = false,
+  typingText = "",
   onPress,
   onPressIn,
   onLongPress,
@@ -143,46 +144,60 @@ function ChatListItem({
 
           <View style={styles.bottomLine}>
             <View style={styles.previewWrap}>
-              {hasMessage && item?.lastMessageFromSelf ? (
-                <Ionicons
-                  name={item?.lastMessageRead ? "checkmark-done" : "checkmark"}
-                  size={15}
-                  color={
-                    item?.lastMessageRead ? theme.tickSeen : theme.textSecondary
-                  }
-                  style={styles.tickIcon}
-                />
-              ) : null}
-              {previewMeta?.icon ? (
-                <Ionicons
-                  name={previewMeta.icon}
-                  size={14}
-                  color={unread > 0 ? theme.text : theme.textSecondary}
-                  style={styles.mediaIcon}
-                />
-              ) : null}
-              {hasMessage ? (
+              {typingText ? (
                 <Text
                   numberOfLines={1}
                   style={[
                     styles.preview,
-                    {
-                      color: unread > 0 ? theme.text : theme.textSecondary,
-                      fontWeight: unread > 0 ? "600" : "400",
-                    },
+                    { color: theme.primary, fontWeight: "600" },
                   ]}
                 >
-                  {stripRichText(previewMeta?.text || "")}
-                </Text>
-              ) : peopleSubtitle ? (
-                <Text
-                  numberOfLines={1}
-                  style={[styles.peopleSub, { color: theme.textSecondary }]}
-                >
-                  {peopleSubtitle}
+                  {typingText}
                 </Text>
               ) : (
-                <View style={styles.emptyPreview} />
+                <>
+                  {hasMessage && item?.lastMessageFromSelf ? (
+                    <Ionicons
+                      name={item?.lastMessageRead ? "checkmark-done" : "checkmark"}
+                      size={15}
+                      color={
+                        item?.lastMessageRead ? theme.tickSeen : theme.textSecondary
+                      }
+                      style={styles.tickIcon}
+                    />
+                  ) : null}
+                  {previewMeta?.icon ? (
+                    <Ionicons
+                      name={previewMeta.icon}
+                      size={14}
+                      color={unread > 0 ? theme.text : theme.textSecondary}
+                      style={styles.mediaIcon}
+                    />
+                  ) : null}
+                  {hasMessage ? (
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.preview,
+                        {
+                          color: unread > 0 ? theme.text : theme.textSecondary,
+                          fontWeight: unread > 0 ? "600" : "400",
+                        },
+                      ]}
+                    >
+                      {stripRichText(previewMeta?.text || "")}
+                    </Text>
+                  ) : peopleSubtitle ? (
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.peopleSub, { color: theme.textSecondary }]}
+                    >
+                      {peopleSubtitle}
+                    </Text>
+                  ) : (
+                    <View style={styles.emptyPreview} />
+                  )}
+                </>
               )}
             </View>
 

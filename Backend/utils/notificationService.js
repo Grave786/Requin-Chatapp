@@ -121,6 +121,10 @@ function buildNotificationPreview({ text = "", messageDetails = null, type = "dm
 
   const raw = String(text || "").trim();
   if (raw.startsWith("http")) {
+    const caption = String(messageDetails?.caption || "").trim();
+    if (caption) {
+      return caption.length > 120 ? `${caption.slice(0, 117)}...` : caption;
+    }
     let pathname = "";
     try {
       pathname = new URL(raw).pathname.toLowerCase();

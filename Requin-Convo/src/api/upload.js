@@ -9,6 +9,8 @@ import {
   uploadAsync,
 } from "expo-file-system/legacy";
 import apiClient from "./client";
+import { API_URL } from "../config/env";
+import { getToken } from "../storage/secureStore";
 import { toId } from "../utils/format";
 
 export const FALLBACK_MAX_UPLOAD_BYTES = 1024 * 1024 * 1024; // 1 GB
@@ -346,16 +348,14 @@ export async function uploadFileToSpaces(
 
   const { fileUri, cleanupUri } = await ensureFileUri(file.uri, cleanName);
   let localFile = null;
-  let totalSize = Number(file?.size || 0);
+  let totalSize = 0;
   try {
-    localFile = new File(fileUri);
-    if (!totalSize) {
-      const info = await getInfoAsync(fileUri, { size: true });
-      if (!info?.exists) {
-        throw new Error("Selected file could not be read");
-      }
-      totalSize = Number(info.size || localFile.size || 0);
+    const info = await getInfoAsync(fileUri, { size: true });
+    if (!info?.exists) {
+      throw new Error("Selected file could not be read");
     }
+    totalSize = Math.trunc(Number(info.size || 0));
+    localFile = new File(fileUri);
   } catch (e) {
     if (cleanupUri) {
       deleteAsync(cleanupUri, { idempotent: true }).catch(() => {});
@@ -376,7 +376,7 @@ export async function uploadFileToSpaces(
       {
         fileName: cleanName,
         size: totalSize,
-        mimeType,
+        mimeType: safeContentType,
         conversationType,
         conversationId: toId(conversationId),
       },
@@ -408,6 +408,7 @@ export async function uploadFileToSpaces(
 
   const activeXhrs = new Set();
   const registerXhr = (xhr) => activeXhrs.add(xhr);
+  let slotReleased = false;
 
   const abortOnServer = () => {
     for (const xhr of activeXhrs) {
@@ -418,18 +419,25 @@ export async function uploadFileToSpaces(
       }
     }
     activeXhrs.clear();
-    apiClient.post("/api/uploads/abort", { key, uploadId }).catch(() => {});
+    if (!slotReleased) {
+      slotReleased = true;
+      apiClient.post("/api/uploads/abort", { key, uploadId }).catch(() => {});
+    }
   };
 
   signal?.addEventListener("abort", abortOnServer, { once: true });
 
   try {
     if (mode === "single") {
-      const effectiveContentType = signedContentType || safeContentType;
-      const putHeaders = buildSignedPutHeaders(putUrl, effectiveContentType, signedHeaders);
+      const token = await getToken();
+      const backendDataUrl = `${API_URL}/api/uploads/${encodeURIComponent(uploadId)}/data`;
+      const putHeaders = {
+        "Content-Type": "application/octet-stream",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      };
       await uploadSingleWithTask({
         fileUri,
-        url: putUrl,
+        url: backendDataUrl,
         headers: putHeaders,
         onProgress: (loaded) => {
           onProgress?.({
@@ -505,9 +513,7 @@ export async function uploadFileToSpaces(
     onProgress?.({ loaded: totalSize, total: totalSize, percent: 100 });
     return compRes.data?.file || { key, uploadId };
   } catch (err) {
-    if (err?.name === "CanceledError" || signal?.aborted) {
-      abortOnServer();
-    }
+    abortOnServer();
     throw err;
   } finally {
     signal?.removeEventListener("abort", abortOnServer);

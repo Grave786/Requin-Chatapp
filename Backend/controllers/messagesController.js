@@ -882,10 +882,17 @@ const getMsgHistory = async (req, res) => {
   }
 };
 
+function sanitizeCaption(raw) {
+  if (typeof raw !== "string") return "";
+  const stripped = raw.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "").trim();
+  return stripped.slice(0, 1000);
+}
+
 const getUploadFile = async (req, res) => {
   try {
     const uploadFiles = req.files;
     const { to, uploadedKey, uploadId } = req.body;
+    const caption = sanitizeCaption(req.body?.caption);
     const senderId = String(req.identity?.subjectId || "");
     const actor = await findHrmsUserById(senderId);
     if (!actor?.username) {
@@ -942,6 +949,7 @@ const getUploadFile = async (req, res) => {
         fileSize,
         mimeType,
         ...(uploadedKey ? { key: uploadedKey } : {}),
+        ...(caption ? { caption } : {}),
       },
       users: [from, to],
       sender: from,
@@ -952,7 +960,7 @@ const getUploadFile = async (req, res) => {
       req,
       toUsername: to,
       text: uploadedFileUrl,
-      messageDetails: { fileName },
+      messageDetails: { fileName, ...(caption ? { caption } : {}) },
       messageId: data._id,
       type: "dm",
     });
@@ -1447,6 +1455,9 @@ const getUploadFileForGroup = async (req, res) => {
         fileSize,
         mimeType,
         ...(uploadedKey ? { key: uploadedKey } : {}),
+        ...(sanitizeCaption(req.body?.caption)
+          ? { caption: sanitizeCaption(req.body?.caption) }
+          : {}),
       },
       users: chat.users.map((user) => user._id),
       sender: sender,
@@ -1457,13 +1468,14 @@ const getUploadFileForGroup = async (req, res) => {
     
     await data.save();
 
+    const groupCaption = sanitizeCaption(req.body?.caption);
     dispatchGroupNotification({
       req,
       chat,
       senderId: sender,
       senderName,
       text: uploadedFileUrl,
-      messageDetails: { fileName },
+      messageDetails: { fileName, ...(groupCaption ? { caption: groupCaption } : {}) },
       messageId: data._id,
       type: "group",
     });
@@ -2061,6 +2073,7 @@ const getUploadFileForChannel = async (req, res) => {
     mimeType = validation.mime;
   }
 
+  const channelCaption = sanitizeCaption(req.body?.caption);
   const newMessage = new Messages({
     message: { text: uploadedFileUrl },
     chatName: channel.name,
@@ -2073,6 +2086,7 @@ const getUploadFileForChannel = async (req, res) => {
       fileSize,
       mimeType,
       ...(uploadedKey ? { key: uploadedKey } : {}),
+      ...(channelCaption ? { caption: channelCaption } : {}),
     },
   });
 
@@ -2083,7 +2097,7 @@ const getUploadFileForChannel = async (req, res) => {
     senderId: sender,
     senderName,
     text: uploadedFileUrl,
-    messageDetails: { fileName },
+    messageDetails: { fileName, ...(channelCaption ? { caption: channelCaption } : {}) },
     messageId: newMessage._id,
     type: "channel",
   });
@@ -3381,6 +3395,7 @@ const searchConversationMessages = async (req, res) => {
         $or: [
           { "message.text": rx },
           { "messageDetails.fileName": rx },
+          { "messageDetails.caption": rx },
           { "replyTo.snippet": rx },
         ],
       });
@@ -3444,6 +3459,7 @@ const searchConversationMessages = async (req, res) => {
         senderName: 1,
         "message.text": 1,
         "messageDetails.fileName": 1,
+        "messageDetails.caption": 1,
         messageType: 1,
         createdAt: 1,
       })

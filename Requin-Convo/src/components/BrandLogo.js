@@ -1,89 +1,36 @@
 import React from "react";
-import { Image, StyleSheet, Text, View } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
+import { Image } from "react-native";
 import { useTheme } from "../theme/theme";
 
-// Static asset map for Requin-Convo/assets/images/
-// No image files exist in assets/images/, so BrandLogo renders the themed fallback mark.
-const LOGO_ASSETS = {};
+const DARK_LOGO = require("../../assets/dark-logo.png");
+const WHITE_LOGO = require("../../assets/white-logo.png");
 
-export default function BrandLogo({ size = 110, showLabel = true }) {
+export default function BrandLogo({ height, size = 64 }) {
   const { theme } = useTheme();
-  const px = typeof size === "number" ? size : size === "small" ? 44 : 110;
-  const isDarkVariant = theme.mode === "dark";
-  const asset = isDarkVariant
-    ? LOGO_ASSETS.dark || LOGO_ASSETS.light
-    : LOGO_ASSETS.light || LOGO_ASSETS.dark;
+  const isDarkTheme = theme.mode === "dark";
+  const asset = isDarkTheme ? WHITE_LOGO : DARK_LOGO;
 
-  if (asset) {
-    return (
-      <Image
-        source={asset}
-        style={{ width: px, height: px }}
-        resizeMode="contain"
-        accessibilityLabel="Requin Chat"
-        accessibilityRole="image"
-      />
-    );
-  }
+  const h =
+    typeof height === "number"
+      ? height
+      : typeof size === "number"
+      ? size >= 80
+        ? 72
+        : size
+      : 64;
 
-  const markSize = Math.round(px * 0.72);
-  const radius = Math.round(markSize * 0.28);
-  const iconSize = Math.round(markSize * 0.54);
-  const compact = px <= 56;
+  const resolved = Image.resolveAssetSource(asset);
+  const aspectRatio =
+    resolved?.width && resolved?.height ? resolved.width / resolved.height : 2.25;
+  const w = Math.round(h * aspectRatio);
 
   return (
-    <View
-      style={styles.wrap}
-      accessible
+    <Image
+      source={asset}
+      style={{ width: w, height: h }}
+      resizeMode="contain"
+      accessibilityLabel="Requin Convo"
       accessibilityRole="image"
-      accessibilityLabel="Requin Chat"
-    >
-      <View
-        style={[
-          styles.mark,
-          {
-            width: markSize,
-            height: markSize,
-            borderRadius: radius,
-            backgroundColor: theme.primary,
-          },
-        ]}
-      >
-        <Ionicons name="chatbubbles" size={iconSize} color="#FFFFFF" />
-      </View>
-      {showLabel && !compact ? (
-        <Text
-          style={[
-            styles.wordmark,
-            { color: theme.text },
-          ]}
-        >
-          REQUIN CHAT
-        </Text>
-      ) : null}
-    </View>
+    />
   );
 }
-
-const styles = StyleSheet.create({
-  wrap: {
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 10,
-  },
-  mark: {
-    alignItems: "center",
-    justifyContent: "center",
-    elevation: 3,
-    shadowColor: "#000000",
-    shadowOpacity: 0.16,
-    shadowRadius: 6,
-    shadowOffset: { width: 0, height: 3 },
-  },
-  wordmark: {
-    fontSize: 13,
-    fontWeight: "800",
-    letterSpacing: 1.6,
-  },
-});

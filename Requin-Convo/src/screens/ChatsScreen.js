@@ -26,13 +26,14 @@ import {
 } from "../api/chats";
 import { canCreateChannel, canCreateGroup } from "../api/groups";
 import { prefetchConversationMessages } from "../api/messages";
-import { getSocket } from "../socket/socket";
+import { getSocket, onSocketChange } from "../socket/socket";
 import { getCache, setCache } from "../utils/cache";
 import { getCached, invalidate, patchCached } from "../utils/messageCache";
 import { publishInAppBanner, setTotalUnread } from "../state/unreadStore";
 import { formatMessagePreview, toId } from "../utils/format";
 import ChatListItem from "../components/ChatListItem";
 import ChatsMenu from "../components/ChatsMenu";
+import BrandLogo from "../components/BrandLogo";
 import ScreenHeader from "../components/ScreenHeader";
 import { SkeletonList } from "../components/Skeleton";
 
@@ -64,6 +65,9 @@ export default function ChatsScreen({ navigation }) {
   const [clearing, setClearing] = useState(false);
   const [fabOpen, setFabOpen] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
+  const [socketRev, setSocketRev] = useState(0);
+  const [typingByConv, setTypingByConv] = useState({});
+  const typingTimersRef = useRef(new Map());
 
   const allowCreateGroup = canCreateGroup(user);
   const allowCreateChannel = canCreateChannel(user);
@@ -75,6 +79,8 @@ export default function ChatsScreen({ navigation }) {
   const conversationsRef = useRef(conversations);
   conversationsRef.current = conversations;
   const prefetchAbortRef = useRef(null);
+  const lastLoadAtRef = useRef(0);
+  const hadDisconnectRef = useRef(false);
 
   const cacheKey = user?._id
     ? `chats:list:${toId(user?.orgId) || "org"}:${toId(user._id)}`
@@ -99,6 +105,8 @@ export default function ChatsScreen({ navigation }) {
           userId: user._id,
           role: user.role || "user",
         });
+        lastLoadAtRef.current = Date.now();
+        hadDisconnectRef.current = false;
         setConversations(list);
         if (cacheKey) setCache(cacheKey, list, 60000);
       } catch (err) {
@@ -233,6 +241,42 @@ export default function ChatsScreen({ navigation }) {
     });
     return () => sub.remove();
   }, [selectionMode, showFilterChips, exitSelection, dismissSearch]);
+
+  useEffect(() => {
+    return onSocketChange(() => {
+      setSocketRev((r) => r + 1);
+    });
+  }, []);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "active" && user?._id) {
+        const recent = Date.now() - lastLoadAtRef.current < 10000;
+        if (hadDisconnectRef.current || !recent) {
+          loadChats({ isRefresh: false });
+        }
+      }
+    });
+    return () => sub?.remove?.();
+  }, [user?._id, loadChats]);
+
+  const joinConversationRooms = useCallback((sock, list) => {
+    if (!sock?.connected || !Array.isArray(list)) return;
+    for (const item of list) {
+      if (item?.type === "group" && item?.conversationId) {
+        sock.emit("join chat", toId(item.conversationId));
+      } else if (item?.type === "channel" && item?.conversationId) {
+        sock.emit("join-channel", toId(item.conversationId));
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const sock = getSocket();
+    if (sock?.connected && conversations.length > 0) {
+      joinConversationRooms(sock, conversations);
+    }
+  }, [conversations, socketRev, joinConversationRooms]);
 
   useEffect(() => {
     const sock = getSocket();
@@ -441,6 +485,71 @@ export default function ChatsScreen({ navigation }) {
       loadChats({ isRefresh: false });
     };
 
+    const onSocketConnect = () => {
+      joinConversationRooms(sock, conversationsRef.current);
+      const recent = Date.now() - lastLoadAtRef.current < 10000;
+      if (hadDisconnectRef.current || !recent) {
+        loadChats({ isRefresh: false });
+      }
+    };
+
+    const onSocketDisconnect = () => {
+      hadDisconnectRef.current = true;
+    };
+
+    const clearTypingEntry = (convKey, uid) => {
+      const timerKey = `${convKey}:${uid}`;
+      const existing = typingTimersRef.current.get(timerKey);
+      if (existing) {
+        clearTimeout(existing);
+        typingTimersRef.current.delete(timerKey);
+      }
+      setTypingByConv((prev) => {
+        const cur = prev[convKey];
+        if (!cur || !cur[uid]) return prev;
+        const nextConv = { ...cur };
+        delete nextConv[uid];
+        const next = { ...prev };
+        if (Object.keys(nextConv).length === 0) delete next[convKey];
+        else next[convKey] = nextConv;
+        return next;
+      });
+    };
+
+    const onTypingStart = (p) => {
+      const t = p?.conversationType;
+      const cid = toId(p?.conversationId);
+      const uid = toId(p?.user?.id);
+      if (!t || !cid || !uid || uid === toId(user?._id)) return;
+      const convKey = `${t}:${cid}`;
+      const uname = p?.user?.name || "Someone";
+      setTypingByConv((prev) => ({
+        ...prev,
+        [convKey]: { ...(prev[convKey] || {}), [uid]: uname },
+      }));
+      const timerKey = `${convKey}:${uid}`;
+      const oldTimer = typingTimersRef.current.get(timerKey);
+      if (oldTimer) clearTimeout(oldTimer);
+      typingTimersRef.current.set(
+        timerKey,
+        setTimeout(() => {
+          clearTypingEntry(convKey, uid);
+        }, 5000)
+      );
+    };
+
+    const onTypingStop = (p) => {
+      const t = p?.conversationType;
+      const cid = toId(p?.conversationId);
+      const uid = toId(p?.user?.id);
+      if (!t || !cid || !uid) return;
+      clearTypingEntry(`${t}:${cid}`, uid);
+    };
+
+    sock.on("connect", onSocketConnect);
+    sock.on("disconnect", onSocketDisconnect);
+    sock.on("typing:start", onTypingStart);
+    sock.on("typing:stop", onTypingStop);
     sock.on("msg-recieve", onDmMsg);
     sock.on("file-upload", onDmMsg);
     sock.on("group-msg-receive", onGroupMsg);
@@ -464,8 +573,16 @@ export default function ChatsScreen({ navigation }) {
     );
 
     return () => {
+      for (const timer of typingTimersRef.current.values()) {
+        clearTimeout(timer);
+      }
+      typingTimersRef.current.clear();
       localClearSub?.remove?.();
       localConvSub?.remove?.();
+      sock.off("connect", onSocketConnect);
+      sock.off("disconnect", onSocketDisconnect);
+      sock.off("typing:start", onTypingStart);
+      sock.off("typing:stop", onTypingStop);
       sock.off("msg-recieve", onDmMsg);
       sock.off("file-upload", onDmMsg);
       sock.off("group-msg-receive", onGroupMsg);
@@ -479,7 +596,7 @@ export default function ChatsScreen({ navigation }) {
       sock.off("messages-deleted", onCacheMessagesDeleted);
       sock.off("message-reaction-updated", onCacheReactionUpdated);
     };
-  }, [user?._id, cacheKey, loadChats]);
+  }, [user?._id, cacheKey, loadChats, socketRev, joinConversationRooms]);
 
   const listData = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -708,6 +825,7 @@ export default function ChatsScreen({ navigation }) {
           <ScreenHeader
             title="Requin Convo"
             largeTitle
+            left={<BrandLogo height={28} />}
             right={[
               {
                 key: "menu",
@@ -845,6 +963,11 @@ export default function ChatsScreen({ navigation }) {
               <ChatListItem
                 item={item}
                 isSelected={selectionMode && selectedKeys.has(item.key)}
+                typingText={
+                  typingByConv[`${item.type}:${toId(item.conversationId)}`]
+                    ? "typing..."
+                    : ""
+                }
                 onPress={handleOpenChat}
                 onPressIn={handlePrefetchOnPressIn}
                 onLongPress={handleLongPressChat}

@@ -1295,7 +1295,9 @@ export default function Chat() {
         const meta = incomingCall.metadata || {};
         if (meta.groupCallId) {
           const active = groupCallRef.current;
-          const callerUid = String(incomingCall.peer || "").replace(/^rq-/, "");
+          const callerUid = String(incomingCall.peer || "")
+            .replace(/^rq-/, "")
+            .split("-")[0];
           const isValidMember = groupParticipantsRef.current.some(
             (p) => String(p.userId) === callerUid
           );
@@ -2704,6 +2706,7 @@ export default function Chat() {
           {
             chatId: String(targetGroup._id),
             type,
+            peerId: getMyPeerId(),
             ...(callMessageId ? { callMessageId } : {}),
           },
           (ack) => {
@@ -2737,7 +2740,7 @@ export default function Chat() {
         toast.error(getMediaErrorMessage(err), { toastId: "group-media-err" });
       }
     },
-    [userDetails?._id, cleanupGroupCall]
+    [userDetails?._id, cleanupGroupCall, getMyPeerId]
   );
 
   const handleJoinGroupCall = useCallback(
@@ -2768,7 +2771,7 @@ export default function Chat() {
         setGroupMuted(false);
         setGroupCameraOff(type !== "video");
 
-        socket.current?.emit("group-call:join", { chatId }, (ack) => {
+        socket.current?.emit("group-call:join", { chatId, peerId: getMyPeerId() }, (ack) => {
           if (!ack?.ok) {
             cleanupGroupCall();
             toast.error(
@@ -2783,7 +2786,7 @@ export default function Chat() {
             userId: String(userDetails._id),
             name: userDetails.username || "You",
             avatar: userDetails.profilePicture || "",
-            peerId: `rq-${userDetails._id}`,
+            peerId: getMyPeerId(),
             muted: false,
             cameraOff: type !== "video",
           };
@@ -2801,7 +2804,7 @@ export default function Chat() {
         toast.error(getMediaErrorMessage(err), { toastId: "group-media-err" });
       }
     },
-    [userDetails?._id, userDetails?.username, userDetails?.profilePicture, stopRingtone, cleanupGroupCall, callExistingGroupPeers]
+    [userDetails?._id, userDetails?.username, userDetails?.profilePicture, stopRingtone, cleanupGroupCall, callExistingGroupPeers, getMyPeerId]
   );
 
   const handleDeclineGroupCall = useCallback(

@@ -195,7 +195,7 @@ export function FileSendDialog({
     );
   };
 
-  const uploadSingleItem = async (item) => {
+  const uploadSingleItem = async (item, itemCaption = "") => {
     const controller = new AbortController();
     abortControllersRef.current.set(item.id, controller);
 
@@ -210,6 +210,7 @@ export function FileSendDialog({
     try {
       await onSendFile?.(item.file, {
         signal: controller.signal,
+        ...(itemCaption ? { caption: itemCaption } : {}),
         onProgress: (info) => {
           const pct = typeof info === "object" ? Number(info?.percent || 0) : Number(info || 0);
           const loaded = typeof info === "object" ? Number(info?.loaded || 0) : 0;
@@ -264,16 +265,6 @@ export function FileSendDialog({
     );
     if (toUpload.length === 0) return;
 
-    setIsUploading(true);
-    let anySucceeded = false;
-    let allSucceeded = true;
-
-    for (const item of toUpload) {
-      const ok = await uploadSingleItem(item);
-      if (ok) anySucceeded = true;
-      else allSucceeded = false;
-    }
-
     const cleanedCaption = String(caption || "").replace(
       /^[\s\u200B\u200C\u200D\uFEFF]+|[\s\u200B\u200C\u200D\uFEFF]+$/g,
       ""
@@ -281,12 +272,14 @@ export function FileSendDialog({
     const hasCaption =
       cleanedCaption.replace(/[\s\u200B\u200C\u200D\uFEFF]/g, "").length > 0;
 
-    if (anySucceeded && hasCaption && onSendCaption) {
-      try {
-        await onSendCaption(cleanedCaption);
-      } catch {
-        // caption handler reports its own toast
-      }
+    setIsUploading(true);
+    let allSucceeded = true;
+
+    for (let idx = 0; idx < toUpload.length; idx += 1) {
+      const item = toUpload[idx];
+      const itemCaption = idx === 0 && hasCaption ? cleanedCaption : "";
+      const ok = await uploadSingleItem(item, itemCaption);
+      if (!ok) allSucceeded = false;
     }
 
     setIsUploading(false);

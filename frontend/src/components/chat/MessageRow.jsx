@@ -273,42 +273,64 @@ function MessageRowInner({
     return m ? m[1].toUpperCase() : isPdf ? "PDF" : "FILE";
   })();
 
+  const fileCaption =
+    isImage || isPdf || isOtherFile
+      ? String(message?.messageDetails?.caption || "").trim()
+      : "";
+
+  const renderCaptionBlock = () => {
+    if (!fileCaption) return null;
+    return (
+      <p
+        style={{ overflowWrap: "anywhere", wordBreak: "break-word" }}
+        className="mt-1.5 text-[14px] leading-relaxed whitespace-pre-wrap text-rq-text"
+      >
+        {renderRichText(fileCaption, (segment) =>
+          renderHighlightedText(segment, searchQuery, isCurrentSearchMatch)
+        )}
+      </p>
+    );
+  };
+
   const renderBody = () => {
     if (isImage) {
       return (
-        <div className="group/img relative inline-block">
-          {!imgLoaded && !imgError && (
-            <SkeletonBox className="w-56 h-40 rounded-lg border border-rq-line" />
-          )}
-          <img
-            src={text}
-            alt="File content"
-            loading="lazy"
-            decoding="async"
-            onLoad={() => setImgLoaded(true)}
-            onError={() => setImgError(true)}
-            onClick={() => window.open(text, "_blank")}
-            className={`max-w-full sm:max-w-xs max-h-72 rounded-lg object-cover border border-rq-line cursor-pointer transition-opacity duration-200 ${
-              imgLoaded ? "opacity-100" : "opacity-0 absolute inset-0"
-            }`}
-          />
-          {imgLoaded && !imgError && (
-            <div className="opacity-0 group-hover/img:opacity-100 focus-within:opacity-100 absolute top-2 right-2 transition">
-              <DownloadProgressButton
-                messageId={msgId}
-                url={text}
-                fileName={fileName || "image.jpg"}
-                fileSize={metaFileSize}
-                onKnownSize={setDetectedSize}
-                compact
-              />
-            </div>
-          )}
-          {imgError && (
-            <div className="px-3 py-2 rounded-lg border border-rq-line bg-rq-panel text-xs text-rq-muted">
-              Image unavailable
-            </div>
-          )}
+        <div>
+          <div className="group/img relative inline-block">
+            {!imgLoaded && !imgError && (
+              <SkeletonBox className="w-56 h-40 rounded-lg border border-rq-line" />
+            )}
+            <img
+              src={text}
+              alt="File content"
+              loading="lazy"
+              decoding="async"
+              onLoad={() => setImgLoaded(true)}
+              onError={() => setImgError(true)}
+              onClick={() => window.open(text, "_blank")}
+              className={`max-w-full sm:max-w-xs max-h-72 rounded-lg object-cover border border-rq-line cursor-pointer transition-opacity duration-200 ${
+                imgLoaded ? "opacity-100" : "opacity-0 absolute inset-0"
+              }`}
+            />
+            {imgLoaded && !imgError && (
+              <div className="opacity-0 group-hover/img:opacity-100 focus-within:opacity-100 absolute top-2 right-2 transition">
+                <DownloadProgressButton
+                  messageId={msgId}
+                  url={text}
+                  fileName={fileName || "image.jpg"}
+                  fileSize={metaFileSize}
+                  onKnownSize={setDetectedSize}
+                  compact
+                />
+              </div>
+            )}
+            {imgError && (
+              <div className="px-3 py-2 rounded-lg border border-rq-line bg-rq-panel text-xs text-rq-muted">
+                Image unavailable
+              </div>
+            )}
+          </div>
+          {renderCaptionBlock()}
         </div>
       );
     }
@@ -350,6 +372,7 @@ function MessageRowInner({
               This file type can harm your computer. Only open it if you trust the sender.
             </p>
           )}
+          {renderCaptionBlock()}
         </div>
       );
     }

@@ -23,10 +23,12 @@ import { fetchIceServers } from "../api/calls";
 import {
   ensureSocketConnected,
   getSocket,
+  onSocketChange,
   waitForSocketConnected,
 } from "../socket/socket";
 import {
   ensurePeerOpen,
+  getMyPeerId,
   getPeer,
   onIncomingMediaCall,
 } from "./peerClient";
@@ -119,6 +121,13 @@ export function GroupCallProvider({
   const durationTimerRef = useRef(null);
   const cleanupGuardRef = useRef(false);
   const inCallStartedRef = useRef(false);
+  const [socketRev, setSocketRev] = useState(0);
+
+  useEffect(() => {
+    return onSocketChange(() => {
+      setSocketRev((r) => r + 1);
+    });
+  }, []);
   const starterRingbackRef = useRef(false);
 
   const stopDurationTimer = useCallback(() => {
@@ -351,7 +360,7 @@ export function GroupCallProvider({
       if (!meta.groupCallId) return;
 
       const cur = stateRef.current;
-      const callerUid = String(incomingCall.peer || "").replace(/^rq-/, "");
+      const callerUid = String(incomingCall.peer || "").replace(/^rq-/, "").split("-")[0];
       if (
         cur.status !== "connected" ||
         String(cur.callId) !== String(meta.groupCallId) ||
@@ -478,7 +487,7 @@ export function GroupCallProvider({
       sock.off("group-call:ended", onEnded);
       sock.off("group-call:error", onError);
     };
-  }, [user?._id, token, attachPeerMedia, removePeerConnection, cleanupGroupCall, showAlert]);
+  }, [user?._id, token, socketRev, attachPeerMedia, removePeerConnection, cleanupGroupCall, showAlert]);
 
   const setupLocalStreamAndPeer = useCallback(
     async (isVideo) => {
@@ -560,7 +569,8 @@ export function GroupCallProvider({
         }
 
         const sock = getSocket();
-        sock?.emit("group-call:join", { chatId: targetChatId }, (ack) => {
+        const myPeerId = getMyPeerId() || `rq-${uid}`;
+        sock?.emit("group-call:join", { chatId: targetChatId, peerId: myPeerId }, (ack) => {
           if (!ack?.ok) {
             cleanupGroupCall();
             showAlert({
@@ -696,11 +706,13 @@ export function GroupCallProvider({
         }
 
         const sock = getSocket();
+        const myPeerId = getMyPeerId() || `rq-${uid}`;
         sock?.emit(
           "group-call:start",
           {
             chatId: cid,
             type,
+            peerId: myPeerId,
             ...(callMessageId ? { callMessageId } : {}),
           },
           async (ack) => {

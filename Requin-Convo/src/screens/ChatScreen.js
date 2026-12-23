@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Animated,
   AppState,
   BackHandler,
   DeviceEventEmitter,
@@ -36,7 +37,7 @@ import {
 } from "../api/messages";
 import { fetchSavedIds, saveMessage, unsaveMessage } from "../api/saved";
 import { sendFileMessage, uploadFileToSpaces } from "../api/upload";
-import { getSocket } from "../socket/socket";
+import { getSocket, onSocketChange } from "../socket/socket";
 import { formatMessagePreview, toId } from "../utils/format";
 import { runAfterTransition } from "../utils/idle";
 import useKeyboardInset from "../hooks/useKeyboardInset";
@@ -91,6 +92,67 @@ function mergeUniqueMessages(existing, incoming, { prepend = false } = {}) {
   );
 }
 
+function TypingDotsBanner({ label, theme }) {
+  const dots = useRef([
+    new Animated.Value(0.35),
+    new Animated.Value(0.35),
+    new Animated.Value(0.35),
+  ]).current;
+
+  useEffect(() => {
+    const anims = dots.map((val, idx) =>
+      Animated.loop(
+        Animated.sequence([
+          Animated.delay(idx * 160),
+          Animated.timing(val, {
+            toValue: 1,
+            duration: 320,
+            useNativeDriver: true,
+          }),
+          Animated.timing(val, {
+            toValue: 0.35,
+            duration: 320,
+            useNativeDriver: true,
+          }),
+        ])
+      )
+    );
+    anims.forEach((a) => a.start());
+    return () => anims.forEach((a) => a.stop());
+  }, [dots]);
+
+  return (
+    <View style={styles.typingBanner}>
+      <View
+        style={[
+          styles.typingPill,
+          { backgroundColor: theme.surface, borderColor: theme.border },
+        ]}
+      >
+        <View style={styles.typingDotsRow}>
+          {dots.map((opacity, idx) => (
+            <Animated.View
+              key={idx}
+              style={[
+                styles.typingDot,
+                { backgroundColor: theme.primary, opacity },
+              ]}
+            />
+          ))}
+        </View>
+        {label ? (
+          <Text
+            numberOfLines={1}
+            style={[styles.typingBannerText, { color: theme.textSecondary }]}
+          >
+            {label}
+          </Text>
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
 export default function ChatScreen({ route, navigation }) {
   const { user } = useAuth();
   const { theme, colors } = useTheme();
@@ -117,6 +179,8 @@ export default function ChatScreen({ route, navigation }) {
   const cid = toId(conversationId);
   const isDm = type === "dm";
   const isGroupOrChannel = type === "group" || type === "channel";
+  const roomJoinedRef = useRef(isDm);
+  const roomJoinWaitersRef = useRef([]);
 
   const initialCacheEntry = useMemo(
     () => getCached(user?._id, cid),
@@ -133,6 +197,7 @@ export default function ChatScreen({ route, navigation }) {
   const [nextCursor, setNextCursor] = useState(initialCacheEntry?.cursor || null);
   const [error, setError] = useState("");
   const [typingUsers, setTypingUsers] = useState([]);
+  const typingTimersRef = useRef(new Map());
   const [appState, setAppState] = useState(AppState.currentState);
   const [replyingTo, setReplyingTo] = useState(null);
   const [selectedIds, setSelectedIds] = useState(() => new Set());
@@ -372,16 +437,35 @@ export default function ChatScreen({ route, navigation }) {
     title,
   ]);
 
+  const [socketRev, setSocketRev] = useState(0);
+
+  useEffect(() => {
+    return onSocketChange(() => {
+      setSocketRev((r) => r + 1);
+    });
+  }, []);
+
   useEffect(() => {
     const sock = getSocket();
     if (!sock || !cid || !user?._id) return;
 
     const joinRoom = () => {
       if (type === "channel") {
+        roomJoinedRef.current = false;
         sock.emit("join-channel", cid, user._id);
       } else if (type === "group") {
+        roomJoinedRef.current = false;
         sock.emit("join chat", cid, user._id);
+      } else {
+        roomJoinedRef.current = true;
       }
+    };
+    const onRoomJoined = (joinedPayload) => {
+      const joinedId = toId(joinedPayload?.chatId || joinedPayload?.channelId);
+      if (joinedId && joinedId !== cid) return;
+      roomJoinedRef.current = true;
+      const waiters = roomJoinWaitersRef.current.splice(0);
+      waiters.forEach((fn) => fn());
     };
     joinRoom();
 
@@ -402,6 +486,12 @@ export default function ChatScreen({ route, navigation }) {
         })
         .catch(() => {});
     };
+
+    const appStateSub = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "active") {
+        onReconnect();
+      }
+    });
 
     const onDmReceive = (payload) => {
       if (!isDm) return;
@@ -498,21 +588,40 @@ export default function ChatScreen({ route, navigation }) {
       );
     };
 
+    const clearTypingUser = (uid) => {
+      const existingTimer = typingTimersRef.current.get(uid);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+        typingTimersRef.current.delete(uid);
+      }
+      setTypingUsers((prev) => prev.filter((u) => u.id !== uid));
+    };
+
     const onTypingStart = (p) => {
       if (p?.conversationType !== type || toId(p?.conversationId) !== cid) return;
       const uid = toId(p?.user?.id);
       if (!uid || uid === toId(user._id)) return;
+      const uname = p?.user?.name || "Someone";
       setTypingUsers((prev) =>
         prev.some((u) => u.id === uid)
           ? prev
-          : [...prev, { id: uid, name: p?.user?.name || "Someone" }]
+          : [...prev, { id: uid, name: uname }]
+      );
+      const oldTimer = typingTimersRef.current.get(uid);
+      if (oldTimer) clearTimeout(oldTimer);
+      typingTimersRef.current.set(
+        uid,
+        setTimeout(() => {
+          typingTimersRef.current.delete(uid);
+          setTypingUsers((prev) => prev.filter((u) => u.id !== uid));
+        }, 5000)
       );
     };
 
     const onTypingStop = (p) => {
       if (p?.conversationType !== type || toId(p?.conversationId) !== cid) return;
       const uid = toId(p?.user?.id);
-      setTypingUsers((prev) => prev.filter((u) => u.id !== uid));
+      if (uid) clearTypingUser(uid);
     };
 
     const onReactionUpdated = ({ messageId, reactions }) => {
@@ -596,6 +705,8 @@ export default function ChatScreen({ route, navigation }) {
     };
 
     sock.on("connect", onReconnect);
+    sock.on("joined-chat", onRoomJoined);
+    sock.on("joined-channel", onRoomJoined);
     sock.on("msg-recieve", onDmReceive);
     sock.on("file-upload", onDmReceive);
     sock.on("group-msg-receive", onGroupReceive);
@@ -669,6 +780,18 @@ export default function ChatScreen({ route, navigation }) {
     sock.on("participant-removed", onChatRemoved);
 
     return () => {
+      for (const timer of typingTimersRef.current.values()) {
+        clearTimeout(timer);
+      }
+      typingTimersRef.current.clear();
+      if (cid) {
+        sock.emit("typing:stop", {
+          conversationType: type,
+          conversationId: cid,
+          ...(isDm ? { toUsername: title } : {}),
+        });
+      }
+      appStateSub?.remove?.();
       callCreatedSub?.remove?.();
       callUpdatedSub?.remove?.();
       chatRemovedSub?.remove?.();
@@ -676,6 +799,8 @@ export default function ChatScreen({ route, navigation }) {
       sock.off("group-removed", onChatRemoved);
       sock.off("participant-removed", onChatRemoved);
       sock.off("connect", onReconnect);
+      sock.off("joined-chat", onRoomJoined);
+      sock.off("joined-channel", onRoomJoined);
       sock.off("msg-recieve", onDmReceive);
       sock.off("file-upload", onDmReceive);
       sock.off("group-msg-receive", onGroupReceive);
@@ -691,7 +816,7 @@ export default function ChatScreen({ route, navigation }) {
       sock.off("chat-cleared", onChatCleared);
       sock.off("messages:call-updated", onCallUpdated);
     };
-  }, [cid, type, isDm, title, user?._id, user?.username]);
+  }, [cid, type, isDm, title, user?._id, user?.username, socketRev]);
 
   const handleReplySelect = useCallback(
     (msg) => {
@@ -822,8 +947,28 @@ export default function ChatScreen({ route, navigation }) {
 
         const sock = getSocket();
         if (sock && persistedId) {
+          const emitWithRoom = (event, payload) => {
+            if (!isDm && !roomJoinedRef.current) {
+              const joined = new Promise((resolve) => {
+                const timer = setTimeout(resolve, 1500);
+                roomJoinWaitersRef.current.push(() => {
+                  clearTimeout(timer);
+                  resolve();
+                });
+              });
+              sock.emit(type === "channel" ? "join-channel" : "join chat", cid, user._id);
+              joined.then(() => sock.emit(event, payload));
+              return;
+            }
+            sock.emit(event, payload, (ack) => {
+              if (ack && ack.ok === false && !isDm) {
+                sock.emit(type === "channel" ? "join-channel" : "join chat", cid, user._id);
+                setTimeout(() => sock.emit(event, payload), 400);
+              }
+            });
+          };
           if (type === "group") {
-            sock.emit("send-group-msg", {
+            emitWithRoom("send-group-msg", {
               id: persistedId,
               chatId: cid,
               from: user.username,
@@ -833,7 +978,7 @@ export default function ChatScreen({ route, navigation }) {
               date: persistedDate,
             });
           } else if (type === "channel") {
-            sock.emit("send-channel-msg", {
+            emitWithRoom("send-channel-msg", {
               id: persistedId,
               channelId: cid,
               from: user.username,
@@ -1461,8 +1606,29 @@ export default function ChatScreen({ route, navigation }) {
         const persistedId = toId(doc?._id || doc?.id);
         const sock = getSocket();
         if (sock && Url) {
+          const emitFileWithRoom = (event, payload) => {
+            if (!isDm && !roomJoinedRef.current) {
+              const joined = new Promise((resolve) => {
+                const timer = setTimeout(resolve, 1500);
+                roomJoinWaitersRef.current.push(() => {
+                  clearTimeout(timer);
+                  resolve();
+                });
+              });
+              sock.emit(type === "channel" ? "join-channel" : "join chat", cid, user._id);
+              joined.then(() => sock.emit(event, payload));
+              return;
+            }
+            sock.emit(event, payload, (ack) => {
+              if (ack && ack.ok === false && !isDm) {
+                sock.emit(type === "channel" ? "join-channel" : "join chat", cid, user._id);
+                setTimeout(() => sock.emit(event, payload), 400);
+              }
+            });
+          };
           if (type === "group") {
-            sock.emit("group-file-upload", {
+            emitFileWithRoom("group-file-upload", {
+              id: persistedId,
               chatId: cid,
               chatName: title,
               from: user.username,
@@ -1471,7 +1637,8 @@ export default function ChatScreen({ route, navigation }) {
               date: new Date().toISOString(),
             });
           } else if (type === "channel") {
-            sock.emit("channel-file-upload", {
+            emitFileWithRoom("channel-file-upload", {
+              id: persistedId,
               channelId: cid,
               from: user.username,
               Url,
@@ -1480,6 +1647,7 @@ export default function ChatScreen({ route, navigation }) {
             });
           } else {
             sock.emit("send-file", {
+              id: persistedId,
               to: title,
               from: user.username,
               Url,
@@ -2024,6 +2192,9 @@ export default function ChatScreen({ route, navigation }) {
               </Text>
             </View>
           ) : null}
+          {typingUsers.length > 0 ? (
+            <TypingDotsBanner label={typingText} theme={theme} />
+          ) : null}
         </View>
 
         <View
@@ -2163,6 +2334,34 @@ const styles = StyleSheet.create({
   },
   emptyText: {
     fontSize: 14,
+  },
+  typingBanner: {
+    paddingHorizontal: 12,
+    paddingBottom: 6,
+    alignItems: "flex-start",
+  },
+  typingPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 16,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  typingDotsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
+  typingDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  typingBannerText: {
+    fontSize: 12.5,
+    fontWeight: "500",
   },
   errorText: {
     fontSize: 14,

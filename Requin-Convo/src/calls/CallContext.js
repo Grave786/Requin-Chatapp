@@ -21,6 +21,7 @@ import { useAlert } from "../components/AppAlert";
 import {
   ensureSocketConnected,
   getSocket,
+  onSocketChange,
   waitForSocketConnected,
 } from "../socket/socket";
 import { finalizeCallRecord, startCallRecord } from "../api/calls";
@@ -28,8 +29,8 @@ import {
   createPeer,
   destroyPeer,
   ensurePeerOpen,
+  getMyPeerId,
   getPeer,
-  getPeerStatus,
   onIncomingMediaCall,
 } from "./peerClient";
 import { isWebRTCAvailable } from "./webrtcPolyfill";
@@ -183,7 +184,15 @@ export function CallProvider({ navigationRef, children }) {
   const inviteAckTimerRef = useRef(null);
   const noAnswerTimerRef = useRef(null);
   const connectionTimerRef = useRef(null);
+  const callRetryTimerRef = useRef(null);
   const durationTimerRef = useRef(null);
+  const [socketRev, setSocketRev] = useState(0);
+
+  useEffect(() => {
+    return onSocketChange(() => {
+      setSocketRev((r) => r + 1);
+    });
+  }, []);
   const endedTimerRef = useRef(null);
   const iceDisconnectTimerRef = useRef(null);
   const statsWatchdogRef = useRef(null);
@@ -217,6 +226,10 @@ export function CallProvider({ navigationRef, children }) {
     if (connectionTimerRef.current) {
       clearTimeout(connectionTimerRef.current);
       connectionTimerRef.current = null;
+    }
+    if (callRetryTimerRef.current) {
+      clearTimeout(callRetryTimerRef.current);
+      callRetryTimerRef.current = null;
     }
     if (durationTimerRef.current) {
       clearInterval(durationTimerRef.current);
@@ -540,6 +553,7 @@ export function CallProvider({ navigationRef, children }) {
       });
 
       mediaCall.on("close", () => {
+        if (activeMediaCallRef.current !== mediaCall) return;
         if (
           callStateRef.current.state !== "idle" &&
           callStateRef.current.state !== "ended"
@@ -550,6 +564,7 @@ export function CallProvider({ navigationRef, children }) {
       });
 
       mediaCall.on("error", () => {
+        if (activeMediaCallRef.current !== mediaCall) return;
         if (
           callStateRef.current.state !== "idle" &&
           callStateRef.current.state !== "ended"
@@ -700,22 +715,13 @@ export function CallProvider({ navigationRef, children }) {
           avatar: payload?.profilePicture || "",
         },
       });
-      try {
-        getInCallManager()?.startRingtone?.(
-          "_DEFAULT_",
-          [0, 500, 500],
-          "default",
-          30
-        );
-      } catch {
-        // ignore
-      }
+      startRingtone();
     };
 
     const onVoiceInvite = handleIncomingInvite("voice");
     const onVideoInvite = handleIncomingInvite("video");
 
-    const onRemoteAccepted = () => {
+    const onRemoteAccepted = ({ peerId } = {}) => {
       const cur = callStateRef.current;
       if (cur.state !== "outgoing" && cur.state !== "ringing") return;
       stopSounds();
@@ -743,28 +749,79 @@ export function CallProvider({ navigationRef, children }) {
       }
 
       const peer = getPeer();
-      if (
-        !activeMediaCallRef.current &&
-        peer &&
-        cur.peerUser?.id &&
-        localStreamRef.current
-      ) {
-        const mediaCall = peer.call(
-          `rq-${cur.peerUser.id}`,
-          localStreamRef.current,
-          {
-            metadata: {
-              callType: cur.type,
-              callerId: uid,
-              callerName: username || "",
-              callerAvatar: userRef.current?.profilePicture || "",
-            },
-          }
-        );
+      const targetPeerId =
+        typeof peerId === "string" && peerId.trim()
+          ? peerId.trim()
+          : cur.peerUser?.id
+          ? `rq-${cur.peerUser.id}`
+          : "";
+
+      const placeMediaCall = () => {
+        if (!peer || peer.destroyed || !targetPeerId || !localStreamRef.current) return;
+        const mediaCall = peer.call(targetPeerId, localStreamRef.current, {
+          metadata: {
+            callType: cur.type,
+            callerId: uid,
+            callerName: username || "",
+            callerAvatar: userRef.current?.profilePicture || "",
+          },
+        });
         if (mediaCall) {
           attachMediaCall(mediaCall, cur.type);
         }
+      };
+
+      if (!activeMediaCallRef.current && peer && targetPeerId && localStreamRef.current) {
+        placeMediaCall();
+        if (callRetryTimerRef.current) {
+          clearTimeout(callRetryTimerRef.current);
+        }
+        callRetryTimerRef.current = setTimeout(() => {
+          callRetryTimerRef.current = null;
+          if (callStateRef.current.state !== "connecting") return;
+          const existing = activeMediaCallRef.current;
+          const pc = existing?.peerConnection;
+          const connected =
+            pc &&
+            (pc.iceConnectionState === "connected" ||
+              pc.iceConnectionState === "completed" ||
+              pc.connectionState === "connected");
+          if (!connected) {
+            if (existing) {
+              activeMediaCallRef.current = null;
+              try {
+                existing.close();
+              } catch {
+                // ignore
+              }
+            }
+            placeMediaCall();
+          }
+        }, 2000);
       }
+    };
+
+    const onCallHandledElsewhere = (payload = {}) => {
+      const cur = callStateRef.current;
+      if (cur.state !== "incoming") return;
+      const fromVal = String(payload?.from || "").trim();
+      if (
+        fromVal &&
+        cur.peerUser?.id &&
+        String(cur.peerUser.id) !== fromVal &&
+        String(cur.peerUser.name || "") !== fromVal
+      ) {
+        return;
+      }
+      cleanupCall();
+      showAlert({
+        type: "info",
+        title: "Call handled",
+        message:
+          payload?.by === "rejected"
+            ? "Declined on another device"
+            : "Answered on another device",
+      });
     };
 
     const onCallBusy = () => {
@@ -844,6 +901,7 @@ export function CallProvider({ navigationRef, children }) {
     sock.on("Video-call-ended", onRemoteEnded);
     sock.on("call-media-state", onCallMediaState);
     sock.on("call-ringing", onCallRinging);
+    sock.on("call-handled-elsewhere", onCallHandledElsewhere);
 
     return () => {
       unsubMedia();
@@ -859,11 +917,13 @@ export function CallProvider({ navigationRef, children }) {
       sock.off("Video-call-ended", onRemoteEnded);
       sock.off("call-media-state", onCallMediaState);
       sock.off("call-ringing", onCallRinging);
+      sock.off("call-handled-elsewhere", onCallHandledElsewhere);
     };
   }, [
     user?._id,
     user?.username,
     token,
+    socketRev,
     attachMediaCall,
     cleanupCall,
     emitEndWithRetry,
@@ -894,16 +954,6 @@ export function CallProvider({ navigationRef, children }) {
           type: "info",
           title: "Call in progress",
           message: "You are already in a call.",
-        });
-        return;
-      }
-
-      if (getPeerStatus() === "id-taken") {
-        showAlert({
-          type: "warning",
-          title: "Account active elsewhere",
-          message:
-            "Your account is already connected to calls on another device or web tab. Close the other session to place a call.",
         });
         return;
       }
@@ -961,21 +1011,6 @@ export function CallProvider({ navigationRef, children }) {
         const stream = await md.getUserMedia(getMediaConstraints(type));
         localStreamRef.current = stream;
         setCallState((prev) => ({ ...prev, localStream: stream }));
-
-        const peer = getPeer();
-        if (peer && !peer.destroyed) {
-          const mediaCall = peer.call(`rq-${peerUser.id}`, stream, {
-            metadata: {
-              callType: type,
-              callerId: curUser._id,
-              callerName: curUser.username,
-              callerAvatar: curUser.profilePicture || "",
-            },
-          });
-          if (mediaCall) {
-            attachMediaCall(mediaCall, type);
-          }
-        }
 
         const eventName =
           type === "video" ? "outgoing-video-call" : "outgoing-voice-call";
@@ -1149,7 +1184,7 @@ export function CallProvider({ navigationRef, children }) {
         getSocket()?.emit("accept-incoming-call", {
           to: cur.peerUser.name,
           callType: cur.type,
-          peerId: `rq-${curUser._id}`,
+          peerId: getMyPeerId() || `rq-${curUser._id}`,
         });
       }
 
