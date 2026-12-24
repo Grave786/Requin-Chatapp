@@ -1,4 +1,10 @@
 const DeviceToken = require("../models/DeviceTokenModel");
+const {
+  isFcmConfigured,
+  sendFcmTestPush,
+} = require("../utils/notificationService");
+
+const lastTestByUser = new Map(); // userId -> { at, sent, failed, errorCodes }
 
 const DEFAULT_PREFS = {
   messages: true,
@@ -162,9 +168,104 @@ const updateDevicePrefs = async (req, res) => {
   }
 };
 
+const getDeviceStatus = async (req, res) => {
+  try {
+    const userId = String(req.identity?.subjectId || "");
+    if (!userId) {
+      return res.status(401).json({ status: false, msg: "Unauthorized" });
+    }
+
+    const deviceId = cleanStr(req.query?.deviceId, 128);
+    const docs = await DeviceToken.find({ userId })
+      .select("deviceId platform lastSeenAt prefs -_id")
+      .sort({ lastSeenAt: -1 })
+      .lean();
+
+    const matched = deviceId
+      ? docs.find((d) => String(d.deviceId || "") === deviceId)
+      : null;
+
+    return res.status(200).json({
+      fcmConfigured: isFcmConfigured(),
+      tokenCount: docs.length,
+      thisDeviceRegistered: Boolean(matched),
+      devices: docs.map((d) => ({
+        deviceId: String(d.deviceId || ""),
+        platform: String(d.platform || "android"),
+        lastSeenAt: d.lastSeenAt || null,
+      })),
+      prefs: matched?.prefs || docs[0]?.prefs || DEFAULT_PREFS,
+      lastTest: lastTestByUser.get(userId) || null,
+    });
+  } catch (err) {
+    console.error("getDeviceStatus error:", err.message);
+    return res.status(500).json({ status: false, msg: "Failed to load device status" });
+  }
+};
+
+const sendTestPush = async (req, res) => {
+  try {
+    const userId = String(req.identity?.subjectId || "");
+    if (!userId) {
+      return res.status(401).json({ status: false, msg: "Unauthorized" });
+    }
+
+    if (!isFcmConfigured()) {
+      return res.status(200).json({ ok: false, fcmConfigured: false });
+    }
+
+    const deviceId = cleanStr(req.body?.deviceId, 128);
+    const rawDelay = Number(req.body?.delaySec);
+    const delaySec = Number.isFinite(rawDelay)
+      ? Math.max(0, Math.min(10, Math.round(rawDelay)))
+      : 0;
+
+    const query = { userId };
+    if (deviceId) {
+      query.deviceId = deviceId;
+    }
+
+    const runSend = async () => {
+      const docs = await DeviceToken.find(query).select("token -_id").lean();
+      const tokens = docs.map((d) => d.token).filter(Boolean);
+      const result = await sendFcmTestPush({ tokens });
+      const record = {
+        at: new Date().toISOString(),
+        sent: result.sent,
+        failed: result.failed,
+        errorCodes: result.errorCodes,
+      };
+      lastTestByUser.set(userId, record);
+      return {
+        ok: result.fcmConfigured && result.sent > 0,
+        fcmConfigured: result.fcmConfigured,
+        tokensFound: tokens.length,
+        sent: result.sent,
+        failed: result.failed,
+        errorCodes: result.errorCodes,
+      };
+    };
+
+    if (delaySec > 0) {
+      setTimeout(() => {
+        runSend().catch(() => {});
+      }, delaySec * 1000);
+      return res.status(200).json({ ok: true, scheduled: true });
+    }
+
+    const outcome = await runSend();
+    return res.status(200).json(outcome);
+  } catch (err) {
+    console.error("sendTestPush error:", err.message);
+    return res.status(500).json({ status: false, msg: "Failed to send test notification" });
+  }
+};
+
 module.exports = {
   registerDevice,
   unregisterDevice,
   getDevicePrefs,
   updateDevicePrefs,
+  getDeviceStatus,
+  sendTestPush,
 };

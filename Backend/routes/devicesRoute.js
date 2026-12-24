@@ -7,7 +7,16 @@ const {
   unregisterDevice,
   getDevicePrefs,
   updateDevicePrefs,
+  getDeviceStatus,
+  sendTestPush,
 } = require("../controllers/devicesController");
+
+const testPushRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 5,
+  keyFn: (req) => String(req.identity?.subjectId || req.ip || "unknown"),
+  message: "Too many test push requests. Please wait a minute.",
+});
 
 const deviceRateLimiter = createRateLimiter({
   windowMs: 60 * 1000,
@@ -23,5 +32,7 @@ router.post("/register", registerDevice);
 router.delete("/unregister", unregisterDevice);
 router.get("/prefs", getDevicePrefs);
 router.put("/prefs", updateDevicePrefs);
+router.get("/status", getDeviceStatus);
+router.post("/test-push", testPushRateLimiter, sendTestPush);
 
 module.exports = router;

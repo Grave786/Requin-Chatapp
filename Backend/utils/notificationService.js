@@ -572,9 +572,75 @@ async function createAndDispatchNotifications({
   }
 }
 
+function isFcmConfigured() {
+  return Boolean(getFcmMessaging());
+}
+
+async function sendFcmTestPush({ tokens = [] }) {
+  const messaging = getFcmMessaging();
+  if (!messaging) {
+    return { fcmConfigured: false, sent: 0, failed: 0, errorCodes: [] };
+  }
+  if (!Array.isArray(tokens) || tokens.length === 0) {
+    return { fcmConfigured: true, sent: 0, failed: 0, errorCodes: [] };
+  }
+  try {
+    const resp = await messaging.sendEachForMulticast({
+      tokens,
+      notification: {
+        title: "Requin Chat",
+        body: "Test notification",
+      },
+      data: {
+        type: "test",
+      },
+      android: {
+        priority: "high",
+        notification: {
+          channelId: "messages",
+        },
+      },
+    });
+
+    const invalidTokens = [];
+    const errorCodes = [];
+    resp.responses.forEach((r, idx) => {
+      if (!r.success) {
+        const code = String(r.error?.code || "unknown");
+        errorCodes.push(code);
+        if (
+          code === "messaging/registration-token-not-registered" ||
+          code === "messaging/invalid-registration-token"
+        ) {
+          invalidTokens.push(tokens[idx]);
+        }
+      }
+    });
+
+    if (invalidTokens.length > 0) {
+      await DeviceToken.deleteMany({ token: { $in: invalidTokens } }).catch(() => {});
+    }
+
+    return {
+      fcmConfigured: true,
+      sent: resp.successCount || 0,
+      failed: resp.failureCount || 0,
+      errorCodes,
+    };
+  } catch (err) {
+    return {
+      fcmConfigured: true,
+      sent: 0,
+      failed: tokens.length,
+      errorCodes: [String(err?.code || "send-failed")],
+    };
+  }
+}
+
 module.exports = {
   setSocketContext,
   isPushConfigured,
+  isFcmConfigured,
   getVapidPublicKey,
   buildNotificationPreview,
   createAndDispatchNotifications,
@@ -584,4 +650,5 @@ module.exports = {
   sendFcmCallInvite,
   sendFcmCallCancelled,
   sendFcmMissedCall,
+  sendFcmTestPush,
 };
