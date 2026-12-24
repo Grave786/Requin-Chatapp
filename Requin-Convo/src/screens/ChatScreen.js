@@ -849,12 +849,17 @@ export default function ChatScreen({ route, navigation }) {
       const snippet =
         formatMessagePreview(msg.message, msg.messageDetails, msg.messageType) ||
         String(msg.message || "");
+      console.log("[swipe-reply] triggered", {
+        messageId: mid,
+        fromSelf: Boolean(msg?.fromSelf),
+      });
       setReplyingTo({
         messageId: mid,
         senderName,
         snippet,
         type: "text",
       });
+      setComposerFocusTick((t) => t + 1);
     },
     [user?.username, isDm, title]
   );

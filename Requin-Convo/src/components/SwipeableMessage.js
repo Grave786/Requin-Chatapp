@@ -1,11 +1,11 @@
 import React, { useEffect, useMemo, useRef } from "react";
-import { Animated, PanResponder, StyleSheet, View } from "react-native";
+import { Animated, PanResponder, Platform, StyleSheet, Vibration, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../theme/theme";
 
-const TRIGGER_THRESHOLD = 48;
+const TRIGGER_THRESHOLD = 42;
 const MAX_TRANSLATE = 64;
-const EDGE_GUARD_PX = 24;
+const EDGE_GUARD_PX = 8;
 
 function SwipeableMessage({
   message,
@@ -20,6 +20,7 @@ function SwipeableMessage({
   const onReplyRef = useRef(onReply);
   const swipingRef = useRef(false);
   const triggeredRef = useRef(false);
+  const thresholdNotifiedRef = useRef(false);
 
   useEffect(() => {
     disabledRef.current = disabled;
@@ -52,26 +53,40 @@ function SwipeableMessage({
           if (disabledRef.current) return false;
           if (gs.x0 <= EDGE_GUARD_PX) return false;
           const shouldClaim =
-            gs.dx > 10 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.5;
+            gs.dx > 6 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.2;
           if (shouldClaim) {
             swipingRef.current = true;
             triggeredRef.current = false;
+            thresholdNotifiedRef.current = false;
           }
           return shouldClaim;
         },
         onMoveShouldSetPanResponder: (_, gs) => {
           if (disabledRef.current) return false;
           if (gs.x0 <= EDGE_GUARD_PX) return false;
-          return gs.dx > 10 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.5;
+          return gs.dx > 6 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.2;
         },
         onPanResponderGrant: () => {
           swipingRef.current = true;
           triggeredRef.current = false;
+          thresholdNotifiedRef.current = false;
         },
         onPanResponderTerminationRequest: () => !swipingRef.current,
         onPanResponderMove: (_, gs) => {
           if (disabledRef.current) return;
           const dx = Math.max(0, gs.dx);
+          if (dx >= TRIGGER_THRESHOLD && !thresholdNotifiedRef.current) {
+            thresholdNotifiedRef.current = true;
+            if (Platform.OS === "android") {
+              try {
+                Vibration.vibrate(12);
+              } catch {
+                // ignore
+              }
+            }
+          } else if (dx < TRIGGER_THRESHOLD) {
+            thresholdNotifiedRef.current = false;
+          }
           const clamped =
             dx <= TRIGGER_THRESHOLD
               ? dx
@@ -82,6 +97,11 @@ function SwipeableMessage({
           translateX.setValue(clamped);
         },
         onPanResponderRelease: (_, gs) => {
+          console.log("[swipe-reply] release", {
+            dx: Math.round(gs.dx),
+            dy: Math.round(gs.dy),
+            disabled: disabledRef.current,
+          });
           if (
             !disabledRef.current &&
             !triggeredRef.current &&
