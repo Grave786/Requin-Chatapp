@@ -165,3 +165,58 @@ export function resolveSenderName(raw) {
   }
   return candidate;
 }
+
+export function formatCallDuration(seconds = 0) {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+export function getCallDayKey(dateValue) {
+  if (!dateValue) return "";
+  const d = new Date(dateValue);
+  if (isNaN(d.getTime())) return "";
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+export function formatCallDayLabel(dateValue) {
+  if (!dateValue) return "";
+  const d = new Date(dateValue);
+  if (isNaN(d.getTime())) return "";
+
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const startOfTarget = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const diffDays = Math.round(
+    (startOfToday.getTime() - startOfTarget.getTime()) / (24 * 60 * 60 * 1000)
+  );
+
+  if (diffDays === 0) return "Today";
+  if (diffDays === 1) return "Yesterday";
+  const day = String(d.getDate()).padStart(2, "0");
+  const month = FULL_MONTHS[d.getMonth()] || "";
+  const year = d.getFullYear();
+  return `${day} ${month} ${year}`;
+}
+
+export function formatCallTime(dateValue) {
+  return formatMessageTime(dateValue);
+}
+
+export function formatDurationLong(seconds = 0) {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+  if (total < 60) {
+    return `${total} ${total === 1 ? "second" : "seconds"}`;
+  }
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hrs > 0) {
+    return mins > 0 ? `${hrs} hr ${mins} min` : `${hrs} hr`;
+  }
+  return secs > 0 ? `${mins} min ${secs} sec` : `${mins} min`;
+}

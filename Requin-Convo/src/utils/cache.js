@@ -1,3 +1,5 @@
+import { remove as removePersistent } from "./persistentCache";
+
 const store = new Map();
 
 export function getCache(key) {
@@ -27,6 +29,7 @@ export function invalidateConversationsCache(orgId, userId) {
   if (!uid) return;
   const oid = orgId ? String(orgId).trim() : "org";
   store.delete(`chats:list:${oid}:${uid}`);
+  removePersistent("conversations");
 }
 
 export function clearCache() {

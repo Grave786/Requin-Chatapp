@@ -21,6 +21,11 @@ import { fetchSharedFiles, FILES_PAGE_LIMIT } from "../api/files";
 import { getSignedFileUrl } from "../api/messages";
 import { sanitizeFileName } from "../api/upload";
 import { getCache, setCache } from "../utils/cache";
+import {
+  getSync as getPersistentSync,
+  set as setPersistent,
+  TTL_FILES_MS,
+} from "../utils/persistentCache";
 import { formatMonthYear, toId } from "../utils/format";
 import ScreenHeader from "../components/ScreenHeader";
 import FileRowItem, { FILE_ROW_HEIGHT } from "../components/FileRowItem";
@@ -46,6 +51,22 @@ const CACHE_TTL_MS = 60 * 1000;
 
 function getCacheKey(tab) {
   return `files:${tab}`;
+}
+
+function filesSignature(list = []) {
+  if (!Array.isArray(list)) return "";
+  return list
+    .map(
+      (f) =>
+        `${String(f?.id || "")}:${String(f?.fileName || "")}:${String(
+          f?.createdAt || ""
+        )}`
+    )
+    .join("|");
+}
+
+function isNetworkFailure(err) {
+  return Boolean(err && !err.response);
 }
 
 function buildGroupedRows(items, tab) {
@@ -119,16 +140,22 @@ export default function FilesScreen() {
   const { theme } = useTheme();
   const { showAlert } = useAlert();
 
+  const initialFilesCache = useMemo(
+    () => getCache(getCacheKey("all")) || getPersistentSync(getCacheKey("all")),
+    []
+  );
+
   const [tab, setTab] = useState("all");
   const [search, setSearch] = useState("");
-  const [items, setItems] = useState(() => getCache(getCacheKey("all"))?.items || []);
+  const [items, setItems] = useState(() => initialFilesCache?.items || []);
   const [counts, setCounts] = useState(
-    () => getCache(getCacheKey("all"))?.counts || { all: 0, media: 0, docs: 0 }
+    () => initialFilesCache?.counts || { all: 0, media: 0, docs: 0 }
   );
-  const [loading, setLoading] = useState(() => !getCache(getCacheKey("all")));
+  const [loading, setLoading] = useState(() => !initialFilesCache);
   const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState("");
+  const [offlineNotice, setOfflineNotice] = useState(false);
   const [page, setPage] = useState(1);
   const [hasMore, setHasMore] = useState(false);
 
@@ -148,9 +175,17 @@ export default function FilesScreen() {
       const controller = new AbortController();
       abortRef.current = controller;
 
-      const cached = !append && !isRefresh ? getCache(getCacheKey(targetTab)) : null;
+      const cached =
+        !append && !isRefresh
+          ? getCache(getCacheKey(targetTab)) ||
+            getPersistentSync(getCacheKey(targetTab))
+          : null;
       if (cached && pageNum === 1) {
-        setItems(cached.items || []);
+        setItems((prev) =>
+          filesSignature(prev) === filesSignature(cached.items || [])
+            ? prev
+            : cached.items || []
+        );
         if (cached.counts) setCounts(cached.counts);
         setHasMore(Boolean(cached.hasMore));
         setLoading(false);
@@ -171,15 +206,23 @@ export default function FilesScreen() {
           signal: controller.signal,
         });
         if (reqId !== reqIdRef.current) return;
+        setOfflineNotice(false);
 
         setItems((prev) => {
           const next = append ? [...prev, ...res.items] : res.items;
           if (!append && pageNum === 1) {
-            setCache(
-              getCacheKey(targetTab),
-              { items: next, counts: res.counts, hasMore: res.hasMore },
-              CACHE_TTL_MS
-            );
+            const payload = {
+              items: next,
+              counts: res.counts,
+              hasMore: res.hasMore,
+            };
+            setCache(getCacheKey(targetTab), payload, CACHE_TTL_MS);
+            setPersistent(getCacheKey(targetTab), payload, {
+              ttlMs: TTL_FILES_MS,
+            });
+          }
+          if (!append && filesSignature(prev) === filesSignature(next)) {
+            return prev;
           }
           return next;
         });
@@ -189,7 +232,9 @@ export default function FilesScreen() {
       } catch (err) {
         if (reqId !== reqIdRef.current) return;
         if (err?.name === "CanceledError" || err?.code === "ERR_CANCELED") return;
-        if (!append && !cached) {
+        if (!append && cached && isNetworkFailure(err)) {
+          setOfflineNotice(true);
+        } else if (!append && !cached) {
           setError(getFriendlyError(err));
         } else if (append || isRefresh) {
           showAlert({
@@ -461,6 +506,20 @@ export default function FilesScreen() {
         </View>
       </View>
 
+      {offlineNotice ? (
+        <View
+          style={[
+            styles.offlineStrip,
+            { backgroundColor: theme.surfaceAlt, borderBottomColor: theme.border },
+          ]}
+        >
+          <Ionicons name="cloud-offline-outline" size={14} color={theme.textSecondary} />
+          <Text style={[styles.offlineText, { color: theme.textSecondary }]}>
+            Offline - showing saved data
+          </Text>
+        </View>
+      ) : null}
+
       {loading ? (
         tab === "media" ? (
           <View style={styles.skeletonPad}>
@@ -493,6 +552,8 @@ export default function FilesScreen() {
           getItemLayout={getItemLayout}
           windowSize={7}
           initialNumToRender={12}
+          maxToRenderPerBatch={8}
+          updateCellsBatchingPeriod={50}
           removeClippedSubviews
           refreshControl={
             <RefreshControl
@@ -659,5 +720,17 @@ const styles = StyleSheet.create({
   footerLoader: {
     paddingVertical: 16,
     alignItems: "center",
+  },
+  offlineStrip: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    paddingVertical: 6,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  offlineText: {
+    fontSize: 12,
+    fontWeight: "600",
   },
 });

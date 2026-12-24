@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  ActivityIndicator,
   Animated,
   BackHandler,
   Dimensions,
@@ -58,6 +59,7 @@ export default function CallScreen({ navigation }) {
     isFrontCamera,
     durationSec,
     errorMessage,
+    statusDetail,
     localStream,
     remoteStream,
   } = callState;
@@ -196,11 +198,11 @@ export default function CallScreen({ navigation }) {
 
   const statusText =
     state === "outgoing"
-      ? "Calling..."
+      ? statusDetail || "Calling..."
       : state === "ringing"
       ? "Ringing..."
       : state === "connecting"
-      ? "Connecting..."
+      ? statusDetail || "Connecting..."
       : state === "connected"
       ? formatDuration(durationSec)
       : state === "ended"
@@ -284,12 +286,17 @@ export default function CallScreen({ navigation }) {
                 ) : null}
               </View>
               <View style={styles.videoTimerPill}>
-                <Text style={styles.videoStatus}>
-                  {statusText}
-                  {state === "connected" && remoteMuted
-                    ? ` · ${peerUser?.name || "User"} is muted`
-                    : ""}
-                </Text>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  {state === "connecting" ? (
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                  ) : null}
+                  <Text style={styles.videoStatus}>
+                    {statusText}
+                    {state === "connected" && remoteMuted
+                      ? ` · ${peerUser?.name || "User"} is muted`
+                      : ""}
+                  </Text>
+                </View>
               </View>
             </View>
           </View>
@@ -573,9 +580,14 @@ export default function CallScreen({ navigation }) {
             </Text>
           </View>
         ) : (
-          <Text style={[styles.status, { color: theme.textSecondary }]}>
-            {statusText}
-          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 10 }}>
+            {state === "connecting" ? (
+              <ActivityIndicator size="small" color={theme.textSecondary} />
+            ) : null}
+            <Text style={[styles.status, { color: theme.textSecondary, marginTop: 0 }]}>
+              {statusText}
+            </Text>
+          </View>
         )}
         {state === "connected" && (remoteMuted || muted) ? (
           <View style={styles.voiceStatusBadges}>

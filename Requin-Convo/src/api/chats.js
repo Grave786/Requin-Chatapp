@@ -1,5 +1,6 @@
 import apiClient from "./client";
 import { formatMessagePreview, toId } from "../utils/format";
+import { set as setPersistent, TTL_PEOPLE_MS } from "../utils/persistentCache";
 
 const UNKNOWN_MEMBER = "Unknown member";
 
@@ -69,6 +70,9 @@ export async function fetchConversations({ userId, role = "user" } = {}) {
     usersRes.status === "fulfilled" && Array.isArray(usersRes.value)
       ? usersRes.value
       : [];
+  if (usersRes.status === "fulfilled" && dmUsers.length > 0) {
+    setPersistent("people", dmUsers, { ttlMs: TTL_PEOPLE_MS });
+  }
 
   const rawGroups =
     groupsRes.status === "fulfilled" && Array.isArray(groupsRes.value)

@@ -8,33 +8,54 @@ const FALLBACK_STUN_SERVERS = [
 
 let cachedIceServers = null;
 let cachedAt = 0;
+let inflightIcePromise = null;
+
+async function refreshIceServers() {
+  if (inflightIcePromise) return inflightIcePromise;
+  inflightIcePromise = (async () => {
+    try {
+      const res = await apiClient.get("/api/calls/ice-servers");
+      const list = res.data?.iceServers;
+      if (Array.isArray(list) && list.length > 0) {
+        cachedIceServers = list;
+        cachedAt = Date.now();
+        return list;
+      }
+    } catch {
+      if (typeof __DEV__ !== "undefined" && __DEV__) {
+        console.warn("[calls] Failed to fetch ICE servers, using STUN fallback");
+      }
+    } finally {
+      inflightIcePromise = null;
+    }
+    return cachedIceServers || FALLBACK_STUN_SERVERS;
+  })();
+  return inflightIcePromise;
+}
 
 export async function fetchIceServers() {
   const now = Date.now();
-  if (cachedIceServers && now - cachedAt < ICE_CACHE_TTL_MS) {
+  if (cachedIceServers) {
+    if (now - cachedAt >= ICE_CACHE_TTL_MS) {
+      refreshIceServers().catch(() => {});
+    }
     return cachedIceServers;
   }
+  return refreshIceServers();
+}
 
-  try {
-    const res = await apiClient.get("/api/calls/ice-servers");
-    const list = res.data?.iceServers;
-    if (Array.isArray(list) && list.length > 0) {
-      cachedIceServers = list;
-      cachedAt = now;
-      return list;
-    }
-  } catch {
-    if (typeof __DEV__ !== "undefined" && __DEV__) {
-      console.warn("[calls] Failed to fetch ICE servers, using STUN fallback");
-    }
+export function prefetchIceServers() {
+  const now = Date.now();
+  if (cachedIceServers && now - cachedAt < ICE_CACHE_TTL_MS) {
+    return Promise.resolve(cachedIceServers);
   }
-
-  return FALLBACK_STUN_SERVERS;
+  return refreshIceServers().catch(() => cachedIceServers || FALLBACK_STUN_SERVERS);
 }
 
 export function clearIceServersCache() {
   cachedIceServers = null;
   cachedAt = 0;
+  inflightIcePromise = null;
 }
 
 export async function startCallRecord({ from, to, type = "voice" } = {}) {

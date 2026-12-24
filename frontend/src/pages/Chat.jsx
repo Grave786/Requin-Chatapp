@@ -5,6 +5,11 @@ import { Menu, MessageSquareText, Bookmark, RefreshCw } from 'lucide-react';
 import axios from 'axios';
 import { toast } from 'react-toastify';
 import { getStoredUser, getStoredToken } from '../utilis/authStorage';
+import {
+  clearSidebarCache,
+  readSidebarCache,
+  writeSidebarCache,
+} from '../utilis/sidebarCache';
 import { touchRecent, loadRecent } from '../utilis/recentChats';
 import {
   clearAll as clearMessageCache,
@@ -96,6 +101,7 @@ function getTabDeviceKey() {
 }
 
 const Notes = lazyWithRetry(() => import('../components/Notes'));
+const UserProfileModal = lazyWithRetry(() => import('../components/UserProfileModal'));
 const ThreadsView = lazyWithRetry(() => import('../components/ThreadsView'));
 const SavedItemsView = lazyWithRetry(() => import('../components/SavedItemsView'));
 const AdminPanel = lazyWithRetry(() => import('./AdminLandingpage'));
@@ -114,21 +120,45 @@ export default function Chat() {
   const theme = useTheme();
   const socket = useRef();
   const navigate = useNavigate();
-  const [contacts, setContacts] = useState([]);
-  const [currentUser, setCurrentUser] = useState(undefined);
+
+  const initialUid = (() => {
+    try {
+      const raw = getStoredUser();
+      return raw ? JSON.parse(raw) : "";
+    } catch {
+      return "";
+    }
+  })();
+  const initialSidebar = (() => {
+    if (!initialUid) return null;
+    return readSidebarCache("", initialUid);
+  })();
+
+  const [contacts, setContacts] = useState(() =>
+    initialSidebar?.contacts?.length
+      ? { users: initialSidebar.contacts }
+      : []
+  );
+  const [currentUser, setCurrentUser] = useState(initialUid || undefined);
   const [currentChat, setCurrentChat] = useState(undefined);
   const [currentChannel, setCurrentChannel] = useState(undefined);
-  const [notifications, setNotifications] = useState([]);
+  const [notifications, setNotifications] = useState(
+    () => initialSidebar?.notifications || []
+  );
   const [showChat, setShowChat] = useState(false);
   const [showNote, setShowNote] = useState()
   const [onlineUsers, setOnlineUsers] = useState([]);
   const [userDetails, setUserDetails] = useState();
   const [closeChatContainer, setCloseChatContainer] = useState()
   const [closeNoteContainer, setCloseNoteContainer] = useState()
-  const [groupChats, setGroupChats] = useState([]);
+  const [groupChats, setGroupChats] = useState(
+    () => initialSidebar?.groups || []
+  );
   const [showChannel, setShowChannel] = useState(false)
   const [closeChannelContainer, setCloseChannelContainer] = useState()
-  const [channels, setChannels] = useState([])
+  const [channels, setChannels] = useState(
+    () => initialSidebar?.channels || []
+  );
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [extraView, setExtraView] = useState(null);
   const [contactsLoading, setContactsLoading] = useState(false);
@@ -141,6 +171,7 @@ export default function Chat() {
   const [socketStatus, setSocketStatus] = useState("connecting");
   const [socketReconnectKey, setSocketReconnectKey] = useState(0);
   const [savedMessageIds, setSavedMessageIds] = useState(() => new Set());
+  const [profileModalUser, setProfileModalUser] = useState(null);
   const [initialThreadParentId, setInitialThreadParentId] = useState(null);
   const [jumpToMessageId, setJumpToMessageId] = useState(null);
   const [typingByConv, setTypingByConv] = useState({});
@@ -216,6 +247,16 @@ export default function Chat() {
   const baseTitleRef = useRef(
     typeof document !== "undefined" ? document.title || "Requin Chat" : "Requin Chat"
   );
+
+  useEffect(() => {
+    const onOpenProfile = (e) => {
+      const detail = e?.detail;
+      if (!detail?.id) return;
+      setProfileModalUser(detail);
+    };
+    window.addEventListener("rq-open-user-profile", onOpenProfile);
+    return () => window.removeEventListener("rq-open-user-profile", onOpenProfile);
+  }, []);
 
   useEffect(() => {
     initCallAudioUnlock();
@@ -1707,7 +1748,8 @@ export default function Chat() {
     async (pageNum = 1, { append = false, background = false } = {}) => {
       if (!currentUser || contactsFetchInFlight.current) return;
       contactsFetchInFlight.current = true;
-      if (!background) {
+      const hasCachedContacts = contactsRef.current.length > 0;
+      if (!background && !hasCachedContacts) {
         if (append) setContactsLoadingMore(true);
         else setContactsLoading(true);
       }
@@ -1721,6 +1763,18 @@ export default function Chat() {
         setContacts((prev) => {
           const existing = Array.isArray(prev?.users) ? prev.users : [];
           if (!append) {
+            const sig = (arr) =>
+              arr
+                .map(
+                  (u) =>
+                    `${String(u?._id || "")}:${String(u?.username || "")}:${String(
+                      u?.profilePicture || ""
+                    )}:${String(u?.presence || "")}`
+                )
+                .join("|");
+            if (sig(existing) === sig(incoming)) {
+              return prev;
+            }
             return { ...response.data, users: incoming };
           }
           const seen = new Set(existing.map((u) => String(u._id)));
@@ -1733,6 +1787,13 @@ export default function Chat() {
           }
           return { ...response.data, users: deduped };
         });
+        if (!append) {
+          writeSidebarCache(
+            { contacts: incoming },
+            userDetails?.orgId,
+            currentUser
+          );
+        }
         setContactsPage(pageNum);
         setContactsHasMore(hasMore);
       } catch (error) {
@@ -1745,11 +1806,16 @@ export default function Chat() {
         setContactsLoadingMore(false);
       }
     },
-    [currentUser]
+    [currentUser, userDetails?.orgId]
   );
 
   useEffect(() => {
     clearMessageCache();
+    return () => {
+      if (!getStoredUser()) {
+        clearSidebarCache();
+      }
+    };
   }, [currentUser]);
 
   useEffect(() => {
@@ -1812,6 +1878,19 @@ export default function Chat() {
       // ignore transient fetch errors
     }
   }, [currentUser]);
+
+  useEffect(() => {
+    if (!currentUser) return;
+    writeSidebarCache(
+      {
+        groups: groupChats,
+        channels,
+        notifications,
+      },
+      userDetails?.orgId,
+      currentUser
+    );
+  }, [currentUser, userDetails?.orgId, groupChats, channels, notifications]);
 
   useEffect(() => {
     clearMessageCache();
@@ -3153,7 +3232,25 @@ export default function Chat() {
             </p>
           </div>
         ) : (
-          <Suspense fallback={<div className="flex-1 overflow-y-auto px-5 py-4 bg-rq-panel"><MessageListSkeleton /></div>}>
+          <Suspense
+            fallback={
+              <div className="flex-1 flex flex-col bg-rq-panel">
+                <div className="h-[60px] shrink-0 px-4 flex items-center gap-3 border-b border-rq-line bg-rq-panel">
+                  <div className="h-9 w-9 rounded-full bg-rq-elevated flex items-center justify-center text-sm font-semibold text-rq-text overflow-hidden">
+                    {currentChat?.profilePicture ? (
+                      <img src={currentChat.profilePicture} alt="" className="h-9 w-9 object-cover" />
+                    ) : (
+                      String(currentChat?.username || currentChat?.chatName || currentChat?.name || "?").charAt(0).toUpperCase()
+                    )}
+                  </div>
+                  <div className="text-sm font-semibold text-rq-text truncate">
+                    {currentChat?.username || currentChat?.chatName || currentChat?.name || "Chat"}
+                  </div>
+                </div>
+                <div className="h-0.5 w-full bg-rq-accent/40 animate-pulse" />
+              </div>
+            }
+          >
             <ChatContainer
               key={currentChat?._id || "none"}
               currentChat={currentChat}
@@ -3208,6 +3305,25 @@ export default function Chat() {
         onConfirm={handleConfirmSidebarClear}
         onClose={() => setClearTarget(null)}
       />
+
+      {profileModalUser && (
+        <Suspense fallback={null}>
+          <UserProfileModal
+            open={Boolean(profileModalUser)}
+            initialUser={profileModalUser}
+            currentUserId={userDetails?._id}
+            isAnyCallActive={callState !== "idle" || Boolean(groupCall)}
+            onClose={() => setProfileModalUser(null)}
+            onMessage={(target) => {
+              setExtraView(null);
+              setShowNote(false);
+              handleChatChange(target);
+            }}
+            onVoiceCall={(target) => handleStartCall(target, "voice")}
+            onVideoCall={(target) => handleStartCall(target, "video")}
+          />
+        </Suspense>
+      )}
 
       {incomingGroupCall && (
         <Suspense fallback={null}>

@@ -19,6 +19,7 @@ const uploadRoute = require("./routes/uploadRoute");
 const feedbackRoute = require("./routes/feedbackRoute");
 const devicesRoute = require("./routes/devicesRoute");
 const callHistoryRoute = require("./routes/callHistoryRoute");
+const chatUsersRoute = require("./routes/chatUsersRoute");
 const {
   setSocketContext,
   setDeviceForeground,
@@ -176,6 +177,7 @@ app.use("/api/uploads", uploadRoute);
 app.use("/api/feedback", feedbackRoute);
 app.use("/api/devices", devicesRoute);
 app.use("/api/calls", callHistoryRoute);
+app.use("/api/chat-users", chatUsersRoute);
 app.use("/api/identity", identityRoutes);
 
 const PORT = process.env.PORT || 5000;

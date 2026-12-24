@@ -61,6 +61,7 @@ export default function MessageBubble({
   onReact,
   onCallAgain,
   onPressInfo,
+  onPressSender,
 }) {
   const { theme } = useTheme();
   const [expanded, setExpanded] = useState(false);
@@ -89,6 +90,36 @@ export default function MessageBubble({
   });
 
   const isSelf = Boolean(message?.fromSelf);
+  const rawSenderId = toId(
+    message?.sender?.id ||
+      message?.sender?._id ||
+      (typeof message?.sender === "string" &&
+      /^[0-9a-fA-F]{24}$/.test(message.sender)
+        ? message.sender
+        : "") ||
+      (isDm && !isSelf && /^[0-9a-fA-F]{24}$/.test(String(senderKey || ""))
+        ? senderKey
+        : "")
+  );
+  const canOpenSenderProfile = Boolean(
+    !isSelf &&
+      onPressSender &&
+      rawSenderId &&
+      senderName &&
+      String(senderName).trim().toLowerCase() !== "unknown member"
+  );
+  const handleSenderPress = () => {
+    if (selectionMode) {
+      onPress?.(message);
+      return;
+    }
+    if (!canOpenSenderProfile) return;
+    onPressSender({
+      userId: rawSenderId,
+      name: senderName,
+      avatar: senderAvatar,
+    });
+  };
   const isDeleted = Boolean(message?.isDeletedForEveryone || message?.isDeleted);
   const timeText = formatMessageTime(message?.date);
   const rawUri = String(message?.localUri || message?.message || "").trim();
@@ -243,7 +274,16 @@ export default function MessageBubble({
       {!isSelf && isGroupOrChannel ? (
         <View style={styles.avatarCol}>
           {showAvatar ? (
-            <Avatar src={senderAvatar} name={senderName} size="sm" />
+            <Avatar
+              src={senderAvatar}
+              name={senderName}
+              size="sm"
+              onPress={
+                selectionMode || canOpenSenderProfile
+                  ? handleSenderPress
+                  : undefined
+              }
+            />
           ) : null}
         </View>
       ) : null}
@@ -292,15 +332,33 @@ export default function MessageBubble({
           ]}
         >
           {isGroupOrChannel && !isSelf && showSenderHeader ? (
-            <Text
-              numberOfLines={1}
-              style={[
-                styles.senderName,
-                { color: getSenderColor(senderKey || senderName) },
-              ]}
-            >
-              {senderName || "Unknown member"}
-            </Text>
+            canOpenSenderProfile || selectionMode ? (
+              <Pressable
+                onPress={handleSenderPress}
+                hitSlop={6}
+                style={({ pressed }) => (pressed ? { opacity: 0.72 } : null)}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.senderName,
+                    { color: getSenderColor(senderKey || senderName) },
+                  ]}
+                >
+                  {senderName || "Unknown member"}
+                </Text>
+              </Pressable>
+            ) : (
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.senderName,
+                  { color: getSenderColor(senderKey || senderName) },
+                ]}
+              >
+                {senderName || "Unknown member"}
+              </Text>
+            )
           ) : null}
 
           {!isDeleted && message?.forwarded ? (

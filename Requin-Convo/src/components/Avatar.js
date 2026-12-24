@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Image, StyleSheet, Text, View } from "react-native";
+import { Image, Pressable, StyleSheet, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../theme/theme";
 import { getInitials } from "../utils/format";
@@ -18,6 +18,7 @@ export default function Avatar({
   size = "md",
   type = "dm",
   iconText = "",
+  onPress,
 }) {
   const { theme } = useTheme();
   const [failed, setFailed] = useState(false);
@@ -42,7 +43,7 @@ export default function Avatar({
   const isGroupOrChannel = type === "group" || type === "channel";
   const customTypeIcon = isGroupOrChannel ? getTypeIcon(type) : null;
 
-  return (
+  const content = (
     <View
       style={[
         styles.wrap,
@@ -80,6 +81,22 @@ export default function Avatar({
       )}
     </View>
   );
+
+  if (typeof onPress === "function") {
+    return (
+      <Pressable
+        onPress={onPress}
+        hitSlop={6}
+        style={({ pressed }) => (pressed ? { opacity: 0.78 } : null)}
+        accessibilityRole="button"
+        accessibilityLabel={name ? `View profile of ${name}` : "View profile"}
+      >
+        {content}
+      </Pressable>
+    );
+  }
+
+  return content;
 }
 
 const styles = StyleSheet.create({

@@ -148,9 +148,10 @@ export default function NotificationBootstrap({ navigationRef }) {
 
     (async () => {
       try {
+        await setupNotificationChannels();
         const cur = await getNotificationPermissionStatus();
         if (cur.granted) {
-          await registerDevice();
+          await registerDevice({ force: true, retries: 3 });
           return;
         }
         const alreadyAsked = await hasAskedNotificationPermission();
@@ -167,7 +168,7 @@ export default function NotificationBootstrap({ navigationRef }) {
         if (allow) {
           const res = await ensurePermission();
           if (res.granted) {
-            await registerDevice({ force: true });
+            await registerDevice({ force: true, retries: 3 });
           }
         }
       } catch {
@@ -176,7 +177,7 @@ export default function NotificationBootstrap({ navigationRef }) {
     })();
   }, [user?._id, token, loading, confirm]);
 
-  // Push token rotation & foreground 24h refresh + app-state socket event
+  // Push token rotation & foreground 24h refresh + app-state heartbeat
   useEffect(() => {
     if (!user?._id || !token) return undefined;
 
@@ -197,15 +198,43 @@ export default function NotificationBootstrap({ navigationRef }) {
       }
     }
 
+    let heartbeatTimer = null;
+    const stopHeartbeat = () => {
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    };
+    const startHeartbeat = () => {
+      if (!PUSH_ENABLED || heartbeatTimer) return;
+      heartbeatTimer = setInterval(() => {
+        if (AppState.currentState === "active") {
+          emitAppState(true);
+        }
+      }, 20000);
+    };
+
+    if (AppState.currentState === "active") {
+      emitAppState(true);
+      startHeartbeat();
+    }
+
     const appSub = AppState.addEventListener("change", (nextState) => {
       const isFg = nextState === "active";
-      emitAppState(isFg);
-      if (isFg && PUSH_ENABLED) {
-        registerDevice();
+      if (isFg) {
+        emitAppState(true);
+        startHeartbeat();
+        if (PUSH_ENABLED) {
+          registerDevice();
+        }
+      } else {
+        emitAppState(false);
+        stopHeartbeat();
       }
     });
 
     return () => {
+      stopHeartbeat();
       try {
         tokenSub?.remove?.();
       } catch {

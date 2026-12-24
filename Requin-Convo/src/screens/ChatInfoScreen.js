@@ -853,7 +853,23 @@ export default function ChatInfoScreen({ route, navigation }) {
                       : null,
                   ]}
                 >
-                  <Avatar src={m.avatar} name={m.name} size="sm" />
+                  <Avatar
+                    src={m.avatar}
+                    name={m.name}
+                    size="sm"
+                    onPress={
+                      m.id &&
+                      m.name &&
+                      String(m.name).toLowerCase() !== "unknown member"
+                        ? () =>
+                            navigation.navigate("UserProfile", {
+                              userId: String(m.id),
+                              name: m.name,
+                              avatar: m.avatar || "",
+                            })
+                        : undefined
+                    }
+                  />
                   <Text
                     numberOfLines={1}
                     style={[styles.memberName, { color: theme.text }]}

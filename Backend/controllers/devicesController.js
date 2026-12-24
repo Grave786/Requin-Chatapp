@@ -1,5 +1,6 @@
 const DeviceToken = require("../models/DeviceTokenModel");
 const {
+  getFcmProjectId,
   isFcmConfigured,
   sendFcmTestPush,
 } = require("../utils/notificationService");
@@ -187,6 +188,7 @@ const getDeviceStatus = async (req, res) => {
 
     return res.status(200).json({
       fcmConfigured: isFcmConfigured(),
+      projectId: getFcmProjectId(),
       tokenCount: docs.length,
       thisDeviceRegistered: Boolean(matched),
       devices: docs.map((d) => ({

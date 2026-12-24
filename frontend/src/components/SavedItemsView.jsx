@@ -17,6 +17,7 @@ import {
 import { savedItemsRoute } from "../utilis/APIRoutes";
 import { renderRichText } from "../utilis/richText";
 import { Avatar, IconButton, Spinner, EmptyState, AudioPlayer } from "./ui";
+import { isResolvableProfile, openUserProfile } from "../api/chatUsers";
 
 function formatShort(ts) {
   if (!ts) return "";
@@ -263,16 +264,61 @@ export default function SavedItemsView({
                   </div>
 
                   <div className="flex items-start gap-3">
-                    <Avatar
-                      src={item.senderAvatar}
-                      name={item.senderName || "User"}
-                      size={34}
-                    />
+                    {(() => {
+                      const sId = String(item.senderId || "");
+                      const sCanOpen = isResolvableProfile(sId, item.senderName);
+                      const openSavedSender = (e) => {
+                        e?.stopPropagation?.();
+                        openUserProfile({
+                          id: sId,
+                          name: item.senderName,
+                          avatar: item.senderAvatar,
+                        });
+                      };
+                      return sCanOpen ? (
+                        <button
+                          type="button"
+                          onClick={openSavedSender}
+                          aria-label={`View profile of ${item.senderName}`}
+                          className="rounded-full cursor-pointer hover:ring-2 hover:ring-rq-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rq-accent transition shrink-0"
+                        >
+                          <Avatar
+                            src={item.senderAvatar}
+                            name={item.senderName || "User"}
+                            size={34}
+                          />
+                        </button>
+                      ) : (
+                        <Avatar
+                          src={item.senderAvatar}
+                          name={item.senderName || "User"}
+                          size={34}
+                        />
+                      );
+                    })()}
                     <div className="min-w-0 flex-1">
                       <div className="flex items-baseline gap-2">
-                        <span className="text-xs font-semibold text-rq-text">
-                          {item.senderName}
-                        </span>
+                        {isResolvableProfile(item.senderId, item.senderName) ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openUserProfile({
+                                id: item.senderId,
+                                name: item.senderName,
+                                avatar: item.senderAvatar,
+                              });
+                            }}
+                            aria-label={`View profile of ${item.senderName}`}
+                            className="text-xs font-semibold text-rq-text cursor-pointer hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rq-accent rounded"
+                          >
+                            {item.senderName}
+                          </button>
+                        ) : (
+                          <span className="text-xs font-semibold text-rq-text">
+                            {item.senderName}
+                          </span>
+                        )}
                         <span className="text-[11px] text-rq-faint">
                           {formatShort(item.originalDate)}
                         </span>

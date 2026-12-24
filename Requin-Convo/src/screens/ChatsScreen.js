@@ -28,6 +28,11 @@ import { canCreateChannel, canCreateGroup } from "../api/groups";
 import { prefetchConversationMessages } from "../api/messages";
 import { getSocket, onSocketChange } from "../socket/socket";
 import { getCache, setCache } from "../utils/cache";
+import {
+  getSync as getPersistentSync,
+  set as setPersistent,
+  TTL_CONVERSATIONS_MS,
+} from "../utils/persistentCache";
 import { getCached, invalidate, patchCached } from "../utils/messageCache";
 import { publishInAppBanner, setTotalUnread } from "../state/unreadStore";
 import { formatMessagePreview, toId } from "../utils/format";
@@ -44,16 +49,48 @@ const FILTERS = [
   { id: "channel", label: "Channels" },
 ];
 
+function chatsSignature(list = []) {
+  if (!Array.isArray(list)) return "";
+  return list
+    .map(
+      (c) =>
+        `${String(c?.key || "")}:${String(c?.lastMessageAt || "")}:${Number(
+          c?.unreadCount || 0
+        )}:${String(c?.lastMessagePreview || "")}:${String(c?.title || "")}:${String(
+          c?.avatar || ""
+        )}`
+    )
+    .join("|");
+}
+
+function isNetworkFailure(err) {
+  return Boolean(err && !err.response);
+}
+
 export default function ChatsScreen({ navigation }) {
   const { user } = useAuth();
   const { theme } = useTheme();
   const { showAlert, confirm } = useAlert();
   const insets = useSafeAreaInsets();
 
-  const [conversations, setConversations] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const cacheKey = user?._id
+    ? `chats:list:${toId(user?.orgId) || "org"}:${toId(user._id)}`
+    : "";
+
+  const initialCachedChats = useMemo(() => {
+    const mem = cacheKey ? getCache(cacheKey) : null;
+    if (Array.isArray(mem) && mem.length > 0) return mem;
+    const persisted = getPersistentSync("conversations");
+    return Array.isArray(persisted) ? persisted : null;
+  }, [cacheKey]);
+
+  const [conversations, setConversations] = useState(
+    () => initialCachedChats || []
+  );
+  const [loading, setLoading] = useState(() => !initialCachedChats);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
+  const [offlineNotice, setOfflineNotice] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuAnchor, setMenuAnchor] = useState(null);
   const [headerHeight, setHeaderHeight] = useState(0);
@@ -82,20 +119,27 @@ export default function ChatsScreen({ navigation }) {
   const lastLoadAtRef = useRef(0);
   const hadDisconnectRef = useRef(false);
 
-  const cacheKey = user?._id
-    ? `chats:list:${toId(user?.orgId) || "org"}:${toId(user._id)}`
-    : "";
-
   const loadChats = useCallback(
     async ({ isRefresh = false } = {}) => {
       if (!user?._id) return;
-      const cached = !isRefresh && cacheKey ? getCache(cacheKey) : null;
-      if (cached && Array.isArray(cached)) {
-        setConversations(cached);
+      const mem = !isRefresh && cacheKey ? getCache(cacheKey) : null;
+      const persisted =
+        !isRefresh && !mem ? getPersistentSync("conversations") : null;
+      const cached =
+        Array.isArray(mem) && mem.length > 0
+          ? mem
+          : Array.isArray(persisted) && persisted.length > 0
+          ? persisted
+          : null;
+
+      if (cached) {
+        setConversations((prev) =>
+          chatsSignature(prev) === chatsSignature(cached) ? prev : cached
+        );
         setLoading(false);
       } else if (isRefresh) {
         setRefreshing(true);
-      } else {
+      } else if (conversationsRef.current.length === 0) {
         setLoading(true);
       }
       setError("");
@@ -107,10 +151,19 @@ export default function ChatsScreen({ navigation }) {
         });
         lastLoadAtRef.current = Date.now();
         hadDisconnectRef.current = false;
-        setConversations(list);
+        setOfflineNotice(false);
+        setConversations((prev) =>
+          chatsSignature(prev) === chatsSignature(list) ? prev : list
+        );
         if (cacheKey) setCache(cacheKey, list, 60000);
+        setPersistent("conversations", list, { ttlMs: TTL_CONVERSATIONS_MS });
       } catch (err) {
-        if (!cached) {
+        if (
+          (cached || conversationsRef.current.length > 0) &&
+          isNetworkFailure(err)
+        ) {
+          setOfflineNotice(true);
+        } else if (!cached && conversationsRef.current.length === 0) {
           setError(getFriendlyError(err));
         }
       } finally {
@@ -933,6 +986,20 @@ export default function ChatsScreen({ navigation }) {
         </View>
       ) : null}
 
+      {offlineNotice ? (
+        <View
+          style={[
+            styles.offlineStrip,
+            { backgroundColor: theme.surfaceAlt, borderBottomColor: theme.border },
+          ]}
+        >
+          <Ionicons name="cloud-offline-outline" size={14} color={theme.textSecondary} />
+          <Text style={[styles.offlineText, { color: theme.textSecondary }]}>
+            Offline - showing saved data
+          </Text>
+        </View>
+      ) : null}
+
       {loading && conversations.length === 0 ? (
         <SkeletonList count={8} />
       ) : error && conversations.length === 0 ? (
@@ -952,6 +1019,10 @@ export default function ChatsScreen({ navigation }) {
           data={listData}
           keyExtractor={(item) => item.key}
           keyboardShouldPersistTaps="handled"
+          initialNumToRender={12}
+          maxToRenderPerBatch={8}
+          windowSize={7}
+          updateCellsBatchingPeriod={50}
           renderItem={({ item }) =>
             item.isSectionHeader ? (
               <Text
@@ -1294,5 +1365,17 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.25,
     shadowRadius: 6,
     shadowOffset: { width: 0, height: 3 },
+  },
+  offlineStrip: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    paddingVertical: 6,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  offlineText: {
+    fontSize: 12,
+    fontWeight: "600",
   },
 });

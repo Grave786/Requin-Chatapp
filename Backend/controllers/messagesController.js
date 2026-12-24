@@ -24,6 +24,7 @@ const {
   getClearedAt,
   getClearedAtMap,
 } = require("../utils/conversationAuth");
+const { emitCallLogUpdated } = require("./callHistoryController");
 
 const DELETE_FOR_EVERYONE_WINDOW_MS = 48 * 60 * 60 * 1000;
 const MAX_MESSAGE_LENGTH = 20000;
@@ -1613,6 +1614,7 @@ const startCall = async(req, res) => {
       });
       
       if (voiceCall) {
+          emitCallLogUpdated({ req, messageDoc: voiceCall }).catch(() => {});
           dispatchDmNotification({
             req,
             toUsername: to,
@@ -1660,6 +1662,7 @@ const startVideoCall = async (req, res) => {
     });
 
     if (videoCall) {
+      emitCallLogUpdated({ req, messageDoc: videoCall }).catch(() => {});
       dispatchDmNotification({
         req,
         toUsername: to,
@@ -1701,6 +1704,7 @@ const startGroupCall = async (req, res) => {
     });
 
     if (groupVoiceCall) {
+      emitCallLogUpdated({ req, messageDoc: groupVoiceCall }).catch(() => {});
       dispatchGroupNotification({
         req,
         chat,
@@ -1743,6 +1747,7 @@ const startGroupVideoCall = async (req, res) => {
       sender: from,
     });
     if (groupVideoCall) {
+      emitCallLogUpdated({ req, messageDoc: groupVideoCall }).catch(() => {});
       dispatchGroupNotification({
         req,
         chat: groupChat,
@@ -2594,6 +2599,9 @@ const finalizeCallMessage = async (req, res) => {
       }
     }
 
+    if (io) {
+      emitCallLogUpdated({ req, messageDoc: updated }).catch(() => {});
+    }
     return res.status(200).json({ status: true, data: updated });
   } catch (error) {
     console.error("finalizeCallMessage error:", error.message);

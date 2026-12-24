@@ -7,6 +7,7 @@ import React, {
   useState,
 } from "react";
 import {
+  AppState,
   DeviceEventEmitter,
   NativeModules,
   PermissionsAndroid,
@@ -24,13 +25,18 @@ import {
   onSocketChange,
   waitForSocketConnected,
 } from "../socket/socket";
-import { finalizeCallRecord, startCallRecord } from "../api/calls";
+import {
+  finalizeCallRecord,
+  prefetchIceServers,
+  startCallRecord,
+} from "../api/calls";
 import {
   createPeer,
   destroyPeer,
-  ensurePeerOpen,
+  ensureCallReady,
   getMyPeerId,
   getPeer,
+  getPeerStatus,
   onIncomingMediaCall,
 } from "./peerClient";
 import { isWebRTCAvailable } from "./webrtcPolyfill";
@@ -83,6 +89,7 @@ const INITIAL_CALL_STATE = {
   isMinimized: false,
   durationSec: 0,
   errorMessage: "",
+  statusDetail: "",
   localStream: null,
   remoteStream: null,
 };
@@ -142,24 +149,185 @@ async function requestCallPermissions(callType = "voice") {
     : { ok: false, reason: "microphone" };
 }
 
+function logCallFailure(stage, err) {
+  if (typeof __DEV__ !== "undefined" && __DEV__) {
+    const name = String(err?.name || "Error");
+    const msg = String(err?.message || err || "").slice(0, 60);
+    console.warn(`[call] stage=${stage} err=${name} msg=${msg}`);
+  }
+}
+
 function getMediaConstraints(callType = "voice") {
   if (callType === "video") {
     return {
       audio: true,
       video: {
         facingMode: "user",
-        width: 640,
-        height: 480,
-        frameRate: 24,
+        width: { ideal: 640 },
+        height: { ideal: 480 },
+        frameRate: { ideal: 24, max: 30 },
       },
     };
   }
   return { audio: true, video: false };
 }
 
+function isPermissionError(err) {
+  const name = String(err?.name || "");
+  return (
+    name === "NotAllowedError" ||
+    name === "PermissionDenied" ||
+    name === "PermissionDeniedError" ||
+    name === "SecurityError"
+  );
+}
+
+function mapCallError(stage, err) {
+  const name = String(err?.name || "");
+  const msg = String(err?.message || "");
+
+  if (isPermissionError(err)) {
+    return {
+      title: "Permission required",
+      message:
+        "Please allow microphone and camera access in your phone Settings to make calls.",
+      canRetry: false,
+    };
+  }
+  if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+    return {
+      title: "Device unavailable",
+      message: "No microphone/camera found.",
+      canRetry: false,
+    };
+  }
+  if (
+    name === "NotReadableError" ||
+    name === "AbortError" ||
+    name === "TrackStartError"
+  ) {
+    return {
+      title: "Device in use",
+      message: "Camera or microphone is being used by another app.",
+      canRetry: true,
+    };
+  }
+  if (name === "OverconstrainedError") {
+    return {
+      title: "Camera unsupported",
+      message: "Camera settings are not supported on this device.",
+      canRetry: true,
+    };
+  }
+  if (
+    name === "NotSupportedError" ||
+    msg === "WebRTC unavailable" ||
+    !isWebRTCAvailable
+  ) {
+    return {
+      title: "Calling unavailable",
+      message:
+        "Calling is not available in this build. Use the installed Requin Chat app, not Expo Go.",
+      canRetry: false,
+    };
+  }
+  if (stage === "peer") {
+    if (msg === "unavailable-id") {
+      return {
+        title: "Account active elsewhere",
+        message:
+          "Your account is already connected to calls on another device or web tab. Close the other session to place a call.",
+        canRetry: false,
+      };
+    }
+    return {
+      title: "Calling service unavailable",
+      message: "Could not connect to the calling service, tap to retry",
+      canRetry: true,
+    };
+  }
+  if (stage === "invite") {
+    return {
+      title: "Server unreachable",
+      message: "Could not reach the server",
+      canRetry: true,
+    };
+  }
+  return {
+    title: "Call failed",
+    message: "Could not connect the call. Please try again.",
+    canRetry: true,
+  };
+}
+
+async function acquireMediaWithFallback(callType, confirmFn) {
+  const md = getMediaDevices();
+  if (!md || typeof md.getUserMedia !== "function") {
+    const err = new Error("WebRTC mediaDevices unavailable");
+    err.name = "NotSupportedError";
+    err.callStage = "media";
+    throw err;
+  }
+
+  if (callType !== "video") {
+    try {
+      const stream = await md.getUserMedia(getMediaConstraints("voice"));
+      return { stream, effectiveType: "voice" };
+    } catch (err) {
+      if (err) err.callStage = "media";
+      throw err;
+    }
+  }
+
+  try {
+    const stream = await md.getUserMedia(getMediaConstraints("video"));
+    return { stream, effectiveType: "video" };
+  } catch (firstErr) {
+    if (isPermissionError(firstErr)) {
+      firstErr.callStage = "media";
+      throw firstErr;
+    }
+    try {
+      const fallbackStream = await md.getUserMedia({ audio: true, video: true });
+      return { stream: fallbackStream, effectiveType: "video" };
+    } catch (secondErr) {
+      if (isPermissionError(secondErr)) {
+        secondErr.callStage = "media";
+        throw secondErr;
+      }
+      if (typeof confirmFn === "function") {
+        const useVoice = await confirmFn({
+          title: "Camera unavailable",
+          message: "Camera is not available. Continue as a voice call?",
+          confirmText: "Voice call",
+          cancelText: "Cancel",
+        });
+        if (useVoice) {
+          try {
+            const voiceStream = await md.getUserMedia({
+              audio: true,
+              video: false,
+            });
+            return { stream: voiceStream, effectiveType: "voice" };
+          } catch (voiceErr) {
+            if (voiceErr) voiceErr.callStage = "media";
+            throw voiceErr;
+          }
+        }
+        const cancelled = new Error("User declined voice fallback");
+        cancelled.name = "CallCancelled";
+        cancelled.callStage = "media";
+        throw cancelled;
+      }
+      if (secondErr) secondErr.callStage = "media";
+      throw secondErr;
+    }
+  }
+}
+
 export function CallProvider({ navigationRef, children }) {
   const { user, token } = useAuth();
-  const { showAlert } = useAlert();
+  const { showAlert, confirm } = useAlert();
 
   const [callState, setCallState] = useState(INITIAL_CALL_STATE);
   const callStateRef = useRef(INITIAL_CALL_STATE);
@@ -185,6 +353,8 @@ export function CallProvider({ navigationRef, children }) {
   const noAnswerTimerRef = useRef(null);
   const connectionTimerRef = useRef(null);
   const callRetryTimerRef = useRef(null);
+  const slowServerTimerRef = useRef(null);
+  const callSessionRef = useRef(0);
   const durationTimerRef = useRef(null);
   const [socketRev, setSocketRev] = useState(0);
 
@@ -247,6 +417,10 @@ export function CallProvider({ navigationRef, children }) {
       clearInterval(statsWatchdogRef.current);
       statsWatchdogRef.current = null;
     }
+    if (slowServerTimerRef.current) {
+      clearTimeout(slowServerTimerRef.current);
+      slowServerTimerRef.current = null;
+    }
   }, []);
 
   const stopMediaTracks = useCallback(() => {
@@ -273,6 +447,7 @@ export function CallProvider({ navigationRef, children }) {
     try {
       stopSounds();
       clearAllTimers();
+      callSessionRef.current += 1;
       pendingAcceptRef.current = false;
       activeCallMessageIdRef.current = null;
       connectedAtRef.current = null;
@@ -589,10 +764,22 @@ export function CallProvider({ navigationRef, children }) {
       destroyPeer();
       return undefined;
     }
+    prefetchIceServers();
     if (isWebRTCAvailable) {
       createPeer(uid);
     }
-    return undefined;
+    const sub = AppState.addEventListener("change", (nextState) => {
+      if (nextState !== "active") return;
+      prefetchIceServers();
+      if (
+        isWebRTCAvailable &&
+        getPeerStatus() !== "open" &&
+        getPeerStatus() !== "id-taken"
+      ) {
+        createPeer(uid);
+      }
+    });
+    return () => sub?.remove?.();
   }, [user?._id, token]);
 
   useEffect(() => {
@@ -940,11 +1127,14 @@ export function CallProvider({ navigationRef, children }) {
       if (!curUser?._id || !peerUser?.id || !peerUser?.name) return;
 
       if (!isWebRTCAvailable) {
+        const err = new Error("WebRTC unavailable");
+        err.name = "NotSupportedError";
+        logCallFailure("media", err);
+        const mapped = mapCallError("media", err);
         showAlert({
           type: "warning",
-          title: "Calls require a dev build",
-          message:
-            "WebRTC native module is not available in this runtime. Use a custom dev build (expo run:android / eas build) to place calls.",
+          title: mapped.title,
+          message: mapped.message,
         });
         return;
       }
@@ -960,60 +1150,97 @@ export function CallProvider({ navigationRef, children }) {
 
       const perm = await requestCallPermissions(type);
       if (!perm.ok) {
+        const err = new Error(`Permission denied: ${perm.reason}`);
+        err.name = "NotAllowedError";
+        logCallFailure("media", err);
         showAlert({
           type: "warning",
           title: "Permission required",
-          message: `Please allow ${perm.reason} access in your device Settings to place ${
+          message: `Please allow microphone and camera access in your phone Settings to place ${
             type === "video" ? "video" : "voice"
           } calls.`,
         });
         return;
       }
 
-      try {
-        ensureSocketConnected(activeToken, curUser.username);
-        await waitForSocketConnected(3000);
-      } catch {
-        showAlert({
-          type: "danger",
-          title: "Could not connect to the server",
-          message: "Please check your internet connection and try again.",
-        });
-        return;
-      }
-
-      try {
-        await ensurePeerOpen(8000);
-      } catch {
-        showAlert({
-          type: "danger",
-          title: "Peer service unavailable",
-          message: "Call media service is not ready yet. Please try again.",
-        });
-        return;
-      }
-
+      const sessionId = ++callSessionRef.current;
       finalizedRef.current = false;
+      connectedAtRef.current = null;
       setCallState({
         ...INITIAL_CALL_STATE,
-        state: "outgoing",
+        state: "connecting",
         type,
         peerUser,
         conversationId: String(conversationId || ""),
         speaker: type === "video",
+        statusDetail: "",
       });
       navigateToCall();
       activateKeepAwakeAsync(KEEP_AWAKE_TAG).catch(() => {});
 
+      slowServerTimerRef.current = setTimeout(() => {
+        if (
+          callSessionRef.current === sessionId &&
+          callStateRef.current.state === "connecting"
+        ) {
+          setCallState((prev) =>
+            prev.state === "connecting"
+              ? { ...prev, statusDetail: "Server is waking up..." }
+              : prev
+          );
+        }
+      }, 2500);
+
+      let stage = "connect";
       try {
-        const md = getMediaDevices();
-        if (!md) throw new Error("WebRTC unavailable");
-        const stream = await md.getUserMedia(getMediaConstraints(type));
+        try {
+          ensureSocketConnected(activeToken, curUser.username);
+          await waitForSocketConnected(6000);
+        } catch (sockErr) {
+          stage = "invite";
+          sockErr.callStage = "invite";
+          throw sockErr;
+        }
+
+        if (callSessionRef.current !== sessionId) return;
+
+        stage = "peer";
+        await ensureCallReady(curUser._id, 12000);
+        if (callSessionRef.current !== sessionId) return;
+
+        stage = "media";
+        const { stream, effectiveType } = await acquireMediaWithFallback(
+          type,
+          confirm
+        );
+        if (callSessionRef.current !== sessionId) {
+          try {
+            stream.getTracks().forEach((t) => t.stop());
+          } catch {
+            // ignore
+          }
+          return;
+        }
+
+        if (slowServerTimerRef.current) {
+          clearTimeout(slowServerTimerRef.current);
+          slowServerTimerRef.current = null;
+        }
+
         localStreamRef.current = stream;
-        setCallState((prev) => ({ ...prev, localStream: stream }));
+        setCallState((prev) => ({
+          ...prev,
+          state: "outgoing",
+          type: effectiveType,
+          speaker: effectiveType === "video",
+          statusDetail: "",
+          localStream: stream,
+        }));
 
         const eventName =
-          type === "video" ? "outgoing-video-call" : "outgoing-voice-call";
+          effectiveType === "video"
+            ? "outgoing-video-call"
+            : "outgoing-voice-call";
         const invitePayload = {
           from: curUser.username,
           to: peerUser.name,
@@ -1021,23 +1248,52 @@ export function CallProvider({ navigationRef, children }) {
         };
 
         const sendInviteAttempt = (attempt) => {
+          if (
+            callSessionRef.current !== sessionId ||
+            callStateRef.current.state !== "outgoing"
+          ) {
+            return;
+          }
           const sock = getSocket();
           let acked = false;
           if (inviteAckTimerRef.current) {
             clearTimeout(inviteAckTimerRef.current);
           }
           inviteAckTimerRef.current = setTimeout(() => {
-            if (acked || callStateRef.current.state !== "outgoing") return;
-            if (attempt === 0) {
-              sendInviteAttempt(1);
+            if (
+              acked ||
+              callSessionRef.current !== sessionId ||
+              callStateRef.current.state !== "outgoing"
+            ) {
               return;
             }
+            if (attempt < 2) {
+              setCallState((prev) =>
+                prev.state === "outgoing"
+                  ? { ...prev, statusDetail: "Server is waking up..." }
+                  : prev
+              );
+              inviteAckTimerRef.current = setTimeout(() => {
+                sendInviteAttempt(attempt + 1);
+              }, 2000);
+              return;
+            }
+            const timeoutErr = new Error("Invite ack timeout");
+            logCallFailure("invite", timeoutErr);
             finalizeActiveRecord("failed");
             cleanupCall();
+            const mapped = mapCallError("invite", timeoutErr);
             showAlert({
               type: "danger",
-              title: "Could not connect to the server",
-              message: "The server did not respond in time. Please try again.",
+              title: mapped.title,
+              message: mapped.message,
+              buttons: [
+                { text: "Close", style: "cancel" },
+                {
+                  text: "Retry",
+                  onPress: () => startCall({ conversationId, peerUser, type }),
+                },
+              ],
             });
           }, 5000);
 
@@ -1047,6 +1303,7 @@ export function CallProvider({ navigationRef, children }) {
               clearTimeout(inviteAckTimerRef.current);
               inviteAckTimerRef.current = null;
             }
+            if (callSessionRef.current !== sessionId) return;
             if (ack?.offline && !ack?.pushed) {
               finalizeActiveRecord("cancelled");
               cleanupCall();
@@ -1058,17 +1315,32 @@ export function CallProvider({ navigationRef, children }) {
               return;
             }
             if (!ack?.ok || (!ack?.delivered && !ack?.pushed)) {
+              const ackErr = new Error("Invite not delivered");
+              logCallFailure("invite", ackErr);
               finalizeActiveRecord("cancelled");
               cleanupCall();
+              const mapped = mapCallError("invite", ackErr);
               showAlert({
                 type: "danger",
-                title: "Could not connect to the server",
-                message: "Unable to deliver call invite. Please try again.",
+                title: mapped.title,
+                message: mapped.message,
+                buttons: [
+                  { text: "Close", style: "cancel" },
+                  {
+                    text: "Retry",
+                    onPress: () =>
+                      startCall({ conversationId, peerUser, type }),
+                  },
+                ],
               });
               return;
             }
             if (ack?.delivered && callStateRef.current.state === "outgoing") {
-              setCallState((prev) => ({ ...prev, state: "ringing" }));
+              setCallState((prev) => ({
+                ...prev,
+                state: "ringing",
+                statusDetail: "",
+              }));
               startRingback();
             }
           });
@@ -1079,7 +1351,7 @@ export function CallProvider({ navigationRef, children }) {
         startCallRecord({
           from: curUser.username,
           to: peerUser.name,
-          type,
+          type: effectiveType,
         })
           .then((doc) => {
             if (doc?._id) {
@@ -1102,22 +1374,36 @@ export function CallProvider({ navigationRef, children }) {
             });
           }
         }, CALL_RING_TIMEOUT_MS);
-      } catch {
+      } catch (err) {
+        const errStage = err?.callStage || stage;
+        if (err?.name !== "CallCancelled") {
+          logCallFailure(errStage, err);
+        }
         finalizeActiveRecord("failed");
         cleanupCall();
+        if (err?.name === "CallCancelled") return;
+        const mapped = mapCallError(errStage, err);
         showAlert({
           type: "danger",
-          title: "Media error",
-          message:
-            type === "video"
-              ? "Could not access camera or microphone."
-              : "Could not access microphone.",
+          title: mapped.title,
+          message: mapped.message,
+          ...(mapped.canRetry
+            ? {
+                buttons: [
+                  { text: "Close", style: "cancel" },
+                  {
+                    text: "Retry",
+                    onPress: () => startCall({ conversationId, peerUser, type }),
+                  },
+                ],
+              }
+            : {}),
         });
       }
     },
     [
-      attachMediaCall,
       cleanupCall,
+      confirm,
       emitEndWithRetry,
       finalizeActiveRecord,
       navigateToCall,
@@ -1132,8 +1418,31 @@ export function CallProvider({ navigationRef, children }) {
     if (cur.state !== "incoming" || !curUser?._id) return;
 
     stopSounds();
+    if (!isWebRTCAvailable) {
+      const err = new Error("WebRTC unavailable");
+      err.name = "NotSupportedError";
+      logCallFailure("media", err);
+      if (cur.peerUser?.name) {
+        getSocket()?.emit(
+          cur.type === "video" ? "reject-video-call" : "reject-voice-call",
+          { from: curUser.username, to: cur.peerUser.name }
+        );
+      }
+      cleanupCall();
+      const mapped = mapCallError("media", err);
+      showAlert({
+        type: "warning",
+        title: mapped.title,
+        message: mapped.message,
+      });
+      return;
+    }
+
     const perm = await requestCallPermissions(cur.type);
     if (!perm.ok) {
+      const err = new Error(`Permission denied: ${perm.reason}`);
+      err.name = "NotAllowedError";
+      logCallFailure("media", err);
       if (cur.peerUser?.name) {
         getSocket()?.emit(
           cur.type === "video" ? "reject-video-call" : "reject-voice-call",
@@ -1144,26 +1453,43 @@ export function CallProvider({ navigationRef, children }) {
       showAlert({
         type: "warning",
         title: "Permission required",
-        message: `Please allow ${perm.reason} access in your device Settings to answer ${
+        message: `Please allow microphone and camera access in your phone Settings to answer ${
           cur.type === "video" ? "video" : "voice"
         } calls.`,
       });
       return;
     }
 
+    const sessionId = ++callSessionRef.current;
+    connectedAtRef.current = null;
     setCallState((prev) => ({
       ...prev,
       state: "connecting",
       speaker: cur.type === "video",
+      statusDetail: "",
       isMinimized: false,
     }));
     navigateToCall();
     activateKeepAwakeAsync(KEEP_AWAKE_TAG).catch(() => {});
 
+    slowServerTimerRef.current = setTimeout(() => {
+      if (
+        callSessionRef.current === sessionId &&
+        callStateRef.current.state === "connecting"
+      ) {
+        setCallState((prev) =>
+          prev.state === "connecting"
+            ? { ...prev, statusDetail: "Server is waking up..." }
+            : prev
+        );
+      }
+    }, 2500);
+
     if (!connectionTimerRef.current) {
       connectionTimerRef.current = setTimeout(() => {
         const c = callStateRef.current;
         if (c.state !== "connected" && c.state !== "idle") {
+          logCallFailure("connect", new Error("Connection timeout"));
           finalizeActiveRecord("failed");
           if (c.peerUser?.name) {
             emitEndWithRetry(c.type, c.peerUser.name);
@@ -1173,29 +1499,59 @@ export function CallProvider({ navigationRef, children }) {
       }, 20000);
     }
 
+    let stage = "peer";
     try {
-      const md = getMediaDevices();
-      if (!md) throw new Error("WebRTC unavailable");
-      const stream = await md.getUserMedia(getMediaConstraints(cur.type));
+      await ensureCallReady(curUser._id, 12000);
+      if (callSessionRef.current !== sessionId) return;
+
+      stage = "media";
+      const { stream, effectiveType } = await acquireMediaWithFallback(
+        cur.type,
+        confirm
+      );
+      if (callSessionRef.current !== sessionId) {
+        try {
+          stream.getTracks().forEach((t) => t.stop());
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      if (slowServerTimerRef.current) {
+        clearTimeout(slowServerTimerRef.current);
+        slowServerTimerRef.current = null;
+      }
+
       localStreamRef.current = stream;
-      setCallState((prev) => ({ ...prev, localStream: stream }));
+      setCallState((prev) => ({
+        ...prev,
+        type: effectiveType,
+        speaker: effectiveType === "video",
+        statusDetail: "",
+        localStream: stream,
+      }));
 
       if (cur.peerUser?.name) {
         getSocket()?.emit("accept-incoming-call", {
           to: cur.peerUser.name,
-          callType: cur.type,
+          callType: effectiveType,
           peerId: getMyPeerId() || `rq-${curUser._id}`,
         });
       }
 
       if (incomingMediaCallRef.current) {
         incomingMediaCallRef.current.answer(stream);
-        attachMediaCall(incomingMediaCallRef.current, cur.type);
+        attachMediaCall(incomingMediaCallRef.current, effectiveType);
         incomingMediaCallRef.current = null;
       } else {
         pendingAcceptRef.current = true;
       }
-    } catch {
+    } catch (err) {
+      const errStage = err?.callStage || stage;
+      if (err?.name !== "CallCancelled") {
+        logCallFailure(errStage, err);
+      }
       if (cur.peerUser?.name) {
         getSocket()?.emit(
           cur.type === "video" ? "reject-video-call" : "reject-voice-call",
@@ -1203,15 +1559,18 @@ export function CallProvider({ navigationRef, children }) {
         );
       }
       cleanupCall();
+      if (err?.name === "CallCancelled") return;
+      const mapped = mapCallError(errStage, err);
       showAlert({
         type: "danger",
-        title: "Media error",
-        message: "Could not access microphone or camera.",
+        title: mapped.title,
+        message: mapped.message,
       });
     }
   }, [
     attachMediaCall,
     cleanupCall,
+    confirm,
     emitEndWithRetry,
     finalizeActiveRecord,
     navigateToCall,

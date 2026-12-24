@@ -7,32 +7,49 @@ const { findHrmsUsersByIds } = require("./hrmsIdentityResolver");
 
 let fcmMessaging = null;
 let fcmInitAttempted = false;
+let fcmProjectId = "";
 
 function getFcmMessaging() {
   if (fcmInitAttempted) return fcmMessaging;
   fcmInitAttempted = true;
   const rawB64 = String(process.env.FIREBASE_SERVICE_ACCOUNT_BASE64 || "").trim();
   if (!rawB64) {
-    console.warn("[fcm] FIREBASE_SERVICE_ACCOUNT_BASE64 not set; mobile push disabled");
+    console.warn("[push] fcm disabled reason=missing-env");
+    return null;
+  }
+  let serviceAccount = null;
+  try {
+    const jsonStr = Buffer.from(rawB64, "base64").toString("utf8");
+    serviceAccount = JSON.parse(jsonStr);
+  } catch {
+    console.warn("[push] fcm disabled reason=invalid-json");
+    fcmMessaging = null;
     return null;
   }
   try {
-    const jsonStr = Buffer.from(rawB64, "base64").toString("utf8");
-    const serviceAccount = JSON.parse(jsonStr);
     if (!admin.apps.length) {
       admin.initializeApp({
         credential: admin.credential.cert(serviceAccount),
       });
     }
     fcmMessaging = admin.messaging();
+    fcmProjectId = String(serviceAccount?.project_id || "");
+    console.log(`[push] fcm initialized projectId=${fcmProjectId}`);
   } catch {
-    console.warn("[fcm] Invalid FIREBASE_SERVICE_ACCOUNT_BASE64; mobile push disabled");
+    console.warn("[push] fcm disabled reason=init-error");
     fcmMessaging = null;
+    fcmProjectId = "";
   }
   return fcmMessaging;
 }
 
-const deviceForegroundMap = new Map(); // deviceId -> { userId, foreground, socketId }
+function getFcmProjectId() {
+  getFcmMessaging();
+  return fcmProjectId;
+}
+
+const FOREGROUND_FRESH_MS = 60000;
+const deviceForegroundMap = new Map(); // deviceId -> { userId, foreground, socketId, updatedAt }
 
 function setDeviceForeground(deviceId, userId, socketId, foreground) {
   const did = String(deviceId || "").trim();
@@ -42,6 +59,7 @@ function setDeviceForeground(deviceId, userId, socketId, foreground) {
     userId: uid,
     foreground: Boolean(foreground),
     socketId: String(socketId || ""),
+    updatedAt: Date.now(),
   });
 }
 
@@ -50,21 +68,37 @@ function clearSocketForeground(socketId) {
   if (!sid) return;
   for (const [did, entry] of deviceForegroundMap.entries()) {
     if (entry.socketId === sid) {
-      deviceForegroundMap.set(did, { ...entry, foreground: false });
+      deviceForegroundMap.set(did, {
+        ...entry,
+        foreground: false,
+        updatedAt: Date.now(),
+      });
     }
   }
 }
 
+function isFreshForegroundEntry(entry) {
+  if (!entry || entry.foreground !== true) return false;
+  if (Date.now() - Number(entry.updatedAt || 0) >= FOREGROUND_FRESH_MS) {
+    return false;
+  }
+  if (ioRef && entry.socketId) {
+    const sock = ioRef.sockets?.sockets?.get(entry.socketId);
+    if (!sock || !sock.connected) return false;
+  }
+  return true;
+}
+
 function isDeviceForeground(deviceId) {
   const entry = deviceForegroundMap.get(String(deviceId || "").trim());
-  return Boolean(entry?.foreground);
+  return isFreshForegroundEntry(entry);
 }
 
 function hasUserForegroundDevice(userId) {
   const uid = String(userId || "").trim();
   if (!uid) return false;
   for (const entry of deviceForegroundMap.values()) {
-    if (entry.userId === uid && entry.foreground) return true;
+    if (entry.userId === uid && isFreshForegroundEntry(entry)) return true;
   }
   return false;
 }
@@ -185,7 +219,9 @@ async function sendWebPushToUsers(recipientIds, payloadObj) {
 
 async function sendFcmMulticast({ tokens = [], notification, data = {}, android }) {
   const messaging = getFcmMessaging();
-  if (!messaging || !Array.isArray(tokens) || tokens.length === 0) return { sent: 0 };
+  if (!messaging || !Array.isArray(tokens) || tokens.length === 0) {
+    return { sent: 0, failed: 0, errorCodes: [] };
+  }
 
   const stringData = {};
   for (const [k, v] of Object.entries(data || {})) {
@@ -203,12 +239,15 @@ async function sendFcmMulticast({ tokens = [], notification, data = {}, android 
     });
 
     const invalidTokens = [];
+    const errorCodes = [];
     resp.responses.forEach((r, idx) => {
       if (!r.success) {
-        const code = r.error?.code || "";
+        const code = String(r.error?.code || "unknown");
+        errorCodes.push(code);
         if (
           code === "messaging/registration-token-not-registered" ||
-          code === "messaging/invalid-registration-token"
+          code === "messaging/invalid-registration-token" ||
+          code === "messaging/invalid-argument"
         ) {
           invalidTokens.push(tokens[idx]);
         }
@@ -218,10 +257,35 @@ async function sendFcmMulticast({ tokens = [], notification, data = {}, android 
     if (invalidTokens.length > 0) {
       await DeviceToken.deleteMany({ token: { $in: invalidTokens } }).catch(() => {});
     }
-    return { sent: resp.successCount || 0 };
-  } catch {
-    return { sent: 0 };
+    return {
+      sent: resp.successCount || 0,
+      failed: resp.failureCount || 0,
+      errorCodes,
+    };
+  } catch (err) {
+    return {
+      sent: 0,
+      failed: tokens.length,
+      errorCodes: [String(err?.code || "send-failed")],
+    };
   }
+}
+
+function logPushDispatch({
+  kind,
+  recipients = 0,
+  tokens = 0,
+  skippedForeground = 0,
+  sent = 0,
+  failed = 0,
+  errorCodes = [],
+}) {
+  const codesStr = Array.isArray(errorCodes) && errorCodes.length > 0
+    ? Array.from(new Set(errorCodes)).join(",")
+    : "none";
+  console.log(
+    `[push] kind=${kind} recipients=${recipients} tokens=${tokens} skippedForeground=${skippedForeground} sent=${sent} failed=${failed} codes=${codesStr}`
+  );
 }
 
 async function sendFcmMessageNotifications({
@@ -243,12 +307,19 @@ async function sendFcmMessageNotifications({
       .select("userId token deviceId prefs")
       .lean();
 
-    if (!deviceDocs.length) return;
+    if (!deviceDocs.length) {
+      logPushDispatch({ kind: "message", recipients: recipientIds.length, tokens: 0 });
+      return;
+    }
 
     const previewTokens = [];
     const hiddenTokens = [];
+    let skippedForeground = 0;
     for (const dt of deviceDocs) {
-      if (isDeviceForeground(dt.deviceId)) continue;
+      if (isDeviceForeground(dt.deviceId)) {
+        skippedForeground += 1;
+        continue;
+      }
       if (dt.prefs?.showPreview === false) hiddenTokens.push(dt.token);
       else previewTokens.push(dt.token);
     }
@@ -268,7 +339,8 @@ async function sendFcmMessageNotifications({
     const androidCfg = {
       priority: "high",
       notification: {
-        channelId: "messages",
+        channelId: "messages_v2",
+        sound: "default",
         tag: String(conversationId),
       },
     };
@@ -294,9 +366,19 @@ async function sendFcmMessageNotifications({
         })
       );
     }
-    if (tasks.length > 0) {
-      await Promise.allSettled(tasks);
-    }
+    const results = tasks.length > 0 ? await Promise.all(tasks) : [];
+    const totalSent = results.reduce((s, r) => s + (r?.sent || 0), 0);
+    const totalFailed = results.reduce((s, r) => s + (r?.failed || 0), 0);
+    const allCodes = results.flatMap((r) => r?.errorCodes || []);
+    logPushDispatch({
+      kind: "message",
+      recipients: recipientIds.length,
+      tokens: previewTokens.length + hiddenTokens.length,
+      skippedForeground,
+      sent: totalSent,
+      failed: totalFailed,
+      errorCodes: allCodes,
+    });
   } catch {
     // fire-and-forget
   }
@@ -354,9 +436,18 @@ async function sendFcmCallInvite({
         priority: "high",
         ttl: Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0 ? Number(ttlMs) : 40000,
         notification: {
-          channelId: "calls",
+          channelId: "calls_v2",
+          sound: "default",
         },
       },
+    });
+    logPushDispatch({
+      kind: "call",
+      recipients: 1,
+      tokens: tokens.length,
+      sent: res.sent,
+      failed: res.failed,
+      errorCodes: res.errorCodes,
     });
     return res.sent > 0;
   } catch {
@@ -375,8 +466,9 @@ async function sendFcmCallCancelled({ calleeId, callerId = "" }) {
       .select("token")
       .lean();
     if (!docs.length) return;
-    await sendFcmMulticast({
-      tokens: docs.map((d) => d.token).filter(Boolean),
+    const tokens = docs.map((d) => d.token).filter(Boolean);
+    const res = await sendFcmMulticast({
+      tokens,
       data: {
         type: "call-cancelled",
         callerId: String(callerId || ""),
@@ -384,6 +476,14 @@ async function sendFcmCallCancelled({ calleeId, callerId = "" }) {
       android: {
         priority: "high",
       },
+    });
+    logPushDispatch({
+      kind: "call-cancel",
+      recipients: 1,
+      tokens: tokens.length,
+      sent: res.sent,
+      failed: res.failed,
+      errorCodes: res.errorCodes,
     });
   } catch {
     // ignore
@@ -397,7 +497,11 @@ async function sendFcmMissedCall({
   conversationId = "",
 }) {
   const uid = String(calleeId || "").trim();
-  if (!uid || hasUserForegroundDevice(uid)) return;
+  if (!uid) return;
+  if (hasUserForegroundDevice(uid)) {
+    logPushDispatch({ kind: "missed", recipients: 1, tokens: 0, skippedForeground: 1 });
+    return;
+  }
   try {
     const docs = await DeviceToken.find({
       userId: uid,
@@ -406,8 +510,9 @@ async function sendFcmMissedCall({
       .select("token")
       .lean();
     if (!docs.length) return;
-    await sendFcmMulticast({
-      tokens: docs.map((d) => d.token).filter(Boolean),
+    const tokens = docs.map((d) => d.token).filter(Boolean);
+    const res = await sendFcmMulticast({
+      tokens,
       notification: {
         title: String(callerName || "Missed call"),
         body: callType === "video" ? "Missed video call" : "Missed voice call",
@@ -419,9 +524,19 @@ async function sendFcmMissedCall({
       android: {
         priority: "high",
         notification: {
-          channelId: "messages",
+          channelId: "messages_v2",
+          sound: "default",
+          ...(conversationId ? { tag: String(conversationId) } : {}),
         },
       },
+    });
+    logPushDispatch({
+      kind: "missed",
+      recipients: 1,
+      tokens: tokens.length,
+      sent: res.sent,
+      failed: res.failed,
+      errorCodes: res.errorCodes,
     });
   } catch {
     // ignore
@@ -584,63 +699,44 @@ async function sendFcmTestPush({ tokens = [] }) {
   if (!Array.isArray(tokens) || tokens.length === 0) {
     return { fcmConfigured: true, sent: 0, failed: 0, errorCodes: [] };
   }
-  try {
-    const resp = await messaging.sendEachForMulticast({
-      tokens,
+  const res = await sendFcmMulticast({
+    tokens,
+    notification: {
+      title: "Requin Chat",
+      body: "Test notification",
+    },
+    data: {
+      type: "test",
+    },
+    android: {
+      priority: "high",
       notification: {
-        title: "Requin Chat",
-        body: "Test notification",
+        channelId: "messages_v2",
+        sound: "default",
       },
-      data: {
-        type: "test",
-      },
-      android: {
-        priority: "high",
-        notification: {
-          channelId: "messages",
-        },
-      },
-    });
-
-    const invalidTokens = [];
-    const errorCodes = [];
-    resp.responses.forEach((r, idx) => {
-      if (!r.success) {
-        const code = String(r.error?.code || "unknown");
-        errorCodes.push(code);
-        if (
-          code === "messaging/registration-token-not-registered" ||
-          code === "messaging/invalid-registration-token"
-        ) {
-          invalidTokens.push(tokens[idx]);
-        }
-      }
-    });
-
-    if (invalidTokens.length > 0) {
-      await DeviceToken.deleteMany({ token: { $in: invalidTokens } }).catch(() => {});
-    }
-
-    return {
-      fcmConfigured: true,
-      sent: resp.successCount || 0,
-      failed: resp.failureCount || 0,
-      errorCodes,
-    };
-  } catch (err) {
-    return {
-      fcmConfigured: true,
-      sent: 0,
-      failed: tokens.length,
-      errorCodes: [String(err?.code || "send-failed")],
-    };
-  }
+    },
+  });
+  logPushDispatch({
+    kind: "test",
+    recipients: 1,
+    tokens: tokens.length,
+    sent: res.sent,
+    failed: res.failed,
+    errorCodes: res.errorCodes,
+  });
+  return {
+    fcmConfigured: true,
+    sent: res.sent,
+    failed: res.failed,
+    errorCodes: res.errorCodes,
+  };
 }
 
 module.exports = {
   setSocketContext,
   isPushConfigured,
   isFcmConfigured,
+  getFcmProjectId,
   getVapidPublicKey,
   buildNotificationPreview,
   createAndDispatchNotifications,

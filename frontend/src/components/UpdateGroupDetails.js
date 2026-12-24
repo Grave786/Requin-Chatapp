@@ -11,6 +11,7 @@ import {
   updateGroupRoute,
 } from "../utilis/APIRoutes";
 import { ModalShell, Avatar, IconButton, ConfirmDialog } from "./ui";
+import { isResolvableProfile, openUserProfile } from "../api/chatUsers";
 
 const GroupDetails = ({
   openGroupDetails,
@@ -409,16 +410,44 @@ console.log("newMember", newMember);
                   key={member.userId?._id}
                   className="flex items-center justify-between px-3 py-2.5"
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <Avatar
-                      src={member?.userId?.profilePicture}
-                      name={member?.userId?.username || ""}
-                      size={30}
-                    />
-                    <span className="text-sm text-rq-text truncate">
-                      {member?.userId?.username}
-                    </span>
-                  </div>
+                  {isResolvableProfile(
+                    member?.userId?._id,
+                    member?.userId?.username
+                  ) ? (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openUserProfile({
+                          id: member.userId._id,
+                          name: member.userId.username,
+                          avatar: member.userId.profilePicture,
+                        });
+                      }}
+                      aria-label={`View profile of ${member.userId.username}`}
+                      className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rq-accent rounded-lg"
+                    >
+                      <Avatar
+                        src={member?.userId?.profilePicture}
+                        name={member?.userId?.username || ""}
+                        size={30}
+                      />
+                      <span className="text-sm text-rq-text truncate hover:underline">
+                        {member?.userId?.username}
+                      </span>
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Avatar
+                        src={member?.userId?.profilePicture}
+                        name={member?.userId?.username || ""}
+                        size={30}
+                      />
+                      <span className="text-sm text-rq-text truncate">
+                        {member?.userId?.username}
+                      </span>
+                    </div>
+                  )}
                   {member?.userId?._id === currentChat?.groupAdmin?._id ? (
                     <span className="bg-rq-accent-soft text-rq-accent text-[11px] font-medium px-2 py-0.5 rounded-full">
                       Group Admin

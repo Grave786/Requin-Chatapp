@@ -14,14 +14,24 @@ import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../theme/theme";
 import { useAlert } from "../components/AppAlert";
 import { getFriendlyError } from "../api/client";
-import { getDevicePrefsApi, updateDevicePrefsApi } from "../api/devices";
+import {
+  getDevicePrefsApi,
+  getDeviceStatusApi,
+  sendTestPushApi,
+  updateDevicePrefsApi,
+} from "../api/devices";
 import { PUSH_ENABLED } from "../config/features";
 import {
   ensurePermission,
   getDeviceId,
   getNotificationPermissionStatus,
+  hasLocalPushToken,
+  isPushNotificationsAvailable,
   registerDevice,
+  scheduleLocalTestNotification,
+  setupNotificationChannels,
 } from "../notifications/pushClient";
+import { formatMessageTime } from "../utils/format";
 import ScreenHeader from "../components/ScreenHeader";
 
 export default function NotificationSettingsScreen({ navigation }) {
@@ -37,22 +47,34 @@ export default function NotificationSettingsScreen({ navigation }) {
   });
   const [loading, setLoading] = useState(true);
   const [deviceId, setDeviceId] = useState("");
+  const [diag, setDiag] = useState({
+    runtimeSupported: isPushNotificationsAvailable(),
+    hasToken: false,
+    serverStatus: null,
+  });
+  const [fixing, setFixing] = useState(false);
+  const [testing, setTesting] = useState(false);
 
   const loadState = useCallback(async () => {
-    if (!PUSH_ENABLED) {
-      setLoading(false);
-      return;
-    }
     setLoading(true);
     try {
-      const [pStatus, did] = await Promise.all([
-        getNotificationPermissionStatus(),
-        getDeviceId(),
+      const did = await getDeviceId();
+      setDeviceId(did);
+      const [pStatus, tokenOk, serverPrefs, serverStatus] = await Promise.all([
+        PUSH_ENABLED
+          ? getNotificationPermissionStatus()
+          : Promise.resolve({ granted: false, canAskAgain: false }),
+        PUSH_ENABLED ? hasLocalPushToken() : Promise.resolve(false),
+        PUSH_ENABLED ? getDevicePrefsApi(did).catch(() => null) : Promise.resolve(null),
+        getDeviceStatusApi(did).catch(() => null),
       ]);
       setPerm(pStatus);
-      setDeviceId(did);
-      const serverPrefs = await getDevicePrefsApi(did);
-      setPrefs(serverPrefs);
+      if (serverPrefs) setPrefs(serverPrefs);
+      setDiag({
+        runtimeSupported: isPushNotificationsAvailable(),
+        hasToken: Boolean(tokenOk),
+        serverStatus,
+      });
     } catch {
       // keep defaults
     } finally {
@@ -65,7 +87,6 @@ export default function NotificationSettingsScreen({ navigation }) {
   }, [loadState]);
 
   const handleRequestPermission = async () => {
-    if (!PUSH_ENABLED) return;
     if (!perm.granted && perm.canAskAgain === false) {
       await Linking.openSettings();
       return;
@@ -73,12 +94,93 @@ export default function NotificationSettingsScreen({ navigation }) {
     const res = await ensurePermission();
     setPerm(res);
     if (res.granted) {
-      await registerDevice({ force: true });
+      await registerDevice({ force: true, retries: 3 });
+      await loadState();
+    }
+  };
+
+  const handleFixRegistration = async () => {
+    if (fixing) return;
+    setFixing(true);
+    try {
+      if (!perm.granted && perm.canAskAgain === false) {
+        await Linking.openSettings();
+        return;
+      }
+      await setupNotificationChannels();
+      const res = await ensurePermission();
+      setPerm(res);
+      if (res.granted) {
+        await registerDevice({ force: true, retries: 3 });
+      }
+      await loadState();
+    } catch (err) {
+      showAlert({
+        type: "danger",
+        title: "Registration failed",
+        message: getFriendlyError(err),
+      });
+    } finally {
+      setFixing(false);
+    }
+  };
+
+  const handleSendTestPush = async () => {
+    if (testing) return;
+    setTesting(true);
+    try {
+      const did = deviceId || (await getDeviceId());
+      const res = await sendTestPushApi({ deviceId: did, delaySec: 8 });
+      if (res?.fcmConfigured === false) {
+        showAlert({
+          type: "warning",
+          title: "Server push not configured",
+          message: "Server push is not configured (admin: Firebase key).",
+        });
+      } else {
+        showAlert({
+          type: "info",
+          title: "Server test scheduled",
+          message: "Put the app in the background now",
+        });
+      }
+    } catch (err) {
+      showAlert({
+        type: "danger",
+        title: "Test failed",
+        message: getFriendlyError(err),
+      });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const handleLocalTest = async () => {
+    try {
+      const ok = await scheduleLocalTestNotification();
+      if (!ok) {
+        showAlert({
+          type: "warning",
+          title: "Unavailable",
+          message: "Use the installed Requin Chat app, not Expo Go.",
+        });
+        return;
+      }
+      showAlert({
+        type: "info",
+        title: "Local test scheduled",
+        message: "Put the app in the background now",
+      });
+    } catch (err) {
+      showAlert({
+        type: "danger",
+        title: "Local test failed",
+        message: getFriendlyError(err),
+      });
     }
   };
 
   const handleToggle = async (key, nextVal) => {
-    if (!PUSH_ENABLED) return;
     const prev = prefs;
     const updated = { ...prefs, [key]: nextVal };
     setPrefs(updated);
@@ -116,11 +218,56 @@ export default function NotificationSettingsScreen({ navigation }) {
     },
   ];
 
+  const serverStatus = diag.serverStatus;
+  const diagRows = [
+    {
+      key: "runtime",
+      label: "Runtime supports push",
+      ok: diag.runtimeSupported,
+      hint: "Use the installed Requin Chat app, not Expo Go",
+    },
+    {
+      key: "perm",
+      label: "OS permission",
+      ok: Boolean(perm.granted),
+      hint: "Allow notifications in phone settings",
+    },
+    {
+      key: "token",
+      label: "Token obtained on this device",
+      ok: diag.hasToken,
+      hint: "Tap Fix registration to fetch a push token",
+    },
+    {
+      key: "registered",
+      label: "Registered on the server",
+      ok: Boolean(serverStatus?.thisDeviceRegistered),
+      hint: "Not registered: tap Fix registration",
+    },
+    {
+      key: "fcm",
+      label: serverStatus?.projectId
+        ? `Server push configured (${serverStatus.projectId})`
+        : "Server push configured",
+      ok: Boolean(serverStatus?.fcmConfigured),
+      hint: "Server push is not configured (admin: Firebase key)",
+    },
+  ];
+  const lastTest = serverStatus?.lastTest || null;
+
   return (
     <View style={[styles.container, { backgroundColor: theme.background }]}>
       <ScreenHeader
         title="Notifications"
         onBack={() => navigation.goBack()}
+        right={[
+          {
+            key: "refresh",
+            icon: "refresh",
+            label: "Refresh status",
+            onPress: loadState,
+          },
+        ]}
       />
 
       <ScrollView
@@ -129,98 +276,64 @@ export default function NotificationSettingsScreen({ navigation }) {
           { paddingBottom: Math.max(insets.bottom, 20) + 16 },
         ]}
       >
-        {!PUSH_ENABLED ? (
-          <View
-            style={[
-              styles.statusCard,
-              { backgroundColor: theme.surface, borderColor: theme.border },
-            ]}
-          >
-            <View style={styles.statusHeader}>
-              <View
-                style={[
-                  styles.statusIcon,
-                  { backgroundColor: `${theme.primary}1F` },
-                ]}
+        <View
+          style={[
+            styles.statusCard,
+            { backgroundColor: theme.surface, borderColor: theme.border },
+          ]}
+        >
+          <View style={styles.statusHeader}>
+            <View
+              style={[
+                styles.statusIcon,
+                {
+                  backgroundColor: perm.granted
+                    ? `${theme.success}1F`
+                    : `${theme.danger}1F`,
+                },
+              ]}
+            >
+              <Ionicons
+                name={
+                  perm.granted
+                    ? "notifications-outline"
+                    : "notifications-off-outline"
+                }
+                size={22}
+                color={perm.granted ? theme.success : theme.danger}
+              />
+            </View>
+            <View style={styles.statusBody}>
+              <Text style={[styles.statusTitle, { color: theme.text }]}>
+                {perm.granted
+                  ? "Notifications enabled"
+                  : "Notifications are off"}
+              </Text>
+              <Text
+                style={[styles.statusSub, { color: theme.textSecondary }]}
               >
-                <Ionicons
-                  name="information-circle-outline"
-                  size={22}
-                  color={theme.primary}
-                />
-              </View>
-              <View style={styles.statusBody}>
-                <Text style={[styles.statusTitle, { color: theme.text }]}>
-                  Unavailable in Expo Go
-                </Text>
-                <Text
-                  style={[styles.statusSub, { color: theme.textSecondary }]}
-                >
-                  Push notifications work only in the installed Requin Chat app (development build or APK), not in Expo Go.
-                </Text>
-              </View>
+                {perm.granted
+                  ? "You will receive message and call alerts on this device."
+                  : perm.canAskAgain === false
+                  ? "Permission is blocked in system settings."
+                  : "Allow notifications to receive alerts."}
+              </Text>
             </View>
           </View>
-        ) : (
-          <View
-            style={[
-              styles.statusCard,
-              { backgroundColor: theme.surface, borderColor: theme.border },
-            ]}
-          >
-            <View style={styles.statusHeader}>
-              <View
-                style={[
-                  styles.statusIcon,
-                  {
-                    backgroundColor: perm.granted
-                      ? `${theme.success}1F`
-                      : `${theme.danger}1F`,
-                  },
-                ]}
-              >
-                <Ionicons
-                  name={
-                    perm.granted
-                      ? "notifications-outline"
-                      : "notifications-off-outline"
-                  }
-                  size={22}
-                  color={perm.granted ? theme.success : theme.danger}
-                />
-              </View>
-              <View style={styles.statusBody}>
-                <Text style={[styles.statusTitle, { color: theme.text }]}>
-                  {perm.granted
-                    ? "Notifications enabled"
-                    : "Notifications are off"}
-                </Text>
-                <Text
-                  style={[styles.statusSub, { color: theme.textSecondary }]}
-                >
-                  {perm.granted
-                    ? "You will receive message and call alerts on this device."
-                    : perm.canAskAgain === false
-                    ? "Permission is blocked in system settings."
-                    : "Allow notifications to receive alerts."}
-                </Text>
-              </View>
-            </View>
 
-            {!perm.granted ? (
-              <Pressable
-                onPress={handleRequestPermission}
-                style={[styles.permBtn, { backgroundColor: theme.primary }]}
-              >
-                <Text style={styles.permBtnText}>
-                  {perm.canAskAgain === false
-                    ? "Open system settings"
-                    : "Allow notifications"}
-                </Text>
-              </Pressable>
-            ) : null}
-          </View>
-        )}
+          {!perm.granted && PUSH_ENABLED ? (
+            <Pressable
+              onPress={handleRequestPermission}
+              style={[styles.permBtn, { backgroundColor: theme.primary }]}
+            >
+              <Text style={styles.permBtnText}>
+                {perm.canAskAgain === false
+                  ? "Open system settings"
+                  : "Allow notifications"}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
 
         <View
           style={[
@@ -265,13 +378,126 @@ export default function NotificationSettingsScreen({ navigation }) {
                 <Switch
                   value={Boolean(prefs[r.key])}
                   onValueChange={(val) => handleToggle(r.key, val)}
-                  disabled={!PUSH_ENABLED}
                   trackColor={{ false: theme.border, true: theme.primary }}
                   thumbColor="#FFFFFF"
                 />
               </View>
             ))
           )}
+        </View>
+
+        <View
+          style={[
+            styles.diagCard,
+            { backgroundColor: theme.surface, borderColor: theme.border },
+          ]}
+        >
+          <Text style={[styles.diagTitle, { color: theme.text }]}>
+            Push diagnostics
+          </Text>
+
+          {diagRows.map((d) => (
+            <View key={d.key} style={styles.diagRow}>
+              <Ionicons
+                name={d.ok ? "checkmark-circle" : "close-circle"}
+                size={19}
+                color={d.ok ? theme.success : theme.danger}
+              />
+              <View style={styles.diagBody}>
+                <Text style={[styles.diagLabel, { color: theme.text }]}>
+                  {d.label}
+                </Text>
+                {!d.ok ? (
+                  <Text style={[styles.diagHint, { color: theme.textSecondary }]}>
+                    {d.hint}
+                  </Text>
+                ) : null}
+              </View>
+            </View>
+          ))}
+
+          {lastTest ? (
+            <Text style={[styles.lastTestText, { color: theme.textSecondary }]}>
+              {`Last test (${formatMessageTime(lastTest.at)}): sent ${lastTest.sent}, failed ${lastTest.failed}`}
+              {Array.isArray(lastTest.errorCodes) && lastTest.errorCodes.length > 0
+                ? ` · ${lastTest.errorCodes.join(", ")}`
+                : ""}
+            </Text>
+          ) : null}
+
+          <View style={styles.diagActions}>
+            <Pressable
+              onPress={handleLocalTest}
+              style={[
+                styles.diagBtn,
+                {
+                  backgroundColor: theme.surfaceAlt,
+                  borderColor: theme.border,
+                  borderWidth: StyleSheet.hairlineWidth,
+                },
+              ]}
+            >
+              <Text style={[styles.diagBtnTextAlt, { color: theme.text }]}>
+                Local test
+              </Text>
+            </Pressable>
+
+            <Pressable
+              onPress={handleSendTestPush}
+              disabled={testing}
+              style={[
+                styles.diagBtn,
+                {
+                  backgroundColor: theme.primary,
+                  opacity: testing ? 0.7 : 1,
+                },
+              ]}
+            >
+              <Text style={styles.diagBtnText}>
+                {testing ? "Scheduling..." : "Server test"}
+              </Text>
+            </Pressable>
+          </View>
+
+          <View style={styles.diagActions}>
+            <Pressable
+              onPress={handleFixRegistration}
+              disabled={fixing}
+              style={[
+                styles.diagBtn,
+                {
+                  backgroundColor: theme.surfaceAlt,
+                  borderColor: theme.border,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  opacity: fixing ? 0.7 : 1,
+                },
+              ]}
+            >
+              <Text style={[styles.diagBtnTextAlt, { color: theme.text }]}>
+                {fixing ? "Fixing..." : "Fix registration"}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              onPress={() => Linking.openSettings()}
+              style={[
+                styles.diagBtn,
+                {
+                  backgroundColor: theme.surfaceAlt,
+                  borderColor: theme.border,
+                  borderWidth: StyleSheet.hairlineWidth,
+                },
+              ]}
+            >
+              <Text style={[styles.diagBtnTextAlt, { color: theme.text }]}>
+                Open phone settings
+              </Text>
+            </Pressable>
+          </View>
+
+          <Text style={[styles.bgNote, { color: theme.textSecondary }]}>
+            Test with the app in the background
+          </Text>
         </View>
       </ScrollView>
     </View>
@@ -354,5 +580,62 @@ const styles = StyleSheet.create({
   },
   rowSub: {
     fontSize: 12,
+  },
+  diagCard: {
+    borderRadius: 16,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 16,
+    gap: 10,
+  },
+  diagTitle: {
+    fontSize: 15,
+    fontWeight: "700",
+    marginBottom: 2,
+  },
+  diagRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 10,
+  },
+  diagBody: {
+    flex: 1,
+    gap: 2,
+  },
+  diagLabel: {
+    fontSize: 13.5,
+    fontWeight: "600",
+  },
+  diagHint: {
+    fontSize: 12,
+  },
+  lastTestText: {
+    fontSize: 12,
+    marginTop: 2,
+  },
+  diagActions: {
+    flexDirection: "row",
+    gap: 10,
+    marginTop: 4,
+  },
+  diagBtn: {
+    flex: 1,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  diagBtnText: {
+    color: "#FFFFFF",
+    fontSize: 13,
+    fontWeight: "700",
+  },
+  diagBtnTextAlt: {
+    fontSize: 13,
+    fontWeight: "700",
+  },
+  bgNote: {
+    fontSize: 11.5,
+    textAlign: "center",
   },
 });

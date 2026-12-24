@@ -13,11 +13,20 @@ const ASKED_PERM_KEY = "requin:push:askedPerm";
 const REG_TTL_MS = 24 * 60 * 60 * 1000;
 
 export function isExpoGo() {
-  return Constants?.executionEnvironment === "storeClient";
+  return (
+    Constants?.executionEnvironment === "storeClient" ||
+    Constants?.appOwnership === "expo"
+  );
 }
 
 export function isPushNotificationsAvailable() {
   return PUSH_ENABLED && Boolean(getNotifications());
+}
+
+function logPushDev(msg) {
+  if (typeof __DEV__ !== "undefined" && __DEV__) {
+    console.log(`[push] ${msg}`);
+  }
 }
 
 let channelsReady = false;
@@ -26,29 +35,68 @@ export async function setupNotificationChannels() {
   if (!PUSH_ENABLED || Platform.OS !== "android" || channelsReady) return;
   const Notifications = getNotifications();
   if (!Notifications) return;
-  channelsReady = true;
   try {
-    await Notifications.setNotificationChannelAsync("messages", {
+    try {
+      await Notifications.deleteNotificationChannelAsync("messages");
+    } catch {
+      // ignore
+    }
+    try {
+      await Notifications.deleteNotificationChannelAsync("calls");
+    } catch {
+      // ignore
+    }
+
+    await Notifications.setNotificationChannelAsync("messages_v2", {
       name: "Messages",
       importance: Notifications.AndroidImportance.HIGH,
+      sound: "default",
       enableVibrate: true,
-      vibrationPattern: [0, 250, 200, 250],
+      vibrationPattern: [0, 250, 250, 250],
       enableLights: true,
       lightColor: "#00A884",
+      lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
+      bypassDnd: false,
     });
 
-    await Notifications.setNotificationChannelAsync("calls", {
+    await Notifications.setNotificationChannelAsync("calls_v2", {
       name: "Calls",
       importance: Notifications.AndroidImportance.MAX,
-      sound: "ringtone.mp3",
+      sound: "default",
       enableVibrate: true,
-      vibrationPattern: [0, 800, 500, 800, 500, 800],
+      vibrationPattern: [0, 600, 400, 600, 400, 600],
+      enableLights: true,
+      lightColor: "#00A884",
       lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
-      bypassDnd: true,
+      bypassDnd: false,
     });
+    channelsReady = true;
+    logPushDev("channels ready");
   } catch {
-    // non-fatal
+    // non-fatal; allow retry
   }
+}
+
+export async function scheduleLocalTestNotification() {
+  const Notifications = getNotifications();
+  if (!Notifications) return false;
+  await setupNotificationChannels();
+  const triggerType =
+    Notifications.SchedulableTriggerInputTypes?.TIME_INTERVAL || "timeInterval";
+  await Notifications.scheduleNotificationAsync({
+    content: {
+      title: "Requin Chat",
+      body: "Local test notification",
+      sound: "default",
+      data: { type: "test" },
+    },
+    trigger: {
+      type: triggerType,
+      seconds: 3,
+      channelId: "messages_v2",
+    },
+  });
+  return true;
 }
 
 export async function getDeviceId() {
@@ -66,12 +114,9 @@ export async function getDeviceId() {
 }
 
 export async function getNotificationPermissionStatus() {
-  if (!PUSH_ENABLED) {
-    return { status: "unsupported", granted: false, canAskAgain: false };
-  }
   const Notifications = getNotifications();
   if (!Notifications) {
-    return { status: "unsupported", granted: false, canAskAgain: false };
+    return { status: "undetermined", granted: false, canAskAgain: false };
   }
   try {
     return await Notifications.getPermissionsAsync();
@@ -81,20 +126,42 @@ export async function getNotificationPermissionStatus() {
 }
 
 export async function ensurePermission() {
-  if (!PUSH_ENABLED) {
-    return { status: "unsupported", granted: false, canAskAgain: false };
-  }
   const Notifications = getNotifications();
   if (!Notifications) {
-    return { status: "unsupported", granted: false, canAskAgain: false };
+    logPushDev("permission=denied");
+    return { status: "denied", granted: false, canAskAgain: false };
   }
   try {
     const cur = await Notifications.getPermissionsAsync();
-    if (cur.granted) return cur;
-    if (cur.canAskAgain === false) return cur;
-    return await Notifications.requestPermissionsAsync();
+    if (cur.granted) {
+      logPushDev("permission=granted");
+      return cur;
+    }
+    if (cur.canAskAgain === false) {
+      logPushDev(`permission=${cur.status || "denied"}`);
+      return cur;
+    }
+    const req = await Notifications.requestPermissionsAsync();
+    logPushDev(`permission=${req?.status || (req?.granted ? "granted" : "denied")}`);
+    return req;
   } catch {
+    logPushDev("permission=denied");
     return { status: "denied", granted: false, canAskAgain: false };
+  }
+}
+
+export async function hasLocalPushToken() {
+  const Notifications = getNotifications();
+  if (!Notifications || Platform.OS !== "android") return false;
+  try {
+    const cached = await AsyncStorage.getItem(LAST_TOKEN_KEY);
+    if (cached && cached.length >= 10) return true;
+    const perm = await Notifications.getPermissionsAsync();
+    if (!perm.granted) return false;
+    const tokenRes = await Notifications.getDevicePushTokenAsync();
+    return Boolean(typeof tokenRes?.data === "string" && tokenRes.data.trim());
+  } catch {
+    return false;
   }
 }
 
@@ -115,12 +182,17 @@ export async function markNotificationPermissionAsked() {
   }
 }
 
-export async function registerDevice({ force = false, explicitToken = "" } = {}) {
-  if (!PUSH_ENABLED || Platform.OS !== "android") return false;
+export async function registerDevice({
+  force = false,
+  explicitToken = "",
+  retries = 3,
+} = {}) {
   const Notifications = getNotifications();
-  if (!Notifications) return false;
+  if (!Notifications || Platform.OS !== "android") return false;
   try {
+    await setupNotificationChannels();
     const perm = await Notifications.getPermissionsAsync();
+    logPushDev(`permission=${perm?.status || (perm?.granted ? "granted" : "undetermined")}`);
     if (!perm.granted) return false;
 
     const [deviceId, lastToken, lastRegRaw] = await Promise.all([
@@ -135,6 +207,7 @@ export async function registerDevice({ force = false, explicitToken = "" } = {})
     const fcmToken =
       typeof tokenRes?.data === "string" ? tokenRes.data.trim() : "";
     if (!fcmToken) return false;
+    logPushDev("token obtained");
 
     const lastRegAt = Number(lastRegRaw || 0);
     const within24h =
@@ -147,25 +220,37 @@ export async function registerDevice({ force = false, explicitToken = "" } = {})
       Constants?.expoConfig?.version || Constants?.manifest2?.extra?.expoClient?.version || "1.0.0"
     );
 
-    await registerDeviceApi({
-      token: fcmToken,
-      deviceId,
-      platform: "android",
-      appVersion,
-    });
-
-    await Promise.all([
-      AsyncStorage.setItem(LAST_TOKEN_KEY, fcmToken),
-      AsyncStorage.setItem(LAST_REG_AT_KEY, String(Date.now())),
-    ]);
-    return true;
+    const maxAttempts = Math.max(1, Number(retries) || 1);
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        await registerDeviceApi({
+          token: fcmToken,
+          deviceId,
+          platform: "android",
+          appVersion,
+        });
+        await Promise.all([
+          AsyncStorage.setItem(LAST_TOKEN_KEY, fcmToken),
+          AsyncStorage.setItem(LAST_REG_AT_KEY, String(Date.now())),
+        ]);
+        logPushDev("register ok");
+        return true;
+      } catch (err) {
+        const status = err?.response?.status ?? 0;
+        logPushDev(`register failed status=${status}`);
+        if (attempt < maxAttempts - 1) {
+          const delayMs = 2000 * Math.pow(2, attempt);
+          await new Promise((r) => setTimeout(r, delayMs));
+        }
+      }
+    }
+    return false;
   } catch {
     return false;
   }
 }
 
 export async function unregisterDevice() {
-  if (!PUSH_ENABLED) return;
   try {
     const lastToken = await AsyncStorage.getItem(LAST_TOKEN_KEY);
     if (!lastToken) return;
@@ -177,7 +262,6 @@ export async function unregisterDevice() {
 }
 
 export async function dismissConversationNotifications(conversationId) {
-  if (!PUSH_ENABLED) return;
   const Notifications = getNotifications();
   const cid = String(conversationId || "").trim();
   if (!Notifications || !cid) return;

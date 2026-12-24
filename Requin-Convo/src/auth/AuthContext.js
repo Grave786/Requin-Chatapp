@@ -14,7 +14,13 @@ import apiClient, {
   setInMemoryToken,
 } from "../api/client";
 import { useAlert } from "../components/AppAlert";
+import { clearCache } from "../utils/cache";
 import { clearMessageCache } from "../utils/messageCache";
+import {
+  clearAllForUser as clearPersistentUserCache,
+  clearEverything as clearAllPersistentCache,
+  hydrate as hydratePersistentCache,
+} from "../utils/persistentCache";
 import {
   deleteRememberedLogin,
   deleteStoredUserId,
@@ -83,7 +89,9 @@ export function AuthProvider({ children }) {
       retryTimerRef.current = null;
     }
     disconnectSocket();
+    clearCache();
     clearMessageCache();
+    await clearPersistentUserCache().catch(() => {});
     setInMemoryToken(null);
     await Promise.all([
       deleteToken(),
@@ -192,6 +200,10 @@ export function AuthProvider({ children }) {
 
         const initialUser =
           normalizeUser(storedProfile) || { _id: storedUserId, id: storedUserId };
+        await hydratePersistentCache(storedUserId, initialUser.orgId).catch(
+          () => {}
+        );
+        if (cancelled) return;
         setToken(storedToken);
         setUser(initialUser);
         createSocket(storedToken, initialUser.username || "");
@@ -236,6 +248,12 @@ export function AuthProvider({ children }) {
       }
 
       const userId = String(data.data._id);
+      const prevUserId = user?._id ? String(user._id) : "";
+      if (prevUserId && prevUserId !== userId) {
+        clearCache();
+        clearMessageCache();
+        await clearAllPersistentCache().catch(() => {});
+      }
       resetUnauthorizedGuard();
       sessionExpiredShownRef.current = false;
       setInMemoryToken(data.token);
@@ -269,6 +287,7 @@ export function AuthProvider({ children }) {
         ]);
       }
 
+      await hydratePersistentCache(userId, normalized?.orgId).catch(() => {});
       setToken(data.token);
       setUser(normalized);
       createSocket(data.token, normalized?.username || "");
@@ -276,7 +295,7 @@ export function AuthProvider({ children }) {
     } catch (error) {
       return { ok: false, error: getFriendlyError(error) };
     }
-  }, []);
+  }, [user?._id]);
 
   const updateUser = useCallback((partial) => {
     if (!partial || typeof partial !== "object") return;

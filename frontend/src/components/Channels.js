@@ -5,9 +5,13 @@ import { host } from "../utilis/APIRoutes";
 import { IoMdNotifications } from "react-icons/io";
 import CreateChannel from "./AddChannel";
 import { SidebarSection, SidebarItem, EmptyState, SidebarListSkeleton, ConfirmDialog } from "./ui";
+import { readSidebarCache } from "../utilis/sidebarCache";
 
 const Channels = ({ channels, currentChat, showChat, showChannel, setShowChat, setShowChannel, userDetails, changeChannel, socket, handleShowChannel, typingByConv = {}, refreshKey = 0, onChannelsLoaded, onClearChatRequest }) => {
-  const [channelChats, setChannelChats] = useState([]);
+  const [channelChats, setChannelChats] = useState(() => {
+    const cached = readSidebarCache(userDetails?.orgId, userDetails?._id);
+    return Array.isArray(cached?.channels) ? cached.channels : [];
+  });
   const [joinChannels, setJoinChannels] = useState(new Set());
   const [currentSelectedChannel, setCurrentSelectedChannel] = useState(null);
   const [OpenChannelDetails, setOpenChannelDetails] = useState(false);
@@ -40,7 +44,13 @@ const Channels = ({ channels, currentChat, showChat, showChannel, setShowChat, s
         const filteredChannels = response.data.data.filter(
           (channel) => channel.status !== "rejected"
         );
-        setChannelChats(filteredChannels);
+        setChannelChats((prev) => {
+          const sig = (arr) =>
+            arr
+              .map((c) => `${String(c?._id || "")}:${String(c?.name || "")}:${String(c?.status || "")}`)
+              .join("|");
+          return sig(prev) === sig(filteredChannels) ? prev : filteredChannels;
+        });
         onChannelsLoaded?.(filteredChannels);
 
         const joinedChannels = new Set(

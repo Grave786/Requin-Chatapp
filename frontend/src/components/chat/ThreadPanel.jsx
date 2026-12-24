@@ -16,6 +16,7 @@ import { DownloadProgressButton, openInlineFile } from "../../utilis/downloadFil
 import { applyFormatShortcut, renderRichText } from "../../utilis/richText";
 import ReadableBytes from "../../utilis/ReadableBytes";
 import { Avatar, IconButton, Spinner, AudioPlayer, EmptyState } from "../ui";
+import { isResolvableProfile, openUserProfile } from "../../api/chatUsers";
 import { DeleteMessageDialog } from "./DeleteMessageDialog";
 import { FileSendDialog, UPLOAD_ACCEPT_ATTR } from "./FileSendDialog";
 
@@ -499,12 +500,61 @@ export default function ThreadPanel({
         {/* Parent Message */}
         <div className="rounded-xl border border-rq-line bg-rq-panel p-3">
           <div className="flex items-start gap-2.5">
-            <Avatar src={parentSenderAvatar} name={parentSenderName} size={32} />
+            {(() => {
+              const pId = parent?.fromSelf
+                ? userDetails?._id
+                : parent?.sender?.id || parent?.sender?._id || "";
+              const pCanOpen = isResolvableProfile(pId, parentSenderName);
+              const openParent = (e) => {
+                e?.stopPropagation?.();
+                openUserProfile({
+                  id: pId,
+                  name: parentSenderName,
+                  avatar: parentSenderAvatar,
+                });
+              };
+              return pCanOpen ? (
+                <button
+                  type="button"
+                  onClick={openParent}
+                  aria-label={`View profile of ${parentSenderName}`}
+                  className="rounded-full cursor-pointer hover:ring-2 hover:ring-rq-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rq-accent transition shrink-0"
+                >
+                  <Avatar src={parentSenderAvatar} name={parentSenderName} size={32} />
+                </button>
+              ) : (
+                <Avatar src={parentSenderAvatar} name={parentSenderName} size={32} />
+              );
+            })()}
             <div className="min-w-0 flex-1">
               <div className="flex items-baseline gap-2 mb-0.5">
-                <span className="text-xs font-semibold text-rq-text">
-                  {parentSenderName}
-                </span>
+                {(() => {
+                  const pId = parent?.fromSelf
+                    ? userDetails?._id
+                    : parent?.sender?.id || parent?.sender?._id || "";
+                  const pCanOpen = isResolvableProfile(pId, parentSenderName);
+                  return pCanOpen ? (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openUserProfile({
+                          id: pId,
+                          name: parentSenderName,
+                          avatar: parentSenderAvatar,
+                        });
+                      }}
+                      aria-label={`View profile of ${parentSenderName}`}
+                      className="text-xs font-semibold text-rq-text cursor-pointer hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rq-accent rounded"
+                    >
+                      {parentSenderName}
+                    </button>
+                  ) : (
+                    <span className="text-xs font-semibold text-rq-text">
+                      {parentSenderName}
+                    </span>
+                  );
+                })()}
                 <span className="text-[11px] text-rq-faint">
                   {formatTime(parent?.date)}
                 </span>
@@ -558,22 +608,59 @@ export default function ThreadPanel({
                 r.sender?.profilePicture || (r.fromSelf ? userDetails?.profilePicture : "");
               const isEditing = editingId === rid;
 
+              const rSenderId = r.fromSelf
+                ? userDetails?._id
+                : r.sender?.id || r.sender?._id || "";
+              const rCanOpen = isResolvableProfile(rSenderId, rName);
+              const openReplyUser = (e) => {
+                e?.stopPropagation?.();
+                openUserProfile({
+                  id: rSenderId,
+                  name: rName,
+                  avatar: rAvatar,
+                });
+              };
+
               return (
                 <div
                   key={rid}
                   className="group rounded-lg p-2 hover:bg-rq-hover transition flex items-start gap-2.5"
                 >
-                  <Avatar src={rAvatar} name={rName} size={28} className="mt-0.5" />
+                  {rCanOpen ? (
+                    <button
+                      type="button"
+                      onClick={openReplyUser}
+                      aria-label={`View profile of ${rName}`}
+                      className="mt-0.5 rounded-full cursor-pointer hover:ring-2 hover:ring-rq-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rq-accent transition shrink-0"
+                    >
+                      <Avatar src={rAvatar} name={rName} size={28} />
+                    </button>
+                  ) : (
+                    <Avatar src={rAvatar} name={rName} size={28} className="mt-0.5" />
+                  )}
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-baseline gap-2 min-w-0">
-                        <span
-                          className={`text-xs font-semibold truncate ${
-                            r.fromSelf ? "text-rq-accent" : "text-rq-text"
-                          }`}
-                        >
-                          {rName}
-                        </span>
+                        {rCanOpen ? (
+                          <button
+                            type="button"
+                            onClick={openReplyUser}
+                            aria-label={`View profile of ${rName}`}
+                            className={`text-xs font-semibold truncate cursor-pointer hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rq-accent rounded ${
+                              r.fromSelf ? "text-rq-accent" : "text-rq-text"
+                            }`}
+                          >
+                            {rName}
+                          </button>
+                        ) : (
+                          <span
+                            className={`text-xs font-semibold truncate ${
+                              r.fromSelf ? "text-rq-accent" : "text-rq-text"
+                            }`}
+                          >
+                            {rName}
+                          </span>
+                        )}
                         <span className="text-[10px] text-rq-faint shrink-0">
                           {formatTime(r.date)}
                         </span>

@@ -20,6 +20,9 @@ import GroupCallScreen from "../screens/GroupCallScreen";
 import ForwardScreen from "../screens/ForwardScreen";
 import NewGroupScreen from "../screens/NewGroupScreen";
 import NewChannelScreen from "../screens/NewChannelScreen";
+import CallInfoScreen from "../screens/CallInfoScreen";
+import NewCallScreen from "../screens/NewCallScreen";
+import UserProfileScreen from "../screens/UserProfileScreen";
 import NotificationSettingsScreen from "../screens/NotificationSettingsScreen";
 
 const Stack = createNativeStackNavigator();
@@ -147,6 +150,33 @@ function AppStack({ isSuperAdmin }) {
           headerShown: false,
           gestureEnabled: true,
           animation: "slide_from_bottom",
+        }}
+      />
+      <Stack.Screen
+        name="CallInfo"
+        component={CallInfoScreen}
+        options={{
+          headerShown: false,
+          gestureEnabled: true,
+          animation: "slide_from_right",
+        }}
+      />
+      <Stack.Screen
+        name="NewCall"
+        component={NewCallScreen}
+        options={{
+          headerShown: false,
+          gestureEnabled: true,
+          animation: "slide_from_bottom",
+        }}
+      />
+      <Stack.Screen
+        name="UserProfile"
+        component={UserProfileScreen}
+        options={{
+          headerShown: false,
+          gestureEnabled: true,
+          animation: "slide_from_right",
         }}
       />
       <Stack.Screen

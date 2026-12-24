@@ -18,6 +18,13 @@ import { useAlert } from "../components/AppAlert";
 import { getFriendlyError } from "../api/client";
 import { removeAvatar, uploadAvatar } from "../api/profile";
 import { fetchSavedIds } from "../api/saved";
+import { clearCache } from "../utils/cache";
+import { clearMessageCache } from "../utils/messageCache";
+import {
+  clearAllForUser as clearPersistentUserCache,
+  getApproximateSizeBytes,
+} from "../utils/persistentCache";
+import { formatBytes } from "../utils/format";
 import ScreenHeader from "../components/ScreenHeader";
 import Avatar from "../components/Avatar";
 import { SettingsRow, SettingsSection } from "../components/SettingsRow";
@@ -41,6 +48,8 @@ export default function ProfileScreen({ navigation }) {
   const [photoSheetOpen, setPhotoSheetOpen] = useState(false);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [savedCount, setSavedCount] = useState(null);
+  const [cacheBytes, setCacheBytes] = useState(() => getApproximateSizeBytes());
+  const [clearedNote, setClearedNote] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -205,6 +214,24 @@ export default function ProfileScreen({ navigation }) {
     }
   };
 
+  const handleClearCachedChats = async () => {
+    const ok = await confirm({
+      title: "Clear cached chats?",
+      message:
+        "Saved chats on this phone will be removed. They load again from the server.",
+      confirmText: "Clear",
+      cancelText: "Cancel",
+      destructive: true,
+    });
+    if (!ok) return;
+    await clearPersistentUserCache();
+    clearCache();
+    clearMessageCache();
+    setCacheBytes(getApproximateSizeBytes());
+    setClearedNote(true);
+    setTimeout(() => setClearedNote(false), 3000);
+  };
+
   return (
     <View style={[styles.container, { backgroundColor: theme.background }]}>
       <ScreenHeader title="Settings" />
@@ -355,6 +382,23 @@ export default function ProfileScreen({ navigation }) {
             />
           </SettingsSection>
         ) : null}
+
+        <SettingsSection title="Storage and data">
+          <SettingsRow
+            icon="trash-outline"
+            iconBg="#DC2626"
+            title="Clear cached chats"
+            subtitle={
+              clearedNote
+                ? "Cache cleared"
+                : cacheBytes > 0
+                ? `${formatBytes(cacheBytes)} saved on this device`
+                : "0 B saved on this device"
+            }
+            onPress={handleClearCachedChats}
+            isLast
+          />
+        </SettingsSection>
 
         <SettingsSection title="About">
           <SettingsRow

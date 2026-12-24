@@ -40,3 +40,18 @@ export async function updateDevicePrefsApi({ deviceId, prefs } = {}) {
   });
   return res.data?.prefs || prefs;
 }
+
+export async function getDeviceStatusApi(deviceId) {
+  const res = await apiClient.get("/api/devices/status", {
+    params: deviceId ? { deviceId } : {},
+  });
+  return res.data || null;
+}
+
+export async function sendTestPushApi({ deviceId, delaySec = 8 } = {}) {
+  const res = await apiClient.post("/api/devices/test-push", {
+    ...(deviceId ? { deviceId } : {}),
+    delaySec,
+  });
+  return res.data || null;
+}

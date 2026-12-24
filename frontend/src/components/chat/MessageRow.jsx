@@ -19,6 +19,7 @@ import { DownloadProgressButton, openInlineFile } from "../../utilis/downloadFil
 import { renderRichText, stripRichText } from "../../utilis/richText";
 import ReadableBytes from "../../utilis/ReadableBytes";
 import { Avatar, AudioPlayer, SkeletonBox, Spinner } from "../ui";
+import { isResolvableProfile, openUserProfile } from "../../api/chatUsers";
 import { CallMessageCard } from "./CallMessageCard";
 import { FeedbackMessage } from "../FeedbackMessage";
 
@@ -776,12 +777,56 @@ function MessageRowInner({
       >
         <div className="w-8 shrink-0 flex justify-center">
           {isLastInCluster ? (
-            <Avatar
-              src={senderAvatar ?? message?.sender?.profilePicture}
-              name={senderName || "Unknown"}
-              size={32}
-              className="border border-rq-line"
-            />
+            (() => {
+              const senderId = isSelf
+                ? currentUserId
+                : message?.sender?.id ||
+                  message?.sender?._id ||
+                  (typeof message?.sender === "string" &&
+                  /^[0-9a-fA-F]{24}$/.test(message.sender)
+                    ? message.sender
+                    : "");
+              const canOpen = isResolvableProfile(senderId, senderName);
+              const handleProfileOpen = (e) => {
+                e?.stopPropagation?.();
+                openUserProfile({
+                  id: senderId,
+                  name: senderName,
+                  avatar: senderAvatar ?? message?.sender?.profilePicture,
+                });
+              };
+              if (!canOpen) {
+                return (
+                  <Avatar
+                    src={senderAvatar ?? message?.sender?.profilePicture}
+                    name={senderName || "Unknown"}
+                    size={32}
+                    className="border border-rq-line"
+                  />
+                );
+              }
+              return (
+                <button
+                  type="button"
+                  onClick={handleProfileOpen}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      handleProfileOpen(e);
+                    }
+                  }}
+                  aria-label={`View profile of ${senderName}`}
+                  className="rounded-full cursor-pointer hover:ring-2 hover:ring-rq-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rq-accent transition"
+                >
+                  <Avatar
+                    src={senderAvatar ?? message?.sender?.profilePicture}
+                    name={senderName || "Unknown"}
+                    size={32}
+                    className="border border-rq-line"
+                  />
+                </button>
+              );
+            })()
           ) : (
             <div className="w-8 h-8 shrink-0" aria-hidden="true" />
           )}
@@ -864,9 +909,40 @@ function MessageRowInner({
                 }`}
               >
                 {!isDm && !isSelf && showHeader && (
-                  <p className="text-xs font-semibold text-rq-accent mb-0.5 truncate">
-                    {senderName}
-                  </p>
+                  (() => {
+                    const senderId =
+                      message?.sender?.id ||
+                      message?.sender?._id ||
+                      (typeof message?.sender === "string" &&
+                      /^[0-9a-fA-F]{24}$/.test(message.sender)
+                        ? message.sender
+                        : "");
+                    const canOpen = isResolvableProfile(senderId, senderName);
+                    if (!canOpen) {
+                      return (
+                        <p className="text-xs font-semibold text-rq-accent mb-0.5 truncate">
+                          {senderName}
+                        </p>
+                      );
+                    }
+                    return (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openUserProfile({
+                            id: senderId,
+                            name: senderName,
+                            avatar: senderAvatar ?? message?.sender?.profilePicture,
+                          });
+                        }}
+                        aria-label={`View profile of ${senderName}`}
+                        className="block text-left text-xs font-semibold text-rq-accent mb-0.5 truncate cursor-pointer hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rq-accent rounded"
+                      >
+                        {senderName}
+                      </button>
+                    );
+                  })()
                 )}
 
                 {isDeletedForEveryone ? (

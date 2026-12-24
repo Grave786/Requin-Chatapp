@@ -196,6 +196,7 @@ export default function ChatScreen({ route, navigation }) {
   const [hasMoreNewer, setHasMoreNewer] = useState(false);
   const [nextCursor, setNextCursor] = useState(initialCacheEntry?.cursor || null);
   const [error, setError] = useState("");
+  const [offlineNotice, setOfflineNotice] = useState(false);
   const [typingUsers, setTypingUsers] = useState([]);
   const typingTimersRef = useRef(new Map());
   const [appState, setAppState] = useState(AppState.currentState);
@@ -314,7 +315,24 @@ export default function ChatScreen({ route, navigation }) {
             signal: controller.signal,
           });
           if (controller.signal.aborted) return;
-          setMessages((prev) => reconcileFreshWindow(prev, res.items));
+          setOfflineNotice(false);
+          setMessages((prev) => {
+            const next = reconcileFreshWindow(prev, res.items);
+            if (
+              prev.length === next.length &&
+              prev.every(
+                (m, i) =>
+                  getMsgId(m) === getMsgId(next[i]) &&
+                  m?.editedAt === next[i]?.editedAt &&
+                  m?.isDeletedForEveryone === next[i]?.isDeletedForEveryone &&
+                  m?.readAt === next[i]?.readAt &&
+                  m?.deliveredAt === next[i]?.deliveredAt
+              )
+            ) {
+              return prev;
+            }
+            return next;
+          });
           if (!olderLoadedRef.current) {
             setHasMore(res.hasMore);
             setNextCursor(res.nextCursor);
@@ -325,8 +343,10 @@ export default function ChatScreen({ route, navigation }) {
             cursor: res.nextCursor,
             hasMore: res.hasMore,
           });
-        } catch {
-          // Keep cached messages on silent background refresh failure
+        } catch (err) {
+          if (err && !err.response && err?.name !== "CanceledError" && err?.code !== "ERR_CANCELED") {
+            setOfflineNotice(true);
+          }
         }
       });
       return;
@@ -1959,6 +1979,35 @@ export default function ChatScreen({ route, navigation }) {
               onSelect={(emoji) => handleReact(singleSelected, emoji)}
             />
           ) : null}
+          {offlineNotice ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 6,
+                paddingVertical: 6,
+                backgroundColor: theme.surfaceAlt,
+                borderBottomWidth: StyleSheet.hairlineWidth,
+                borderBottomColor: theme.border,
+              }}
+            >
+              <Ionicons
+                name="cloud-offline-outline"
+                size={14}
+                color={theme.textSecondary}
+              />
+              <Text
+                style={{
+                  fontSize: 12,
+                  fontWeight: "600",
+                  color: theme.textSecondary,
+                }}
+              >
+                Offline - showing saved data
+              </Text>
+            </View>
+          ) : null}
           {loadingInitial && messages.length === 0 ? (
             <ChatSkeleton />
           ) : error && messages.length === 0 ? (
@@ -1988,6 +2037,10 @@ export default function ChatScreen({ route, navigation }) {
               keyboardDismissMode="on-drag"
               onEndReached={loadOlder}
               onEndReachedThreshold={0.25}
+              initialNumToRender={12}
+              maxToRenderPerBatch={8}
+              windowSize={7}
+              updateCellsBatchingPeriod={50}
               scrollEventThrottle={100}
               onScroll={(e) => {
                 const y = e?.nativeEvent?.contentOffset?.y || 0;
@@ -2129,6 +2182,9 @@ export default function ChatScreen({ route, navigation }) {
                         onReact={handleReact}
                         onCallAgain={isDm ? onStartCall : undefined}
                         onPressInfo={(m) => setInfoMessage(m)}
+                        onPressSender={(info) =>
+                          navigation.navigate("UserProfile", info)
+                        }
                         onPressQuote={(targetId) => {
                           const idx = invertedMessages.findIndex(
                             (m) => getMsgId(m) === toId(targetId)

@@ -1,6 +1,14 @@
 import { toId } from "./format";
+import {
+  getSync as getPersistentSync,
+  listNames as listPersistentNames,
+  remove as removePersistent,
+  set as setPersistent,
+  TTL_MESSAGES_MS,
+} from "./persistentCache";
 
 const MAX_CONVERSATIONS = 20;
+const MAX_PERSISTED_CONVERSATIONS = 10;
 const MAX_CACHED_MESSAGES = 30;
 
 // In-memory LRU Map: key = `${userId}:${conversationId}`
@@ -34,10 +42,35 @@ function normalizeNewestFirst(messages) {
   return out;
 }
 
+function persistMessageEntry(conversationId, entry) {
+  const cid = toId(conversationId);
+  if (!cid || !entry) return;
+  setPersistent(`messages:${cid}`, entry, { ttlMs: TTL_MESSAGES_MS });
+  const allMsgEntries = listPersistentNames("messages:").sort(
+    (a, b) => b.savedAt - a.savedAt
+  );
+  for (let i = MAX_PERSISTED_CONVERSATIONS; i < allMsgEntries.length; i += 1) {
+    removePersistent(allMsgEntries[i].name);
+  }
+}
+
 export function getCached(userId, conversationId) {
   const key = makeKey(userId, conversationId);
   if (!key) return null;
-  const entry = cache.get(key);
+  let entry = cache.get(key);
+  if (!entry) {
+    const cid = toId(conversationId);
+    const persisted = cid ? getPersistentSync(`messages:${cid}`) : null;
+    if (persisted && Array.isArray(persisted.messages)) {
+      entry = {
+        messages: normalizeNewestFirst(persisted.messages),
+        cursor: persisted.cursor || null,
+        hasMore: Boolean(persisted.hasMore),
+        updatedAt: Number(persisted.updatedAt) || Date.now(),
+      };
+      cache.set(key, entry);
+    }
+  }
   if (!entry) return null;
   // Refresh LRU recency
   cache.delete(key);
@@ -67,6 +100,7 @@ export function setCached(
     if (oldestKey === undefined) break;
     cache.delete(oldestKey);
   }
+  persistMessageEntry(conversationId, entry);
   return entry;
 }
 
@@ -91,32 +125,39 @@ export function patchCached(userIdOrConvId, conversationIdOrFn, maybeFn) {
     const next = fn(entry);
     if (!next) {
       cache.delete(targetKey);
+      removePersistent(`messages:${toId(conversationIdOrFn)}`);
       return;
     }
-    cache.delete(targetKey);
-    cache.set(targetKey, {
+    const updatedEntry = {
       ...entry,
       ...next,
       messages: normalizeNewestFirst(next.messages ?? entry.messages),
       updatedAt: Date.now(),
-    });
+    };
+    cache.delete(targetKey);
+    cache.set(targetKey, updatedEntry);
+    persistMessageEntry(conversationIdOrFn, updatedEntry);
     return;
   }
 
   if (convSuffix && convSuffix !== ":") {
+    const cid = toId(userIdOrConvId);
     for (const [k, entry] of Array.from(cache.entries())) {
       if (!k.endsWith(convSuffix)) continue;
       const next = fn(entry);
       if (!next) {
         cache.delete(k);
+        if (cid) removePersistent(`messages:${cid}`);
       } else {
-        cache.delete(k);
-        cache.set(k, {
+        const updatedEntry = {
           ...entry,
           ...next,
           messages: normalizeNewestFirst(next.messages ?? entry.messages),
           updatedAt: Date.now(),
-        });
+        };
+        cache.delete(k);
+        cache.set(k, updatedEntry);
+        if (cid) persistMessageEntry(cid, updatedEntry);
       }
     }
   }
@@ -126,15 +167,19 @@ export function invalidate(userIdOrConvId, conversationId) {
   if (conversationId !== undefined) {
     const key = makeKey(userIdOrConvId, conversationId);
     if (key) cache.delete(key);
+    const cid = toId(conversationId);
+    if (cid) removePersistent(`messages:${cid}`);
     return;
   }
-  const suffix = `:${toId(userIdOrConvId)}`;
+  const cid = toId(userIdOrConvId);
+  const suffix = `:${cid}`;
   if (suffix === ":") return;
   for (const k of Array.from(cache.keys())) {
     if (k.endsWith(suffix)) {
       cache.delete(k);
     }
   }
+  removePersistent(`messages:${cid}`);
 }
 
 export function clearMessageCache() {

@@ -6,6 +6,7 @@ import { getPresenceMeta, formatCustomStatusText } from "../utilis/userStatus";
 import axios from "axios";
 import GroupChatModal from "./GroupChatModal";
 import { SidebarSection, SidebarItem, Avatar, EmptyState, SidebarListSkeleton, Spinner } from "./ui";
+import { readSidebarCache } from "../utilis/sidebarCache";
 
 const Contacts = ({
   contacts,
@@ -34,7 +35,10 @@ const Contacts = ({
     () => UnreadNotificationFunc(notifications) || [],
     [notifications]
   );
-  const [groupChats, setGroupChats] = useState([]);
+  const [groupChats, setGroupChats] = useState(() => {
+    const cached = readSidebarCache(userDetails?.orgId, currentUser);
+    return Array.isArray(cached?.groups) ? cached.groups : [];
+  });
   const [loadingGroups, setLoadingGroups] = useState(false);
   const [loadingMoreGroups, setLoadingMoreGroups] = useState(false);
   const [groupsPage, setGroupsPage] = useState(1);
@@ -95,7 +99,13 @@ const Contacts = ({
           .sort((a, b) => new Date(b.updatedAt || b.createdAt) - new Date(a.updatedAt || a.createdAt));
 
         setGroupChats((prev) => {
-          if (!append) return userGroups;
+          if (!append) {
+            const sig = (arr) =>
+              arr
+                .map((g) => `${String(g?._id || "")}:${String(g?.chatName || "")}:${String(g?.updatedAt || "")}`)
+                .join("|");
+            return sig(prev) === sig(userGroups) ? prev : userGroups;
+          }
           const seen = new Set(prev.map((g) => String(g._id)));
           const merged = [...prev];
           for (const g of userGroups) {

@@ -103,6 +103,58 @@ export function ensurePeerOpen(timeoutMs = 8000) {
   });
 }
 
+export async function ensureCallReady(userId, timeoutMs = 12000) {
+  const uid = String(userId || currentPeerUid || "").trim();
+  if (!uid) {
+    const err = new Error("Missing user for call");
+    err.callStage = "peer";
+    throw err;
+  }
+  if (peerStatus === "open" && peerInstance && !peerInstance.destroyed) {
+    fetchIceServers().catch(() => {});
+    return peerInstance;
+  }
+  if (peerStatus === "id-taken") {
+    const err = new Error("unavailable-id");
+    err.callStage = "peer";
+    throw err;
+  }
+
+  const startedAt = Date.now();
+  try {
+    await fetchIceServers();
+  } catch (e) {
+    if (e) e.callStage = "ice";
+  }
+
+  if (
+    !peerInstance ||
+    peerInstance.destroyed ||
+    currentPeerUid !== uid ||
+    peerStatus === "error" ||
+    peerStatus === "idle"
+  ) {
+    await createPeer(uid);
+  }
+
+  const remaining = Math.max(2000, timeoutMs - (Date.now() - startedAt));
+  try {
+    return await ensurePeerOpen(remaining);
+  } catch (firstErr) {
+    if (firstErr?.message === "unavailable-id") {
+      firstErr.callStage = "peer";
+      throw firstErr;
+    }
+    const left = timeoutMs - (Date.now() - startedAt);
+    if (left > 2500) {
+      await createPeer(uid);
+      return await ensurePeerOpen(Math.max(2000, timeoutMs - (Date.now() - startedAt)));
+    }
+    firstErr.callStage = "peer";
+    throw firstErr;
+  }
+}
+
 export async function createPeer(userId, { onStatusChange } = {}) {
   const uid = String(userId || "").trim();
   if (!uid) return null;

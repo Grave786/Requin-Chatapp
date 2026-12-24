@@ -277,8 +277,20 @@ export function GroupCallProvider({
             cameraOff: prev.type !== "video",
           };
           nextMap.set(uid, { ...cur, stream: remoteStream, connected: true });
-          return { ...prev, participants: nextMap };
+          return {
+            ...prev,
+            startedAt: prev.startedAt || new Date().toISOString(),
+            participants: nextMap,
+          };
         });
+        if (!durationTimerRef.current) {
+          durationTimerRef.current = setInterval(() => {
+            setGroupCall((prev) => {
+              if (prev.status !== "connected" || !prev.startedAt) return prev;
+              return { ...prev, durationSec: prev.durationSec + 1 };
+            });
+          }, 1000);
+        }
       });
 
       mediaCall.on("close", () => {
@@ -617,12 +629,12 @@ export function GroupCallProvider({
             chatId: targetChatId,
             groupName: targetName,
             participants: nextMap,
-            startedAt: new Date().toISOString(),
+            startedAt: null,
+            durationSec: 0,
             cameraOff: !isVideo,
             speaker: isVideo,
             localStream: stream,
           });
-          startDurationTicker();
           navigateToGroupCall();
 
           const peer = getPeer();
@@ -759,12 +771,12 @@ export function GroupCallProvider({
               chatId: cid,
               groupName,
               participants: nextMap,
-              startedAt: new Date().toISOString(),
+              startedAt: null,
+              durationSec: 0,
               cameraOff: !isVideo,
               speaker: isVideo,
               localStream: stream,
             });
-            startDurationTicker();
             navigateToGroupCall();
           }
         );
