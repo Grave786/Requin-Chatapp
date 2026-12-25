@@ -1,5 +1,6 @@
 const webPush = require("web-push");
-const admin = require("firebase-admin");
+const { initializeApp, cert, getApps, getApp } = require("firebase-admin/app");
+const { getMessaging } = require("firebase-admin/messaging");
 const Notification = require("../models/notificationModel");
 const PushSubscription = require("../models/pushSubscriptionModel");
 const DeviceToken = require("../models/DeviceTokenModel");
@@ -7,7 +8,19 @@ const { findHrmsUsersByIds } = require("./hrmsIdentityResolver");
 
 let fcmMessaging = null;
 let fcmInitAttempted = false;
+let fcmVersionLogged = false;
 let fcmProjectId = "";
+
+function logFirebaseAdminVersionOnce() {
+  if (fcmVersionLogged) return;
+  fcmVersionLogged = true;
+  try {
+    const version = require("firebase-admin/package.json").version || "unknown";
+    console.log(`[push] firebase-admin ${version}`);
+  } catch {
+    console.log("[push] firebase-admin unknown");
+  }
+}
 let fcmInitReason = "missing-env";
 let fcmApiCheck = "unknown";
 let fcmApiCode = "none";
@@ -154,6 +167,7 @@ function runFcmDryRunCheck(messaging, projectId) {
 function getFcmMessaging() {
   if (fcmInitAttempted) return fcmMessaging;
   fcmInitAttempted = true;
+  logFirebaseAdminVersionOnce();
   const loaded = loadServiceAccountCredentials();
   if (!loaded.ok) {
     fcmInitReason = loaded.reason;
@@ -163,12 +177,13 @@ function getFcmMessaging() {
     return null;
   }
   try {
-    if (!admin.apps.length) {
-      admin.initializeApp({
-        credential: admin.credential.cert(loaded.serviceAccount),
-      });
-    }
-    fcmMessaging = admin.messaging();
+    const existingApps = getApps();
+    const firebaseApp = existingApps.length
+      ? existingApps[0] || getApp()
+      : initializeApp({
+          credential: cert(loaded.serviceAccount),
+        });
+    fcmMessaging = getMessaging(firebaseApp);
     fcmProjectId = String(loaded.serviceAccount.project_id || "");
     fcmInitReason = "ok";
     runFcmDryRunCheck(fcmMessaging, fcmProjectId);
@@ -180,6 +195,14 @@ function getFcmMessaging() {
   }
   return fcmMessaging;
 }
+
+setImmediate(() => {
+  try {
+    getFcmMessaging();
+  } catch {
+    // ignore
+  }
+});
 
 function getFcmProjectId() {
   getFcmMessaging();
