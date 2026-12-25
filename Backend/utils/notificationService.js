@@ -559,109 +559,183 @@ async function hasUserCallTokens(calleeId) {
   }
 }
 
+const CALL_PUSH_MODE =
+  String(process.env.CALL_PUSH_MODE || "notification").trim().toLowerCase() === "data"
+    ? "data"
+    : "notification";
+
 async function sendFcmCallInvite({
   calleeId,
   callType = "voice",
   callerName = "Someone",
+  callerUsername = "",
   callerId = "",
   callId = "",
   callMessageId = "",
   conversationId = "",
   ringDeadline = 0,
-  ttlMs = 60000,
+  ttlMs = 40000,
+  socketCount = 0,
 }) {
   const uid = String(calleeId || "").trim();
-  if (!uid) return false;
+  if (!uid || !getFcmMessaging()) return { pushed: 0, sent: 0 };
   try {
     const docs = await DeviceToken.find({
       userId: uid,
       "prefs.calls": { $ne: false },
     })
-      .select("token")
+      .select("token deviceId")
       .lean();
-    if (!docs.length) return false;
+    if (!docs.length) {
+      console.log(
+        `[push] kind=call mode=${CALL_PUSH_MODE} sockets=${socketCount} devices=0 skippedForeground=0 sent=0 failed=0 codes=none`
+      );
+      return { pushed: 0, sent: 0 };
+    }
 
-    const tokens = docs.map((d) => d.token).filter(Boolean);
-    const res = await sendFcmMulticast({
-      tokens,
-      notification: {
-        title: String(callerName || "Incoming call"),
-        body: callType === "video" ? "Incoming video call" : "Incoming voice call",
-      },
-      data: {
-        type: "call",
-        callType: String(callType),
-        callerId: String(callerId || ""),
-        callerName: String(callerName || "Someone"),
-        callId: String(callId || callMessageId || ""),
-        callMessageId: String(callMessageId || ""),
-        conversationId: String(conversationId || callerId || ""),
-        ...(Number(ringDeadline) > 0 ? { ringDeadline: String(ringDeadline) } : {}),
-      },
-      android: {
-        priority: "high",
-        ttl: Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0 ? Number(ttlMs) : 60000,
-        notification: {
-          channelId: "calls_v2",
-          sound: "default",
-          ...(callId || callMessageId ? { tag: String(callId || callMessageId) } : {}),
-        },
-      },
-    });
-    logPushDispatch({
-      kind: "call",
-      recipients: 1,
-      tokens: tokens.length,
-      sent: res.sent,
-      failed: res.failed,
-      errorCodes: res.errorCodes,
-    });
-    return res.sent > 0;
+    let skippedForeground = 0;
+    const eligibleTokens = [];
+    for (const d of docs) {
+      if (isDeviceForeground(d.deviceId)) {
+        skippedForeground += 1;
+      } else if (d.token) {
+        eligibleTokens.push(d.token);
+      }
+    }
+
+    if (!eligibleTokens.length) {
+      console.log(
+        `[push] kind=call mode=${CALL_PUSH_MODE} sockets=${socketCount} devices=${docs.length} skippedForeground=${skippedForeground} sent=0 failed=0 codes=none`
+      );
+      return { pushed: 0, sent: 0 };
+    }
+
+    const safeTtlMs =
+      Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0 ? Number(ttlMs) : 40000;
+    const ts = String(Date.now());
+    const tag = callerId
+      ? `call-${String(callerId)}`
+      : String(callId || callMessageId || "call");
+    const data = {
+      type: "call",
+      callType: String(callType),
+      callerId: String(callerId || ""),
+      callerName: String(callerName || "Someone"),
+      callerUsername: String(callerUsername || callerName || ""),
+      callMessageId: String(callMessageId || ""),
+      conversationId: String(conversationId || callerId || ""),
+      ts,
+      ttlMs: String(safeTtlMs),
+      ...(callId || callMessageId ? { callId: String(callId || callMessageId) } : {}),
+      ...(Number(ringDeadline) > 0 ? { ringDeadline: String(ringDeadline) } : {}),
+    };
+
+    const messagePayload =
+      CALL_PUSH_MODE === "data"
+        ? {
+            tokens: eligibleTokens,
+            data,
+            android: {
+              priority: "high",
+              ttl: safeTtlMs,
+            },
+          }
+        : {
+            tokens: eligibleTokens,
+            notification: {
+              title: String(callerName || "Incoming call"),
+              body: callType === "video" ? "Incoming video call" : "Incoming voice call",
+            },
+            data,
+            android: {
+              priority: "high",
+              ttl: safeTtlMs,
+              notification: {
+                channelId: "calls_v2",
+                sound: "default",
+                visibility: "public",
+                tag,
+              },
+            },
+          };
+
+    const res = await sendFcmMulticast(messagePayload);
+    console.log(
+      `[push] kind=call mode=${CALL_PUSH_MODE} sockets=${socketCount} devices=${docs.length} skippedForeground=${skippedForeground} sent=${res.sent} failed=${res.failed} codes=${res.errorCodes.join(",") || "none"}`
+    );
+    return { pushed: eligibleTokens.length, sent: res.sent };
   } catch {
-    return false;
+    return { pushed: 0, sent: 0 };
   }
 }
 
 async function sendFcmCallCancelled({
   calleeId,
   callerId = "",
+  callerName = "",
+  callType = "voice",
   callId = "",
   callMessageId = "",
   reason = "cancelled",
 }) {
   const uid = String(calleeId || "").trim();
-  if (!uid) return;
+  if (!uid || !getFcmMessaging()) return;
+  if (reason === "handled-elsewhere" && CALL_PUSH_MODE === "notification") {
+    return;
+  }
   try {
     const docs = await DeviceToken.find({
       userId: uid,
       "prefs.calls": { $ne: false },
     })
-      .select("token")
+      .select("token deviceId")
       .lean();
     if (!docs.length) return;
-    const tokens = docs.map((d) => d.token).filter(Boolean);
-    const res = await sendFcmMulticast({
-      tokens,
-      data: {
-        type: "call_cancel",
-        legacyType: "call-cancelled",
-        callerId: String(callerId || ""),
-        callId: String(callId || callMessageId || ""),
-        callMessageId: String(callMessageId || ""),
-        reason: String(reason || "cancelled"),
-      },
-      android: {
-        priority: "high",
-      },
-    });
-    logPushDispatch({
-      kind: "call-cancel",
-      recipients: 1,
-      tokens: tokens.length,
-      sent: res.sent,
-      failed: res.failed,
-      errorCodes: res.errorCodes,
-    });
+    const tokens = docs
+      .filter((d) => !isDeviceForeground(d.deviceId))
+      .map((d) => d.token)
+      .filter(Boolean);
+    if (!tokens.length) return;
+
+    const ts = String(Date.now());
+    const tag = callerId
+      ? `call-${String(callerId)}`
+      : String(callId || callMessageId || "call");
+    const data = {
+      type: "call-cancelled",
+      callerId: String(callerId || ""),
+      ts,
+      ...(reason === "handled-elsewhere" ? { reason: "handled-elsewhere" } : {}),
+      ...(callId || callMessageId ? { callId: String(callId || callMessageId) } : {}),
+    };
+
+    const payload =
+      CALL_PUSH_MODE === "data" || reason === "handled-elsewhere"
+        ? {
+            tokens,
+            data,
+            android: {
+              priority: "high",
+            },
+          }
+        : {
+            tokens,
+            notification: {
+              title: String(callerName || "Missed call"),
+              body: callType === "video" ? "Missed video call" : "Missed voice call",
+            },
+            data,
+            android: {
+              priority: "high",
+              notification: {
+                channelId: "calls_v2",
+                tag,
+              },
+            },
+          };
+
+    const res = await sendFcmMulticast(payload);
+    console.log(`[push] kind=call-cancel sent=${res.sent}`);
   } catch {
     // ignore
   }

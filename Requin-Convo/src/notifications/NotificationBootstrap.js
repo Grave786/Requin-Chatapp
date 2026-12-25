@@ -14,6 +14,10 @@ import { toId } from "../utils/format";
 import { getNotifications, PUSH_ENABLED } from "../config/features";
 import { isCallTerminated, markCallTerminated } from "../calls/constants";
 import {
+  cancelIncomingCallNotification,
+  registerForegroundNotifeeHandler,
+} from "../calls/callNotifications";
+import {
   dismissConversationNotifications,
   ensurePermission,
   getNotificationPermissionStatus,
@@ -67,6 +71,7 @@ export default function NotificationBootstrap({ navigationRef }) {
         } catch {
           // ignore
         }
+        cancelIncomingCallNotification(data?.callerId || "").catch(() => {});
         DeviceEventEmitter.emit("rq-call-cancelled", data);
         return;
       }
@@ -134,10 +139,11 @@ export default function NotificationBootstrap({ navigationRef }) {
     [navigationRef, resolveConversationTitle]
   );
 
-  // Setup Android channels on mount
+  // Setup Android channels & foreground Notifee listener on mount
   useEffect(() => {
-    if (!PUSH_ENABLED) return;
+    if (!PUSH_ENABLED) return undefined;
     Promise.resolve(setupNotificationChannels()).catch(() => {});
+    return registerForegroundNotifeeHandler();
   }, []);
 
   // Capture cold-start & runtime notification taps
@@ -194,6 +200,7 @@ export default function NotificationBootstrap({ navigationRef }) {
             } catch {
               // ignore
             }
+            cancelIncomingCallNotification(data?.callerId || "").catch(() => {});
             if (callWaitTimerRef.current) {
               clearTimeout(callWaitTimerRef.current);
               callWaitTimerRef.current = null;

@@ -46,6 +46,10 @@ import {
   startRingtone,
   stopAll as stopAllCallSounds,
 } from "./sounds";
+import {
+  cancelIncomingCallNotification,
+  consumePendingCallAction,
+} from "./callNotifications";
 import IncomingCallModal from "../components/IncomingCallModal";
 import { GroupCallProvider } from "./GroupCallContext";
 import {
@@ -366,6 +370,7 @@ export function CallProvider({ navigationRef, children }) {
   const callSessionRef = useRef(0);
   const startInFlightRef = useRef(false);
   const acceptInFlightRef = useRef(false);
+  const acceptCallRef = useRef(null);
   const durationTimerRef = useRef(null);
   const [socketRev, setSocketRev] = useState(0);
 
@@ -989,6 +994,17 @@ export function CallProvider({ navigationRef, children }) {
       if (typeof __DEV__ !== "undefined" && __DEV__) {
         console.log("[call] state=incoming");
       }
+      cancelIncomingCallNotification(payload?.callerId || "").catch(() => {});
+      consumePendingCallAction(payload?.callerId || "")
+        .then((pending) => {
+          if (
+            pending?.action === "accept" &&
+            callStateRef.current.state === "incoming"
+          ) {
+            acceptCallRef.current?.();
+          }
+        })
+        .catch(() => {});
       startRingtone();
     };
 
@@ -1846,6 +1862,8 @@ export function CallProvider({ navigationRef, children }) {
     showEndedAndCleanup,
     stopSounds,
   ]);
+
+  acceptCallRef.current = acceptCall;
 
   const rejectCall = useCallback(() => {
     const cur = callStateRef.current;

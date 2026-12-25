@@ -1,0 +1,358 @@
+import { AppState, NativeModules, Platform } from "react-native";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { io } from "socket.io-client";
+import { API_URL } from "../config/env";
+import { PUSH_ENABLED } from "../config/features";
+import { getStoredUserProfile, getToken } from "../storage/secureStore";
+
+export const INCOMING_CALL_CHANNEL_ID = "incoming_calls";
+const PENDING_CALL_ACTION_KEY = "@requin:pendingCallAction";
+const PENDING_ACTION_TTL_MS = 60000;
+
+let cachedNotifee = undefined;
+let channelCreated = false;
+let pendingCallActionMem = null;
+
+function logCallPush(msg) {
+  if (typeof __DEV__ !== "undefined" && __DEV__) {
+    console.log(`[callpush] ${msg}`);
+  }
+}
+
+export function getNotifee() {
+  if (!PUSH_ENABLED || Platform.OS !== "android") return null;
+  if (cachedNotifee !== undefined) return cachedNotifee;
+  try {
+    if (!NativeModules?.NotifeeApiModule) {
+      cachedNotifee = null;
+      return null;
+    }
+    const mod = require("@notifee/react-native");
+    cachedNotifee = mod?.default ? mod : null;
+    return cachedNotifee;
+  } catch {
+    cachedNotifee = null;
+    return null;
+  }
+}
+
+export function getCallNotificationId(callerId) {
+  const clean = String(callerId || "").trim() || "unknown";
+  return `incoming-call-${clean}`;
+}
+
+export async function ensureIncomingCallChannel() {
+  if (channelCreated) return true;
+  const mod = getNotifee();
+  if (!mod) return false;
+  const notifee = mod.default;
+  const { AndroidImportance, AndroidVisibility } = mod;
+  try {
+    await notifee.createChannel({
+      id: INCOMING_CALL_CHANNEL_ID,
+      name: "Incoming Calls",
+      importance: AndroidImportance.HIGH,
+      sound: "default",
+      vibration: true,
+      vibrationPattern: [0, 800, 600, 800],
+      visibility: AndroidVisibility.PUBLIC,
+      bypassDnd: false,
+    });
+    channelCreated = true;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function displayIncomingCallNotification(payload = {}) {
+  const mod = getNotifee();
+  if (!mod) return false;
+  const notifee = mod.default;
+  const { AndroidCategory, AndroidImportance } = mod;
+
+  const tsNum = Number(payload.ts || 0);
+  const ttlNum = Number(payload.ttlMs || 40000);
+  if (tsNum > 0 && ttlNum > 0 && Date.now() - tsNum > ttlNum) {
+    return false;
+  }
+
+  const okChannel = await ensureIncomingCallChannel();
+  if (!okChannel) return false;
+
+  const callerId = String(payload.callerId || "").trim();
+  const callerName = String(payload.callerName || "Incoming call").trim();
+  const callType = payload.callType === "video" ? "video" : "voice";
+  const notifId = getCallNotificationId(callerId);
+  const safeTtlMs =
+    Number.isFinite(ttlNum) && ttlNum > 0
+      ? Math.max(5000, tsNum > 0 ? ttlNum - Math.max(0, Date.now() - tsNum) : ttlNum)
+      : 40000;
+
+  try {
+    await notifee.displayNotification({
+      id: notifId,
+      title: callerName,
+      body: callType === "video" ? "Incoming video call" : "Incoming voice call",
+      data: {
+        type: "call",
+        callType,
+        callerId,
+        callerName,
+        callerUsername: String(payload.callerUsername || callerName),
+        callMessageId: String(payload.callMessageId || ""),
+        conversationId: String(payload.conversationId || callerId),
+        callId: String(payload.callId || payload.callMessageId || ""),
+        ts: String(tsNum || Date.now()),
+        ttlMs: String(safeTtlMs),
+      },
+      android: {
+        channelId: INCOMING_CALL_CHANNEL_ID,
+        category: AndroidCategory.CALL,
+        importance: AndroidImportance.HIGH,
+        loopSound: true,
+        ongoing: true,
+        autoCancel: false,
+        timeoutAfter: safeTtlMs,
+        color: "#00A884",
+        fullScreenAction: { id: "default" },
+        pressAction: { id: "default", launchActivity: "default" },
+        actions: [
+          {
+            title: "Decline",
+            pressAction: { id: "decline" },
+          },
+          {
+            title: "Answer",
+            pressAction: { id: "accept", launchActivity: "default" },
+          },
+        ],
+      },
+    });
+    logCallPush("notifee shown");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function cancelIncomingCallNotification(callerId = "") {
+  const mod = getNotifee();
+  if (!mod) return;
+  const notifee = mod.default;
+  const cleanCallerId = String(callerId || "").trim();
+  try {
+    if (cleanCallerId) {
+      await notifee.cancelNotification(getCallNotificationId(cleanCallerId));
+    }
+    const displayed = await notifee.getDisplayedNotifications();
+    for (const item of displayed || []) {
+      const d = item?.notification?.data;
+      if (d?.type === "call" && (!cleanCallerId || String(d?.callerId || "") === cleanCallerId)) {
+        if (item?.id) {
+          await notifee.cancelNotification(item.id);
+        }
+      }
+    }
+    logCallPush("cancelled");
+  } catch {
+    // ignore
+  }
+}
+
+export async function setPendingCallAction(entry) {
+  if (!entry || !entry.action) return;
+  const normalized = {
+    action: entry.action === "accept" ? "accept" : "open",
+    callerId: String(entry.callerId || ""),
+    callMessageId: String(entry.callMessageId || ""),
+    ts: Number(entry.ts || Date.now()),
+  };
+  pendingCallActionMem = normalized;
+  try {
+    await AsyncStorage.setItem(PENDING_CALL_ACTION_KEY, JSON.stringify(normalized));
+  } catch {
+    // ignore
+  }
+}
+
+export async function clearPendingCallAction() {
+  pendingCallActionMem = null;
+  try {
+    await AsyncStorage.removeItem(PENDING_CALL_ACTION_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export async function consumePendingCallAction(callerId = "") {
+  let candidate = pendingCallActionMem;
+  if (!candidate) {
+    try {
+      const raw = await AsyncStorage.getItem(PENDING_CALL_ACTION_KEY);
+      if (raw) candidate = JSON.parse(raw);
+    } catch {
+      candidate = null;
+    }
+  }
+  if (!candidate) return null;
+  const expired = Date.now() - Number(candidate.ts || 0) > PENDING_ACTION_TTL_MS;
+  if (expired) {
+    await clearPendingCallAction();
+    return null;
+  }
+  const cid = String(callerId || "").trim();
+  if (cid && candidate.callerId && candidate.callerId !== cid) {
+    return null;
+  }
+  await clearPendingCallAction();
+  return candidate;
+}
+
+async function handleDeclineFromNotification(data = {}) {
+  const callerId = String(data?.callerId || "").trim();
+  await cancelIncomingCallNotification(callerId);
+  await clearPendingCallAction();
+
+  try {
+    const token = await getToken();
+    const profile = await getStoredUserProfile();
+    const myUsername = String(profile?.username || "").trim();
+    const toUsername = String(data?.callerUsername || data?.callerName || "").trim();
+    if (!token || !myUsername || !toUsername || !API_URL) return;
+
+    const eventName =
+      data?.callType === "video" ? "reject-video-call" : "reject-voice-call";
+    const callId = String(data?.callId || data?.callMessageId || "").trim();
+
+    await new Promise((resolve) => {
+      let settled = false;
+      let sock = null;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        try {
+          sock?.disconnect?.();
+        } catch {
+          // ignore
+        }
+        resolve();
+      };
+
+      const timer = setTimeout(finish, 6000);
+      try {
+        sock = io(API_URL, {
+          auth: { token },
+          transports: ["websocket", "polling"],
+          reconnection: false,
+          timeout: 5000,
+        });
+        sock.on("connect", () => {
+          try {
+            sock.emit("add-user", myUsername);
+            sock.emit(eventName, {
+              from: myUsername,
+              to: toUsername,
+              ...(callId ? { callId } : {}),
+            });
+          } catch {
+            // ignore
+          }
+          setTimeout(() => {
+            clearTimeout(timer);
+            finish();
+          }, 400);
+        });
+        sock.on("connect_error", () => {
+          clearTimeout(timer);
+          finish();
+        });
+      } catch {
+        clearTimeout(timer);
+        finish();
+      }
+    });
+  } catch {
+    // never crash headless task
+  }
+}
+
+export async function handleNotifeeEvent({ type, detail }) {
+  const mod = getNotifee();
+  if (!mod) return;
+  const { EventType } = mod;
+  const notifData = detail?.notification?.data || {};
+  if (notifData?.type !== "call") return;
+
+  const pressId = detail?.pressAction?.id;
+  if (type === EventType.ACTION_PRESS && pressId === "decline") {
+    await handleDeclineFromNotification(notifData);
+    return;
+  }
+
+  if (type === EventType.ACTION_PRESS && pressId === "accept") {
+    await setPendingCallAction({
+      action: "accept",
+      callerId: notifData.callerId,
+      callMessageId: notifData.callMessageId,
+      ts: Date.now(),
+    });
+    await cancelIncomingCallNotification(notifData.callerId);
+    return;
+  }
+
+  if (type === EventType.PRESS) {
+    await setPendingCallAction({
+      action: "open",
+      callerId: notifData.callerId,
+      callMessageId: notifData.callMessageId,
+      ts: Date.now(),
+    });
+  }
+}
+
+export function registerForegroundNotifeeHandler() {
+  const mod = getNotifee();
+  if (!mod) return () => {};
+  try {
+    return mod.default.onForegroundEvent((evt) => {
+      if (AppState.currentState === "active") {
+        handleNotifeeEvent(evt).catch(() => {});
+      }
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+export async function getFullScreenIntentStatus() {
+  const mod = getNotifee();
+  if (!mod) return null;
+  try {
+    const settings = await mod.default.getNotificationSettings();
+    return settings?.android?.fullScreenIntent ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function triggerTestIncomingCallNotification() {
+  const mod = getNotifee();
+  if (!mod) return false;
+  await ensureIncomingCallChannel();
+  setTimeout(() => {
+    displayIncomingCallNotification({
+      type: "call",
+      callType: "voice",
+      callerId: "test-caller",
+      callerName: "Test caller",
+      callerUsername: "Test caller",
+      ts: String(Date.now()),
+      ttlMs: "40000",
+    }).catch(() => {});
+    setTimeout(() => {
+      cancelIncomingCallNotification("test-caller").catch(() => {});
+    }, 40000);
+  }, 8000);
+  return true;
+}

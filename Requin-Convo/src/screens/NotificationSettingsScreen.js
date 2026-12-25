@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import {
   ActivityIndicator,
   Linking,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -9,6 +10,7 @@ import {
   Text,
   View,
 } from "react-native";
+import Constants from "expo-constants";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import { useAuth } from "../auth/AuthContext";
@@ -32,6 +34,11 @@ import {
   scheduleLocalTestNotification,
   setupNotificationChannels,
 } from "../notifications/pushClient";
+import {
+  getFullScreenIntentStatus,
+  getNotifee,
+  triggerTestIncomingCallNotification,
+} from "../calls/callNotifications";
 import { formatMessageTime } from "../utils/format";
 import ScreenHeader from "../components/ScreenHeader";
 
@@ -59,19 +66,21 @@ export default function NotificationSettingsScreen({ navigation }) {
   });
   const [fixing, setFixing] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [fullScreenStatus, setFullScreenStatus] = useState(null);
 
   const loadState = useCallback(async () => {
     setLoading(true);
     try {
       const did = await getDeviceId();
       setDeviceId(did);
-      const [pStatus, tokenOk, serverPrefs, serverStatus] = await Promise.all([
+      const [pStatus, tokenOk, serverPrefs, serverStatus, fsiStatus] = await Promise.all([
         PUSH_ENABLED
           ? getNotificationPermissionStatus()
           : Promise.resolve({ granted: false, canAskAgain: false }),
         PUSH_ENABLED ? hasLocalPushToken() : Promise.resolve(false),
         PUSH_ENABLED ? getDevicePrefsApi(did).catch(() => null) : Promise.resolve(null),
         isAdmin ? getDeviceStatusApi(did).catch(() => null) : Promise.resolve(null),
+        getFullScreenIntentStatus().catch(() => null),
       ]);
       setPerm(pStatus);
       if (serverPrefs) setPrefs(serverPrefs);
@@ -80,6 +89,7 @@ export default function NotificationSettingsScreen({ navigation }) {
         hasToken: Boolean(tokenOk),
         serverStatus,
       });
+      setFullScreenStatus(fsiStatus);
     } catch {
       // keep defaults
     } finally {
@@ -180,6 +190,54 @@ export default function NotificationSettingsScreen({ navigation }) {
       showAlert({
         type: "danger",
         title: "Local test failed",
+        message: getFriendlyError(err),
+      });
+    }
+  };
+
+  const handleOpenFullScreenSettings = async () => {
+    const pkg =
+      Constants?.expoConfig?.android?.package || "com.gaurav_kt_09.requinchat";
+    try {
+      await Linking.sendIntent(
+        "android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT",
+        [{ key: "android.provider.extra.APP_PACKAGE", value: pkg }]
+      );
+    } catch {
+      await Linking.openSettings();
+    }
+  };
+
+  const handleOpenBatterySettings = async () => {
+    try {
+      await Linking.sendIntent(
+        "android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS"
+      );
+    } catch {
+      await Linking.openSettings();
+    }
+  };
+
+  const handleTestIncomingCall = async () => {
+    try {
+      const ok = await triggerTestIncomingCallNotification();
+      if (!ok) {
+        showAlert({
+          type: "warning",
+          title: "Unavailable",
+          message: "Use the installed Requin Chat build with Notifee enabled.",
+        });
+        return;
+      }
+      showAlert({
+        type: "info",
+        title: "Test call scheduled",
+        message: "Lock your phone now. Ringing in 8 seconds.",
+      });
+    } catch (err) {
+      showAlert({
+        type: "danger",
+        title: "Test failed",
         message: getFriendlyError(err),
       });
     }
@@ -390,6 +448,92 @@ export default function NotificationSettingsScreen({ navigation }) {
             ))
           )}
         </View>
+
+        {Platform.OS === "android" && PUSH_ENABLED ? (
+          <View
+            style={[
+              styles.diagCard,
+              { backgroundColor: theme.surface, borderColor: theme.border },
+            ]}
+          >
+            <Text style={[styles.diagTitle, { color: theme.text }]}>
+              Calls when the app is closed
+            </Text>
+
+            <Pressable
+              onPress={handleOpenFullScreenSettings}
+              style={[
+                styles.row,
+                {
+                  paddingHorizontal: 0,
+                  paddingVertical: 10,
+                  borderBottomWidth: StyleSheet.hairlineWidth,
+                  borderBottomColor: theme.border,
+                },
+              ]}
+            >
+              <Ionicons
+                name="phone-portrait-outline"
+                size={20}
+                color={theme.primary}
+                style={styles.rowIcon}
+              />
+              <View style={styles.rowBody}>
+                <Text style={[styles.rowTitle, { color: theme.text }]}>
+                  Full-screen calls
+                </Text>
+                <Text style={[styles.rowSub, { color: theme.textSecondary }]}>
+                  {fullScreenStatus === 1
+                    ? "Allowed"
+                    : fullScreenStatus === 0
+                    ? "Not allowed · Tap to enable"
+                    : "Tap to check Android full-screen permission"}
+                </Text>
+              </View>
+              <Ionicons
+                name="chevron-forward"
+                size={18}
+                color={theme.textSecondary}
+              />
+            </Pressable>
+
+            <View style={styles.diagActions}>
+              <Pressable
+                onPress={handleOpenBatterySettings}
+                style={[
+                  styles.diagBtn,
+                  {
+                    backgroundColor: theme.surfaceAlt,
+                    borderColor: theme.border,
+                    borderWidth: StyleSheet.hairlineWidth,
+                  },
+                ]}
+              >
+                <Text style={[styles.diagBtnTextAlt, { color: theme.text }]}>
+                  Battery settings
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={handleTestIncomingCall}
+                disabled={!getNotifee()}
+                style={[
+                  styles.diagBtn,
+                  {
+                    backgroundColor: theme.primary,
+                    opacity: getNotifee() ? 1 : 0.55,
+                  },
+                ]}
+              >
+                <Text style={styles.diagBtnText}>Test incoming call</Text>
+              </Pressable>
+            </View>
+
+            <Text style={[styles.bgNote, { color: theme.textSecondary }]}>
+              Some phones (Xiaomi, Oppo, Vivo) also need Autostart and Lock screen permission in their own settings.
+            </Text>
+          </View>
+        ) : null}
 
         {isAdmin ? (
           <View
