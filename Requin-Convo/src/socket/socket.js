@@ -5,7 +5,34 @@ import { getDeviceId } from "../notifications/pushClient";
 
 let activeSocket = null;
 let registeredUsername = "";
+let callListenersReady = false;
+let pendingAddUserTimer = null;
 const socketListeners = new Set();
+
+function emitAddUserIfReady(sock) {
+  if (!sock?.connected || !registeredUsername) return;
+  sock.emit("add-user", registeredUsername);
+  emitAppState(AppState.currentState === "active");
+}
+
+export function markCallListenersReady() {
+  callListenersReady = true;
+  if (pendingAddUserTimer) {
+    clearTimeout(pendingAddUserTimer);
+    pendingAddUserTimer = null;
+  }
+  if (activeSocket?.connected && registeredUsername) {
+    emitAddUserIfReady(activeSocket);
+  }
+}
+
+export function reRegisterSocketUser() {
+  if (activeSocket?.connected && registeredUsername) {
+    emitAddUserIfReady(activeSocket);
+    return true;
+  }
+  return false;
+}
 
 function notifySocketListeners() {
   for (const fn of socketListeners) {
@@ -59,10 +86,18 @@ export function createSocket(token, username = "") {
   });
 
   sock.on("connect", () => {
-    if (registeredUsername) {
-      sock.emit("add-user", registeredUsername);
+    if (pendingAddUserTimer) {
+      clearTimeout(pendingAddUserTimer);
+      pendingAddUserTimer = null;
     }
-    emitAppState(AppState.currentState === "active");
+    if (callListenersReady) {
+      emitAddUserIfReady(sock);
+    } else {
+      pendingAddUserTimer = setTimeout(() => {
+        pendingAddUserTimer = null;
+        emitAddUserIfReady(sock);
+      }, 150);
+    }
   });
 
   activeSocket = sock;
@@ -120,6 +155,11 @@ export function waitForSocketConnected(timeoutMs = 3000) {
 
 export function disconnectSocket() {
   registeredUsername = "";
+  callListenersReady = false;
+  if (pendingAddUserTimer) {
+    clearTimeout(pendingAddUserTimer);
+    pendingAddUserTimer = null;
+  }
   if (activeSocket) {
     activeSocket.disconnect();
     activeSocket = null;

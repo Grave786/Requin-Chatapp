@@ -849,10 +849,6 @@ export default function ChatScreen({ route, navigation }) {
       const snippet =
         formatMessagePreview(msg.message, msg.messageDetails, msg.messageType) ||
         String(msg.message || "");
-      console.log("[swipe-reply] triggered", {
-        messageId: mid,
-        fromSelf: Boolean(msg?.fromSelf),
-      });
       setReplyingTo({
         messageId: mid,
         senderName,
@@ -2152,7 +2148,7 @@ export default function ChatScreen({ route, navigation }) {
                     {showDate ? <DateSeparator date={item.date} /> : null}
                     <SwipeableMessage
                       message={item}
-                      disabled={selectionMode || isDeleted || isUnsent || isCallMsg}
+                      disabled={selectionMode || isDeleted || isUnsent}
                       onReply={handleReplySelect}
                     >
                       <MessageBubble

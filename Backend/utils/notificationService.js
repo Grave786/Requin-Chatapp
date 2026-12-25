@@ -8,37 +8,175 @@ const { findHrmsUsersByIds } = require("./hrmsIdentityResolver");
 let fcmMessaging = null;
 let fcmInitAttempted = false;
 let fcmProjectId = "";
+let fcmInitReason = "missing-env";
+let fcmApiCheck = "unknown";
+let fcmApiCode = "none";
+let fcmApiCheckPromise = null;
+
+function sanitizeEnvValue(raw) {
+  let s = String(raw || "").trim();
+  if (
+    (s.startsWith('"') && s.endsWith('"')) ||
+    (s.startsWith("'") && s.endsWith("'"))
+  ) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function validateServiceAccountObject(parsed) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, reason: "invalid-json" };
+  }
+  if ((parsed.project_info || parsed.client) && (!parsed.type || !parsed.private_key)) {
+    return { ok: false, reason: "wrong-file-google-services" };
+  }
+  const type = sanitizeEnvValue(parsed.type);
+  const projectId = sanitizeEnvValue(parsed.project_id);
+  const clientEmail = sanitizeEnvValue(parsed.client_email);
+  const privateKey = sanitizeEnvValue(parsed.private_key).replace(/\\n/g, "\n");
+  if (type !== "service_account" || !projectId || !clientEmail || !privateKey) {
+    return { ok: false, reason: "missing-fields" };
+  }
+  return {
+    ok: true,
+    reason: "ok",
+    serviceAccount: {
+      ...parsed,
+      type,
+      project_id: projectId,
+      client_email: clientEmail,
+      private_key: privateKey,
+    },
+  };
+}
+
+function loadServiceAccountCredentials() {
+  const rawB64 = sanitizeEnvValue(process.env.FIREBASE_SERVICE_ACCOUNT_BASE64);
+  if (rawB64) {
+    const compact = rawB64.replace(/\s+/g, "");
+    if (!/^[A-Za-z0-9+/=]+$/.test(compact) || compact.length % 4 !== 0) {
+      return { ok: false, reason: "invalid-base64" };
+    }
+    let decoded = "";
+    try {
+      decoded = Buffer.from(compact, "base64").toString("utf8").trim();
+      if (!decoded.startsWith("{")) {
+        const inner = decoded.replace(/\s+/g, "");
+        if (/^[A-Za-z0-9+/=]+$/.test(inner) && inner.length % 4 === 0) {
+          decoded = Buffer.from(inner, "base64").toString("utf8").trim();
+        }
+      }
+    } catch {
+      return { ok: false, reason: "invalid-base64" };
+    }
+    if (!decoded || decoded.includes("\uFFFD")) {
+      return { ok: false, reason: "invalid-base64" };
+    }
+    try {
+      const parsed = JSON.parse(decoded);
+      return validateServiceAccountObject(parsed);
+    } catch {
+      return { ok: false, reason: decoded.startsWith("{") ? "invalid-json" : "invalid-base64" };
+    }
+  }
+
+  const rawJson = sanitizeEnvValue(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+  if (rawJson) {
+    try {
+      const parsed = JSON.parse(rawJson);
+      return validateServiceAccountObject(parsed);
+    } catch {
+      return { ok: false, reason: "invalid-json" };
+    }
+  }
+
+  const projectId = sanitizeEnvValue(process.env.FIREBASE_PROJECT_ID);
+  const clientEmail = sanitizeEnvValue(process.env.FIREBASE_CLIENT_EMAIL);
+  const privateKey = sanitizeEnvValue(process.env.FIREBASE_PRIVATE_KEY);
+  if (projectId || clientEmail || privateKey) {
+    return validateServiceAccountObject({
+      type: "service_account",
+      project_id: projectId,
+      client_email: clientEmail,
+      private_key: privateKey,
+    });
+  }
+
+  return { ok: false, reason: "missing-env" };
+}
+
+function classifyDryRunError(err) {
+  const code = String(err?.code || err?.errorInfo?.code || "").trim();
+  const msg = String(err?.message || "").toLowerCase();
+  if (
+    code === "messaging/invalid-argument" ||
+    code === "messaging/registration-token-not-registered" ||
+    code === "invalid-registration-token" ||
+    code.includes("invalid-registration-token") ||
+    msg.includes("invalid-registration-token")
+  ) {
+    return { apiCheck: "ok", apiCode: code || "none" };
+  }
+  if (
+    code === "messaging/authentication-error" ||
+    code === "app/invalid-credential" ||
+    code === "third-party-auth-error" ||
+    code.includes("third-party-auth-error") ||
+    msg.includes("permission denied") ||
+    msg.includes("api has not been used") ||
+    msg.includes("disabled")
+  ) {
+    return { apiCheck: "failed", apiCode: code || "auth-error" };
+  }
+  return { apiCheck: "unknown", apiCode: code || "none" };
+}
+
+function runFcmDryRunCheck(messaging, projectId) {
+  if (fcmApiCheckPromise) return fcmApiCheckPromise;
+  fcmApiCheckPromise = (async () => {
+    try {
+      await messaging.send({ token: "dryrun", notification: { title: "t" } }, true);
+      fcmApiCheck = "ok";
+      fcmApiCode = "none";
+    } catch (err) {
+      const classified = classifyDryRunError(err);
+      fcmApiCheck = classified.apiCheck;
+      fcmApiCode = classified.apiCode;
+    }
+    console.log(
+      `[push] fcm initialized projectId=${projectId} api=${fcmApiCheck} code=${fcmApiCode || "none"}`
+    );
+  })();
+  return fcmApiCheckPromise;
+}
 
 function getFcmMessaging() {
   if (fcmInitAttempted) return fcmMessaging;
   fcmInitAttempted = true;
-  const rawB64 = String(process.env.FIREBASE_SERVICE_ACCOUNT_BASE64 || "").trim();
-  if (!rawB64) {
-    console.warn("[push] fcm disabled reason=missing-env");
-    return null;
-  }
-  let serviceAccount = null;
-  try {
-    const jsonStr = Buffer.from(rawB64, "base64").toString("utf8");
-    serviceAccount = JSON.parse(jsonStr);
-  } catch {
-    console.warn("[push] fcm disabled reason=invalid-json");
+  const loaded = loadServiceAccountCredentials();
+  if (!loaded.ok) {
+    fcmInitReason = loaded.reason;
     fcmMessaging = null;
+    fcmProjectId = "";
+    console.warn(`[push] fcm disabled reason=${fcmInitReason}`);
     return null;
   }
   try {
     if (!admin.apps.length) {
       admin.initializeApp({
-        credential: admin.credential.cert(serviceAccount),
+        credential: admin.credential.cert(loaded.serviceAccount),
       });
     }
     fcmMessaging = admin.messaging();
-    fcmProjectId = String(serviceAccount?.project_id || "");
-    console.log(`[push] fcm initialized projectId=${fcmProjectId}`);
+    fcmProjectId = String(loaded.serviceAccount.project_id || "");
+    fcmInitReason = "ok";
+    runFcmDryRunCheck(fcmMessaging, fcmProjectId);
   } catch {
-    console.warn("[push] fcm disabled reason=init-error");
+    fcmInitReason = "init-error";
     fcmMessaging = null;
     fcmProjectId = "";
+    console.warn(`[push] fcm disabled reason=${fcmInitReason}`);
   }
   return fcmMessaging;
 }
@@ -688,7 +826,26 @@ async function createAndDispatchNotifications({
 }
 
 function isFcmConfigured() {
-  return Boolean(getFcmMessaging());
+  return Boolean(getFcmMessaging()) && fcmInitReason === "ok" && fcmApiCheck !== "failed";
+}
+
+function getFcmDiagnostics() {
+  getFcmMessaging();
+  return {
+    fcmConfigured: isFcmConfigured(),
+    projectId: fcmProjectId,
+    fcmReason: fcmInitReason,
+    fcmApiCheck,
+    fcmApiCode,
+  };
+}
+
+async function ensureFcmDiagnostics() {
+  getFcmMessaging();
+  if (fcmApiCheckPromise) {
+    await fcmApiCheckPromise.catch(() => {});
+  }
+  return getFcmDiagnostics();
 }
 
 async function sendFcmTestPush({ tokens = [] }) {
@@ -737,6 +894,8 @@ module.exports = {
   isPushConfigured,
   isFcmConfigured,
   getFcmProjectId,
+  getFcmDiagnostics,
+  ensureFcmDiagnostics,
   getVapidPublicKey,
   buildNotificationPreview,
   createAndDispatchNotifications,

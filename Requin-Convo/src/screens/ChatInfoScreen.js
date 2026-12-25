@@ -8,6 +8,7 @@ import {
   Modal,
   Pressable,
   ScrollView,
+  StatusBar,
   StyleSheet,
   Text,
   TextInput,
@@ -971,35 +972,61 @@ export default function ChatInfoScreen({ route, navigation }) {
       <Modal
         visible={avatarModalVisible}
         transparent
+        statusBarTranslucent
         animationType="fade"
         onRequestClose={() => setAvatarModalVisible(false)}
       >
-        <Pressable
-          style={[styles.avatarBackdrop, { backgroundColor: theme.overlay }]}
-          onPress={() => setAvatarModalVisible(false)}
-        >
-          <Pressable
-            onPress={() => setAvatarModalVisible(false)}
-            style={styles.closeAvatarBtn}
-            hitSlop={12}
+        <View style={styles.avatarBackdrop}>
+          <View
+            style={[
+              styles.avatarTopBar,
+              {
+                paddingTop:
+                  Math.max(insets.top, StatusBar.currentHeight || 0) + 8,
+              },
+            ]}
           >
-            <Ionicons name="close" size={28} color="#FFFFFF" />
+            <Pressable
+              onPress={() => setAvatarModalVisible(false)}
+              hitSlop={12}
+              style={styles.avatarTopBtn}
+              accessibilityLabel="Close photo"
+            >
+              <Ionicons name="arrow-back" size={24} color="#FFFFFF" />
+            </Pressable>
+            <Text numberOfLines={1} style={styles.avatarTopTitle}>
+              {displayName}
+            </Text>
+            <Pressable
+              onPress={() => setAvatarModalVisible(false)}
+              hitSlop={12}
+              style={styles.avatarTopBtn}
+              accessibilityLabel="Close"
+            >
+              <Ionicons name="close" size={24} color="#FFFFFF" />
+            </Pressable>
+          </View>
+
+          <Pressable
+            style={styles.avatarCenterArea}
+            onPress={() => setAvatarModalVisible(false)}
+          >
+            {displayAvatar ? (
+              <Image
+                source={{ uri: displayAvatar }}
+                style={styles.fullAvatar}
+                resizeMode="contain"
+              />
+            ) : (
+              <Avatar
+                src=""
+                name={displayName}
+                size={180}
+                type={type}
+              />
+            )}
           </Pressable>
-          {displayAvatar ? (
-            <Image
-              source={{ uri: displayAvatar }}
-              style={styles.fullAvatar}
-              resizeMode="contain"
-            />
-          ) : (
-            <Avatar
-              src=""
-              name={displayName}
-              size={180}
-              type={type}
-            />
-          )}
-        </Pressable>
+        </View>
       </Modal>
 
       <Modal
@@ -1443,19 +1470,37 @@ const styles = StyleSheet.create({
   },
   avatarBackdrop: {
     flex: 1,
+    backgroundColor: "#000000",
+  },
+  avatarTopBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 12,
+    paddingBottom: 12,
+    gap: 10,
+    backgroundColor: "rgba(0,0,0,0.65)",
+  },
+  avatarTopBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
     alignItems: "center",
     justifyContent: "center",
-    padding: 24,
   },
-  closeAvatarBtn: {
-    position: "absolute",
-    top: 48,
-    right: 20,
-    padding: 8,
+  avatarTopTitle: {
+    flex: 1,
+    color: "#FFFFFF",
+    fontSize: 18,
+    fontWeight: "700",
+  },
+  avatarCenterArea: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 12,
   },
   fullAvatar: {
-    width: "90%",
-    height: "60%",
-    borderRadius: 16,
+    width: "100%",
+    height: "100%",
   },
 });

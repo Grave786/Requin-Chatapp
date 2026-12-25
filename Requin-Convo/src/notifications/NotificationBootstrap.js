@@ -1,8 +1,14 @@
-import { useCallback, useEffect, useRef } from "react";
-import { AppState } from "react-native";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { ActivityIndicator, AppState, Modal, StyleSheet, Text, View } from "react-native";
 import { useAuth } from "../auth/AuthContext";
+import { useTheme } from "../theme/theme";
 import { useAlert } from "../components/AppAlert";
-import { emitAppState, waitForSocketConnected } from "../socket/socket";
+import { useCall } from "../calls/CallContext";
+import {
+  emitAppState,
+  reRegisterSocketUser,
+  waitForSocketConnected,
+} from "../socket/socket";
 import { getCache } from "../utils/cache";
 import { toId } from "../utils/format";
 import { getNotifications, PUSH_ENABLED } from "../config/features";
@@ -18,8 +24,12 @@ import {
 
 export default function NotificationBootstrap({ navigationRef }) {
   const { user, token, loading } = useAuth();
-  const { confirm } = useAlert();
+  const { theme } = useTheme();
+  const { showAlert, confirm } = useAlert();
+  const { callState } = useCall();
 
+  const [connectingCall, setConnectingCall] = useState(false);
+  const callWaitTimerRef = useRef(null);
   const pendingActionRef = useRef(null);
   const promptedUserRef = useRef(false);
 
@@ -48,12 +58,24 @@ export default function NotificationBootstrap({ navigationRef }) {
       if (!navigationRef?.isReady?.()) return;
 
       if (type === "call") {
+        setConnectingCall(true);
+        if (callWaitTimerRef.current) clearTimeout(callWaitTimerRef.current);
+        callWaitTimerRef.current = setTimeout(() => {
+          callWaitTimerRef.current = null;
+          setConnectingCall(false);
+          showAlert({
+            type: "info",
+            title: "Call unavailable",
+            message: "The call has ended or was missed",
+          });
+        }, 8000);
+
         try {
           await waitForSocketConnected(5000);
+          reRegisterSocketUser();
         } catch {
-          // navigate to Chats anyway
+          // wait timer will handle missed state
         }
-        navigationRef.navigate("MainTabs");
         return;
       }
 
@@ -262,5 +284,57 @@ export default function NotificationBootstrap({ navigationRef }) {
     return unsub;
   }, [navigationRef]);
 
-  return null;
+  useEffect(() => {
+    if (!connectingCall) return;
+    if (callState?.state && callState.state !== "idle") {
+      if (callWaitTimerRef.current) {
+        clearTimeout(callWaitTimerRef.current);
+        callWaitTimerRef.current = null;
+      }
+      setConnectingCall(false);
+    }
+  }, [connectingCall, callState?.state]);
+
+  if (!connectingCall) return null;
+
+  return (
+    <Modal visible transparent animationType="fade" statusBarTranslucent>
+      <View style={bootstrapStyles.backdrop}>
+        <View
+          style={[
+            bootstrapStyles.card,
+            { backgroundColor: theme.surface, borderColor: theme.border },
+          ]}
+        >
+          <ActivityIndicator size="small" color={theme.primary} />
+          <Text style={[bootstrapStyles.text, { color: theme.text }]}>
+            Connecting to the call...
+          </Text>
+        </View>
+      </View>
+    </Modal>
+  );
 }
+
+const bootstrapStyles = StyleSheet.create({
+  backdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.45)",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 24,
+  },
+  card: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    paddingHorizontal: 20,
+    paddingVertical: 14,
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  text: {
+    fontSize: 14.5,
+    fontWeight: "600",
+  },
+});

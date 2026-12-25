@@ -22,6 +22,7 @@ import { useAlert } from "../components/AppAlert";
 import {
   ensureSocketConnected,
   getSocket,
+  markCallListenersReady,
   onSocketChange,
   waitForSocketConnected,
 } from "../socket/socket";
@@ -351,6 +352,7 @@ export function CallProvider({ navigationRef, children }) {
 
   const inviteAckTimerRef = useRef(null);
   const noAnswerTimerRef = useRef(null);
+  const incomingSafetyTimerRef = useRef(null);
   const connectionTimerRef = useRef(null);
   const callRetryTimerRef = useRef(null);
   const slowServerTimerRef = useRef(null);
@@ -392,6 +394,10 @@ export function CallProvider({ navigationRef, children }) {
     if (noAnswerTimerRef.current) {
       clearTimeout(noAnswerTimerRef.current);
       noAnswerTimerRef.current = null;
+    }
+    if (incomingSafetyTimerRef.current) {
+      clearTimeout(incomingSafetyTimerRef.current);
+      incomingSafetyTimerRef.current = null;
     }
     if (connectionTimerRef.current) {
       clearTimeout(connectionTimerRef.current);
@@ -830,6 +836,9 @@ export function CallProvider({ navigationRef, children }) {
       ) {
         pendingAcceptRef.current = false;
         incomingCall.answer(localStreamRef.current);
+        if (typeof __DEV__ !== "undefined" && __DEV__) {
+          console.log("[call] media answered");
+        }
         attachMediaCall(incomingCall, type);
         return;
       }
@@ -873,7 +882,13 @@ export function CallProvider({ navigationRef, children }) {
     const handleIncomingInvite = (type) => (payload = {}) => {
       const fromName = payload?.from;
       if (!fromName) return;
+      if (typeof __DEV__ !== "undefined" && __DEV__) {
+        console.log(`[call] invite received type=${type}`);
+      }
       if (groupCallBusyRef.current) {
+        if (typeof __DEV__ !== "undefined" && __DEV__) {
+          console.log("[call] busy-rejected reason=group-call");
+        }
         sock.emit("call-busy", { to: fromName, from: username });
         return;
       }
@@ -885,6 +900,9 @@ export function CallProvider({ navigationRef, children }) {
           String(cur.peerUser?.name || "").trim().toLowerCase() ===
             String(fromName).trim().toLowerCase();
         if (!sameIncoming) {
+          if (typeof __DEV__ !== "undefined" && __DEV__) {
+            console.log(`[call] busy-rejected reason=${cur.state}`);
+          }
           sock.emit("call-busy", { to: fromName, from: username });
         }
         return;
@@ -892,6 +910,16 @@ export function CallProvider({ navigationRef, children }) {
 
       finalizedRef.current = false;
       activeCallMessageIdRef.current = payload?.callMessageId || null;
+      if (incomingSafetyTimerRef.current) {
+        clearTimeout(incomingSafetyTimerRef.current);
+      }
+      incomingSafetyTimerRef.current = setTimeout(() => {
+        incomingSafetyTimerRef.current = null;
+        if (callStateRef.current.state === "incoming") {
+          cleanupCall();
+        }
+      }, 45000);
+
       setCallState({
         ...INITIAL_CALL_STATE,
         state: "incoming",
@@ -902,6 +930,9 @@ export function CallProvider({ navigationRef, children }) {
           avatar: payload?.profilePicture || "",
         },
       });
+      if (typeof __DEV__ !== "undefined" && __DEV__) {
+        console.log("[call] state=incoming");
+      }
       startRingtone();
     };
 
@@ -1089,6 +1120,11 @@ export function CallProvider({ navigationRef, children }) {
     sock.on("call-media-state", onCallMediaState);
     sock.on("call-ringing", onCallRinging);
     sock.on("call-handled-elsewhere", onCallHandledElsewhere);
+
+    if (typeof __DEV__ !== "undefined" && __DEV__) {
+      console.log("[call] listeners ready");
+    }
+    markCallListenersReady();
 
     return () => {
       unsubMedia();
@@ -1417,6 +1453,13 @@ export function CallProvider({ navigationRef, children }) {
     const curUser = userRef.current;
     if (cur.state !== "incoming" || !curUser?._id) return;
 
+    if (typeof __DEV__ !== "undefined" && __DEV__) {
+      console.log("[call] accept pressed");
+    }
+    if (incomingSafetyTimerRef.current) {
+      clearTimeout(incomingSafetyTimerRef.current);
+      incomingSafetyTimerRef.current = null;
+    }
     stopSounds();
     if (!isWebRTCAvailable) {
       const err = new Error("WebRTC unavailable");
@@ -1533,15 +1576,23 @@ export function CallProvider({ navigationRef, children }) {
       }));
 
       if (cur.peerUser?.name) {
+        ensureSocketConnected(tokenRef.current, curUser.username);
+        await waitForSocketConnected(5000).catch(() => {});
         getSocket()?.emit("accept-incoming-call", {
           to: cur.peerUser.name,
           callType: effectiveType,
           peerId: getMyPeerId() || `rq-${curUser._id}`,
         });
+        if (typeof __DEV__ !== "undefined" && __DEV__) {
+          console.log("[call] accept emitted");
+        }
       }
 
       if (incomingMediaCallRef.current) {
         incomingMediaCallRef.current.answer(stream);
+        if (typeof __DEV__ !== "undefined" && __DEV__) {
+          console.log("[call] media answered");
+        }
         attachMediaCall(incomingMediaCallRef.current, effectiveType);
         incomingMediaCallRef.current = null;
       } else {

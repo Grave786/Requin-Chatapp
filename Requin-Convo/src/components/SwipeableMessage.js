@@ -3,9 +3,9 @@ import { Animated, PanResponder, Platform, StyleSheet, Vibration, View } from "r
 import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../theme/theme";
 
-const TRIGGER_THRESHOLD = 42;
+const TRIGGER_THRESHOLD = 48;
 const MAX_TRANSLATE = 64;
-const EDGE_GUARD_PX = 8;
+const EDGE_GUARD_PX = 24;
 
 function SwipeableMessage({
   message,
@@ -53,7 +53,7 @@ function SwipeableMessage({
           if (disabledRef.current) return false;
           if (gs.x0 <= EDGE_GUARD_PX) return false;
           const shouldClaim =
-            gs.dx > 6 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.2;
+            gs.dx > 10 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.5;
           if (shouldClaim) {
             swipingRef.current = true;
             triggeredRef.current = false;
@@ -64,7 +64,7 @@ function SwipeableMessage({
         onMoveShouldSetPanResponder: (_, gs) => {
           if (disabledRef.current) return false;
           if (gs.x0 <= EDGE_GUARD_PX) return false;
-          return gs.dx > 6 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.2;
+          return gs.dx > 10 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.5;
         },
         onPanResponderGrant: () => {
           swipingRef.current = true;
@@ -79,7 +79,7 @@ function SwipeableMessage({
             thresholdNotifiedRef.current = true;
             if (Platform.OS === "android") {
               try {
-                Vibration.vibrate(12);
+                Vibration.vibrate(10);
               } catch {
                 // ignore
               }
@@ -97,17 +97,15 @@ function SwipeableMessage({
           translateX.setValue(clamped);
         },
         onPanResponderRelease: (_, gs) => {
-          console.log("[swipe-reply] release", {
-            dx: Math.round(gs.dx),
-            dy: Math.round(gs.dy),
-            disabled: disabledRef.current,
-          });
           if (
             !disabledRef.current &&
             !triggeredRef.current &&
             gs.dx >= TRIGGER_THRESHOLD
           ) {
             triggeredRef.current = true;
+            if (typeof __DEV__ !== "undefined" && __DEV__) {
+              console.log("[swipe] reply");
+            }
             onReplyRef.current?.(messageRef.current);
           }
           springBack();

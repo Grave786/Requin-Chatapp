@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Animated, Image, Modal, Pressable, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
@@ -19,6 +19,11 @@ export default function IncomingCallModal({
   const slideAnim = useRef(new Animated.Value(80)).current;
   const ringAnim = useRef(new Animated.Value(0)).current;
   const acceptPulse = useRef(new Animated.Value(1)).current;
+  const [acted, setActed] = useState(false);
+
+  useEffect(() => {
+    setActed(false);
+  }, [visible, caller?.name]);
 
   useEffect(() => {
     if (!visible) return undefined;
@@ -161,10 +166,19 @@ export default function IncomingCallModal({
         <View style={styles.actionsRow}>
           <View style={styles.actionCol}>
             <Pressable
-              onPress={onDecline}
+              onPress={() => {
+                if (acted) return;
+                setActed(true);
+                onDecline?.();
+              }}
+              disabled={acted}
+              hitSlop={12}
               style={({ pressed }) => [
                 styles.roundBtn,
-                { backgroundColor: theme.danger, opacity: pressed ? 0.85 : 1 },
+                {
+                  backgroundColor: theme.danger,
+                  opacity: acted ? 0.5 : pressed ? 0.85 : 1,
+                },
               ]}
               accessibilityLabel="Decline call"
             >
@@ -183,10 +197,19 @@ export default function IncomingCallModal({
           <View style={styles.actionCol}>
             <Animated.View style={{ transform: [{ scale: acceptPulse }] }}>
               <Pressable
-                onPress={onAccept}
+                onPress={() => {
+                  if (acted) return;
+                  setActed(true);
+                  onAccept?.();
+                }}
+                disabled={acted}
+                hitSlop={12}
                 style={({ pressed }) => [
                   styles.roundBtn,
-                  { backgroundColor: theme.success, opacity: pressed ? 0.85 : 1 },
+                  {
+                    backgroundColor: theme.success,
+                    opacity: acted ? 0.5 : pressed ? 0.85 : 1,
+                  },
                 ]}
                 accessibilityLabel="Accept call"
               >

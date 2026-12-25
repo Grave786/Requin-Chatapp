@@ -1,7 +1,6 @@
 const DeviceToken = require("../models/DeviceTokenModel");
 const {
-  getFcmProjectId,
-  isFcmConfigured,
+  ensureFcmDiagnostics,
   sendFcmTestPush,
 } = require("../utils/notificationService");
 
@@ -186,9 +185,14 @@ const getDeviceStatus = async (req, res) => {
       ? docs.find((d) => String(d.deviceId || "") === deviceId)
       : null;
 
+    const fcmDiag = await ensureFcmDiagnostics();
+
     return res.status(200).json({
-      fcmConfigured: isFcmConfigured(),
-      projectId: getFcmProjectId(),
+      fcmConfigured: fcmDiag.fcmConfigured,
+      projectId: fcmDiag.projectId,
+      fcmReason: fcmDiag.fcmReason,
+      fcmApiCheck: fcmDiag.fcmApiCheck,
+      fcmApiCode: fcmDiag.fcmApiCode,
       tokenCount: docs.length,
       thisDeviceRegistered: Boolean(matched),
       devices: docs.map((d) => ({
@@ -212,8 +216,15 @@ const sendTestPush = async (req, res) => {
       return res.status(401).json({ status: false, msg: "Unauthorized" });
     }
 
-    if (!isFcmConfigured()) {
-      return res.status(200).json({ ok: false, fcmConfigured: false });
+    const fcmDiag = await ensureFcmDiagnostics();
+    if (!fcmDiag.fcmConfigured) {
+      return res.status(200).json({
+        ok: false,
+        fcmConfigured: false,
+        fcmReason: fcmDiag.fcmReason,
+        fcmApiCheck: fcmDiag.fcmApiCheck,
+        fcmApiCode: fcmDiag.fcmApiCode,
+      });
     }
 
     const deviceId = cleanStr(req.body?.deviceId, 128);
