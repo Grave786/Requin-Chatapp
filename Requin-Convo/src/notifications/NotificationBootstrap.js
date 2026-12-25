@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ActivityIndicator, AppState, Modal, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, AppState, DeviceEventEmitter, Modal, StyleSheet, Text, View } from "react-native";
 import { useAuth } from "../auth/AuthContext";
 import { useTheme } from "../theme/theme";
 import { useAlert } from "../components/AppAlert";
@@ -12,6 +12,7 @@ import {
 import { getCache } from "../utils/cache";
 import { toId } from "../utils/format";
 import { getNotifications, PUSH_ENABLED } from "../config/features";
+import { isCallTerminated, markCallTerminated } from "../calls/constants";
 import {
   dismissConversationNotifications,
   ensurePermission,
@@ -53,11 +54,47 @@ export default function NotificationBootstrap({ navigationRef }) {
     async (data) => {
       if (!data || typeof data !== "object") return;
       const type = String(data.type || "");
-      if (type === "call-cancelled") return;
+      const callId = String(data.callId || data.callMessageId || "").trim();
+      if (type === "call_cancel" || type === "call-cancelled") {
+        markCallTerminated(callId);
+        if (callWaitTimerRef.current) {
+          clearTimeout(callWaitTimerRef.current);
+          callWaitTimerRef.current = null;
+        }
+        setConnectingCall(false);
+        try {
+          getNotifications()?.dismissAllNotificationsAsync?.()?.catch?.(() => {});
+        } catch {
+          // ignore
+        }
+        DeviceEventEmitter.emit("rq-call-cancelled", data);
+        return;
+      }
 
       if (!navigationRef?.isReady?.()) return;
 
       if (type === "call") {
+        const ringDeadline = Number(data.ringDeadline || 0);
+        if (
+          isCallTerminated(callId) ||
+          (ringDeadline > 0 && Date.now() >= ringDeadline)
+        ) {
+          try {
+            getNotifications()?.dismissAllNotificationsAsync?.()?.catch?.(() => {});
+          } catch {
+            // ignore
+          }
+          showAlert({
+            type: "info",
+            title: "Call unavailable",
+            message: "The call has ended or was missed",
+          });
+          return;
+        }
+        const remainingWait =
+          ringDeadline > 0
+            ? Math.min(8000, Math.max(1500, ringDeadline - Date.now()))
+            : 8000;
         setConnectingCall(true);
         if (callWaitTimerRef.current) clearTimeout(callWaitTimerRef.current);
         callWaitTimerRef.current = setTimeout(() => {
@@ -68,7 +105,7 @@ export default function NotificationBootstrap({ navigationRef }) {
             title: "Call unavailable",
             message: "The call has ended or was missed",
           });
-        }, 8000);
+        }, remainingWait);
 
         try {
           await waitForSocketConnected(5000);
@@ -130,6 +167,7 @@ export default function NotificationBootstrap({ navigationRef }) {
     }
 
     let sub = null;
+    let recvSub = null;
     try {
       sub = Notifications.addNotificationResponseReceivedListener((resp) => {
         const data = resp?.notification?.request?.content?.data;
@@ -144,10 +182,40 @@ export default function NotificationBootstrap({ navigationRef }) {
       sub = null;
     }
 
+    try {
+      if (Notifications.addNotificationReceivedListener) {
+        recvSub = Notifications.addNotificationReceivedListener((notif) => {
+          const data = notif?.request?.content?.data;
+          const t = String(data?.type || "");
+          if (t === "call_cancel" || t === "call-cancelled") {
+            markCallTerminated(data?.callId || data?.callMessageId);
+            try {
+              Notifications.dismissAllNotificationsAsync?.()?.catch?.(() => {});
+            } catch {
+              // ignore
+            }
+            if (callWaitTimerRef.current) {
+              clearTimeout(callWaitTimerRef.current);
+              callWaitTimerRef.current = null;
+            }
+            setConnectingCall(false);
+            DeviceEventEmitter.emit("rq-call-cancelled", data);
+          }
+        });
+      }
+    } catch {
+      recvSub = null;
+    }
+
     return () => {
       mounted = false;
       try {
         sub?.remove?.();
+      } catch {
+        // ignore
+      }
+      try {
+        recvSub?.remove?.();
       } catch {
         // ignore
       }

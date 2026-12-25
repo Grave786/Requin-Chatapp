@@ -564,9 +564,11 @@ async function sendFcmCallInvite({
   callType = "voice",
   callerName = "Someone",
   callerId = "",
+  callId = "",
   callMessageId = "",
   conversationId = "",
-  ttlMs = 40000,
+  ringDeadline = 0,
+  ttlMs = 60000,
 }) {
   const uid = String(calleeId || "").trim();
   if (!uid) return false;
@@ -590,15 +592,19 @@ async function sendFcmCallInvite({
         type: "call",
         callType: String(callType),
         callerId: String(callerId || ""),
+        callerName: String(callerName || "Someone"),
+        callId: String(callId || callMessageId || ""),
         callMessageId: String(callMessageId || ""),
         conversationId: String(conversationId || callerId || ""),
+        ...(Number(ringDeadline) > 0 ? { ringDeadline: String(ringDeadline) } : {}),
       },
       android: {
         priority: "high",
-        ttl: Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0 ? Number(ttlMs) : 40000,
+        ttl: Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0 ? Number(ttlMs) : 60000,
         notification: {
           channelId: "calls_v2",
           sound: "default",
+          ...(callId || callMessageId ? { tag: String(callId || callMessageId) } : {}),
         },
       },
     });
@@ -616,7 +622,13 @@ async function sendFcmCallInvite({
   }
 }
 
-async function sendFcmCallCancelled({ calleeId, callerId = "" }) {
+async function sendFcmCallCancelled({
+  calleeId,
+  callerId = "",
+  callId = "",
+  callMessageId = "",
+  reason = "cancelled",
+}) {
   const uid = String(calleeId || "").trim();
   if (!uid) return;
   try {
@@ -631,8 +643,12 @@ async function sendFcmCallCancelled({ calleeId, callerId = "" }) {
     const res = await sendFcmMulticast({
       tokens,
       data: {
-        type: "call-cancelled",
+        type: "call_cancel",
+        legacyType: "call-cancelled",
         callerId: String(callerId || ""),
+        callId: String(callId || callMessageId || ""),
+        callMessageId: String(callMessageId || ""),
+        reason: String(reason || "cancelled"),
       },
       android: {
         priority: "high",

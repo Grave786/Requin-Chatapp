@@ -42,13 +42,17 @@ export default function CallMessage({
   if (isCompleted) {
     statusText = formatCallDuration(call?.durationSec) || "Answered";
   } else if (isMissed) {
-    statusText = fromSelf ? "No answer" : "Missed";
+    statusText = fromSelf
+      ? "No answer"
+      : isVideo
+      ? "Missed video call"
+      : "Missed voice call";
     isRed = !fromSelf;
   } else if (isCancelled) {
-    statusText = fromSelf ? "Cancelled" : "Missed";
+    statusText = "Cancelled call";
     isRed = !fromSelf;
   } else if (isDeclined) {
-    statusText = "Declined";
+    statusText = "Call declined";
     isRed = true;
   } else if (isFailed) {
     statusText = "Failed";

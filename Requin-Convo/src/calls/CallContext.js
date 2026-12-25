@@ -48,7 +48,11 @@ import {
 } from "./sounds";
 import IncomingCallModal from "../components/IncomingCallModal";
 import { GroupCallProvider } from "./GroupCallContext";
-import { CALL_RING_TIMEOUT_MS } from "./constants";
+import {
+  CALL_RING_TIMEOUT_MS,
+  isCallTerminated,
+  markCallTerminated,
+} from "./constants";
 
 function getMediaDevices() {
   if (!isWebRTCAvailable) return null;
@@ -89,6 +93,7 @@ const INITIAL_CALL_STATE = {
   isFrontCamera: true,
   isMinimized: false,
   durationSec: 0,
+  ringTimeoutMs: CALL_RING_TIMEOUT_MS,
   errorMessage: "",
   statusDetail: "",
   localStream: null,
@@ -346,6 +351,8 @@ export function CallProvider({ navigationRef, children }) {
   const incomingMediaCallRef = useRef(null);
   const pendingAcceptRef = useRef(false);
   const activeCallMessageIdRef = useRef(null);
+  const activeCallIdRef = useRef("");
+  const pendingFinalStatusRef = useRef(null);
   const connectedAtRef = useRef(null);
   const finalizedRef = useRef(false);
   const endingGuardRef = useRef(false);
@@ -357,6 +364,8 @@ export function CallProvider({ navigationRef, children }) {
   const callRetryTimerRef = useRef(null);
   const slowServerTimerRef = useRef(null);
   const callSessionRef = useRef(0);
+  const startInFlightRef = useRef(false);
+  const acceptInFlightRef = useRef(false);
   const durationTimerRef = useRef(null);
   const [socketRev, setSocketRev] = useState(0);
 
@@ -454,8 +463,12 @@ export function CallProvider({ navigationRef, children }) {
       stopSounds();
       clearAllTimers();
       callSessionRef.current += 1;
+      startInFlightRef.current = false;
+      acceptInFlightRef.current = false;
       pendingAcceptRef.current = false;
       activeCallMessageIdRef.current = null;
+      activeCallIdRef.current = "";
+      pendingFinalStatusRef.current = null;
       connectedAtRef.current = null;
       lastInboundBytesRef.current = 0;
       staleStatsCountRef.current = 0;
@@ -524,11 +537,17 @@ export function CallProvider({ navigationRef, children }) {
     }, 1000);
   }, [stopSounds, clearAllTimers, cleanupCall]);
 
-  const emitEndWithRetry = useCallback((callType, toUsername) => {
+  const emitEndWithRetry = useCallback((callType, toUsername, opts = {}) => {
     const fromUsername = userRef.current?.username || "";
     if (!toUsername) return;
     const event = callType === "video" ? "end-video-call" : "end-voice-call";
-    const payload = { from: fromUsername, to: toUsername };
+    const callId = opts.callId || activeCallIdRef.current || "";
+    const payload = {
+      from: fromUsername,
+      to: toUsername,
+      ...(callId ? { callId } : {}),
+      ...(opts.reason ? { reason: opts.reason } : {}),
+    };
     const sock = getSocket();
     if (sock?.connected) {
       sock.emit(event, payload);
@@ -548,10 +567,15 @@ export function CallProvider({ navigationRef, children }) {
   }, []);
 
   const finalizeActiveRecord = useCallback((status) => {
-    const msgId = activeCallMessageIdRef.current;
-    if (!msgId || finalizedRef.current) return;
+    if (finalizedRef.current) return;
     finalizedRef.current = true;
+    const msgId = activeCallMessageIdRef.current;
+    if (!msgId) {
+      pendingFinalStatusRef.current = status;
+      return;
+    }
     activeCallMessageIdRef.current = null;
+    pendingFinalStatusRef.current = null;
     const startedAt = connectedAtRef.current;
     connectedAtRef.current = null;
     const endedAt = new Date().toISOString();
@@ -882,6 +906,18 @@ export function CallProvider({ navigationRef, children }) {
     const handleIncomingInvite = (type) => (payload = {}) => {
       const fromName = payload?.from;
       if (!fromName) return;
+      const incomingCallId = String(
+        payload?.callId || payload?.callMessageId || ""
+      ).trim();
+      if (isCallTerminated(incomingCallId)) {
+        return;
+      }
+      const deadline = Number(payload?.ringDeadline || 0);
+      const remainingMs =
+        deadline > 0 ? deadline - Date.now() : CALL_RING_TIMEOUT_MS;
+      if (remainingMs <= 0) {
+        return;
+      }
       if (typeof __DEV__ !== "undefined" && __DEV__) {
         console.log(`[call] invite received type=${type}`);
       }
@@ -889,7 +925,11 @@ export function CallProvider({ navigationRef, children }) {
         if (typeof __DEV__ !== "undefined" && __DEV__) {
           console.log("[call] busy-rejected reason=group-call");
         }
-        sock.emit("call-busy", { to: fromName, from: username });
+        sock.emit("call-busy", {
+          to: fromName,
+          from: username,
+          ...(incomingCallId ? { callId: incomingCallId } : {}),
+        });
         return;
       }
       const cur = callStateRef.current;
@@ -897,19 +937,28 @@ export function CallProvider({ navigationRef, children }) {
       if (cur.state !== "idle") {
         const sameIncoming =
           cur.state === "incoming" &&
-          String(cur.peerUser?.name || "").trim().toLowerCase() ===
-            String(fromName).trim().toLowerCase();
+          ((incomingCallId &&
+            activeCallIdRef.current &&
+            incomingCallId === activeCallIdRef.current) ||
+            String(cur.peerUser?.name || "").trim().toLowerCase() ===
+              String(fromName).trim().toLowerCase());
         if (!sameIncoming) {
           if (typeof __DEV__ !== "undefined" && __DEV__) {
             console.log(`[call] busy-rejected reason=${cur.state}`);
           }
-          sock.emit("call-busy", { to: fromName, from: username });
+          sock.emit("call-busy", {
+            to: fromName,
+            from: username,
+            ...(incomingCallId ? { callId: incomingCallId } : {}),
+          });
         }
         return;
       }
 
       finalizedRef.current = false;
+      pendingFinalStatusRef.current = null;
       activeCallMessageIdRef.current = payload?.callMessageId || null;
+      activeCallIdRef.current = incomingCallId;
       if (incomingSafetyTimerRef.current) {
         clearTimeout(incomingSafetyTimerRef.current);
       }
@@ -918,18 +967,25 @@ export function CallProvider({ navigationRef, children }) {
         if (callStateRef.current.state === "incoming") {
           cleanupCall();
         }
-      }, 45000);
+      }, remainingMs);
 
       setCallState({
         ...INITIAL_CALL_STATE,
         state: "incoming",
         type,
+        ringTimeoutMs: remainingMs,
         peerUser: {
           id: String(payload?.callerId || ""),
           name: fromName,
           avatar: payload?.profilePicture || "",
         },
       });
+      if (isWebRTCAvailable && uid) {
+        prefetchIceServers().catch(() => {});
+        if (getPeerStatus() !== "open" && getPeerStatus() !== "id-taken") {
+          createPeer(uid).catch(() => {});
+        }
+      }
       if (typeof __DEV__ !== "undefined" && __DEV__) {
         console.log("[call] state=incoming");
       }
@@ -939,9 +995,16 @@ export function CallProvider({ navigationRef, children }) {
     const onVoiceInvite = handleIncomingInvite("voice");
     const onVideoInvite = handleIncomingInvite("video");
 
-    const onRemoteAccepted = ({ peerId } = {}) => {
+    const onRemoteAccepted = ({ peerId, callId } = {}) => {
       const cur = callStateRef.current;
       if (cur.state !== "outgoing" && cur.state !== "ringing") return;
+      if (
+        callId &&
+        activeCallIdRef.current &&
+        String(callId) !== activeCallIdRef.current
+      ) {
+        return;
+      }
       stopSounds();
       if (inviteAckTimerRef.current) {
         clearTimeout(inviteAckTimerRef.current);
@@ -1042,8 +1105,15 @@ export function CallProvider({ navigationRef, children }) {
       });
     };
 
-    const onCallBusy = () => {
+    const onCallBusy = (payload = {}) => {
       const cur = callStateRef.current;
+      if (
+        payload?.callId &&
+        activeCallIdRef.current &&
+        String(payload.callId) !== activeCallIdRef.current
+      ) {
+        return;
+      }
       if (cur.state === "outgoing" || cur.state === "ringing") {
         finalizeActiveRecord("missed");
         cleanupCall();
@@ -1055,8 +1125,15 @@ export function CallProvider({ navigationRef, children }) {
       }
     };
 
-    const onRemoteRejected = () => {
+    const onRemoteRejected = (payload = {}) => {
       const cur = callStateRef.current;
+      if (
+        payload?.callId &&
+        activeCallIdRef.current &&
+        String(payload.callId) !== activeCallIdRef.current
+      ) {
+        return;
+      }
       if (
         cur.state === "outgoing" ||
         cur.state === "ringing" ||
@@ -1067,13 +1144,58 @@ export function CallProvider({ navigationRef, children }) {
       }
     };
 
-    const onRemoteEnded = () => {
+    const onRemoteEnded = (payload = {}) => {
       const cur = callStateRef.current;
+      if (payload?.callId) {
+        markCallTerminated(payload.callId);
+      }
+      if (
+        payload?.callId &&
+        activeCallIdRef.current &&
+        String(payload.callId) !== activeCallIdRef.current
+      ) {
+        return;
+      }
+      if (
+        payload?.reason === "timeout" &&
+        (cur.state === "connected" || connectedAtRef.current)
+      ) {
+        return;
+      }
       if (cur.state !== "idle" && cur.state !== "ended") {
-        finalizeActiveRecord(connectedAtRef.current ? "completed" : "missed");
+        const endStatus = connectedAtRef.current
+          ? "completed"
+          : payload?.reason === "cancelled"
+          ? "cancelled"
+          : payload?.reason === "declined"
+          ? "declined"
+          : "missed";
+        finalizeActiveRecord(endStatus);
         showEndedAndCleanup();
       }
     };
+
+    const onPushCancelled = DeviceEventEmitter.addListener(
+      "rq-call-cancelled",
+      (data = {}) => {
+        const cancelCallId = String(
+          data?.callId || data?.callMessageId || ""
+        ).trim();
+        if (cancelCallId) {
+          markCallTerminated(cancelCallId);
+        }
+        const cur = callStateRef.current;
+        if (cur.state !== "incoming") return;
+        if (
+          cancelCallId &&
+          activeCallIdRef.current &&
+          cancelCallId !== activeCallIdRef.current
+        ) {
+          return;
+        }
+        cleanupCall();
+      }
+    );
 
     const onCallMediaState = (payload = {}) => {
       const cur = callStateRef.current;
@@ -1128,6 +1250,7 @@ export function CallProvider({ navigationRef, children }) {
 
     return () => {
       unsubMedia();
+      onPushCancelled?.remove?.();
       sock.off("connect", onReconnectFlush);
       sock.off("incoming-voice-call", onVoiceInvite);
       sock.off("incoming-video-call", onVideoInvite);
@@ -1175,7 +1298,7 @@ export function CallProvider({ navigationRef, children }) {
         return;
       }
 
-      if (callStateRef.current.state !== "idle") {
+      if (startInFlightRef.current || callStateRef.current.state !== "idle") {
         showAlert({
           type: "info",
           title: "Call in progress",
@@ -1183,9 +1306,11 @@ export function CallProvider({ navigationRef, children }) {
         });
         return;
       }
+      startInFlightRef.current = true;
 
       const perm = await requestCallPermissions(type);
       if (!perm.ok) {
+        startInFlightRef.current = false;
         const err = new Error(`Permission denied: ${perm.reason}`);
         err.name = "NotAllowedError";
         logCallFailure("media", err);
@@ -1200,7 +1325,12 @@ export function CallProvider({ navigationRef, children }) {
       }
 
       const sessionId = ++callSessionRef.current;
+      const clientCallId = `${curUser._id}:${Date.now()}:${Math.random()
+        .toString(36)
+        .slice(2, 8)}`;
+      activeCallIdRef.current = clientCallId;
       finalizedRef.current = false;
+      pendingFinalStatusRef.current = null;
       connectedAtRef.current = null;
       setCallState({
         ...INITIAL_CALL_STATE,
@@ -1228,27 +1358,36 @@ export function CallProvider({ navigationRef, children }) {
       }, 2500);
 
       let stage = "connect";
+      let acquiredStream = null;
       try {
-        try {
-          ensureSocketConnected(activeToken, curUser.username);
-          await waitForSocketConnected(6000);
-        } catch (sockErr) {
-          stage = "invite";
+        ensureSocketConnected(activeToken, curUser.username);
+        const socketReadyPromise = waitForSocketConnected(6000).catch((sockErr) => {
           sockErr.callStage = "invite";
           throw sockErr;
-        }
+        });
+        const peerReadyPromise = ensureCallReady(curUser._id, 12000).catch((peerErr) => {
+          if (peerErr && !peerErr.callStage) peerErr.callStage = "peer";
+          throw peerErr;
+        });
+        const mediaPromise = acquireMediaWithFallback(type, confirm).then((res) => {
+          if (callSessionRef.current !== sessionId && res?.stream) {
+            try {
+              res.stream.getTracks().forEach((t) => t.stop());
+            } catch {
+              // ignore
+            }
+            return res;
+          }
+          acquiredStream = res?.stream || null;
+          return res;
+        });
 
-        if (callSessionRef.current !== sessionId) return;
-
-        stage = "peer";
-        await ensureCallReady(curUser._id, 12000);
-        if (callSessionRef.current !== sessionId) return;
-
-        stage = "media";
-        const { stream, effectiveType } = await acquireMediaWithFallback(
-          type,
-          confirm
-        );
+        const [, , mediaResult] = await Promise.all([
+          socketReadyPromise,
+          peerReadyPromise,
+          mediaPromise,
+        ]);
+        const { stream, effectiveType } = mediaResult;
         if (callSessionRef.current !== sessionId) {
           try {
             stream.getTracks().forEach((t) => t.stop());
@@ -1257,6 +1396,7 @@ export function CallProvider({ navigationRef, children }) {
           }
           return;
         }
+        startInFlightRef.current = false;
 
         if (slowServerTimerRef.current) {
           clearTimeout(slowServerTimerRef.current);
@@ -1281,6 +1421,7 @@ export function CallProvider({ navigationRef, children }) {
           from: curUser.username,
           to: peerUser.name,
           profilePicture: curUser.profilePicture || "",
+          callId: clientCallId,
         };
 
         const sendInviteAttempt = (attempt) => {
@@ -1371,6 +1512,31 @@ export function CallProvider({ navigationRef, children }) {
               });
               return;
             }
+            if (ack?.ringDeadline) {
+              const remMs = Math.max(
+                1000,
+                Number(ack.ringDeadline) - Date.now()
+              );
+              if (noAnswerTimerRef.current) {
+                clearTimeout(noAnswerTimerRef.current);
+              }
+              noAnswerTimerRef.current = setTimeout(() => {
+                const c = callStateRef.current;
+                if (c.state === "outgoing" || c.state === "ringing") {
+                  finalizeActiveRecord("missed");
+                  emitEndWithRetry(c.type, peerUser.name, {
+                    callId: clientCallId,
+                    reason: "timeout",
+                  });
+                  showEndedAndCleanup();
+                  showAlert({
+                    type: "info",
+                    title: "No answer",
+                    message: `${peerUser.name} did not answer.`,
+                  });
+                }
+              }, remMs);
+            }
             if (ack?.delivered && callStateRef.current.state === "outgoing") {
               setCallState((prev) => ({
                 ...prev,
@@ -1391,6 +1557,17 @@ export function CallProvider({ navigationRef, children }) {
         })
           .then((doc) => {
             if (doc?._id) {
+              if (finalizedRef.current && pendingFinalStatusRef.current) {
+                const lateStatus = pendingFinalStatusRef.current;
+                pendingFinalStatusRef.current = null;
+                finalizeCallRecord(doc._id, {
+                  status: lateStatus,
+                  startedAt: null,
+                  endedAt: new Date().toISOString(),
+                  durationSec: 0,
+                }).catch(() => {});
+                return;
+              }
               activeCallMessageIdRef.current = doc._id;
               DeviceEventEmitter.emit("rq-call-created", doc);
             }
@@ -1401,7 +1578,10 @@ export function CallProvider({ navigationRef, children }) {
           const c = callStateRef.current;
           if (c.state === "outgoing" || c.state === "ringing") {
             finalizeActiveRecord("missed");
-            emitEndWithRetry(c.type, peerUser.name);
+            emitEndWithRetry(c.type, peerUser.name, {
+              callId: clientCallId,
+              reason: "timeout",
+            });
             showEndedAndCleanup();
             showAlert({
               type: "info",
@@ -1411,6 +1591,14 @@ export function CallProvider({ navigationRef, children }) {
           }
         }, CALL_RING_TIMEOUT_MS);
       } catch (err) {
+        startInFlightRef.current = false;
+        if (acquiredStream && acquiredStream !== localStreamRef.current) {
+          try {
+            acquiredStream.getTracks().forEach((t) => t.stop());
+          } catch {
+            // ignore
+          }
+        }
         const errStage = err?.callStage || stage;
         if (err?.name !== "CallCancelled") {
           logCallFailure(errStage, err);
@@ -1451,7 +1639,8 @@ export function CallProvider({ navigationRef, children }) {
   const acceptCall = useCallback(async () => {
     const cur = callStateRef.current;
     const curUser = userRef.current;
-    if (cur.state !== "incoming" || !curUser?._id) return;
+    if (acceptInFlightRef.current || cur.state !== "incoming" || !curUser?._id) return;
+    acceptInFlightRef.current = true;
 
     if (typeof __DEV__ !== "undefined" && __DEV__) {
       console.log("[call] accept pressed");
@@ -1462,6 +1651,7 @@ export function CallProvider({ navigationRef, children }) {
     }
     stopSounds();
     if (!isWebRTCAvailable) {
+      acceptInFlightRef.current = false;
       const err = new Error("WebRTC unavailable");
       err.name = "NotSupportedError";
       logCallFailure("media", err);
@@ -1483,6 +1673,7 @@ export function CallProvider({ navigationRef, children }) {
 
     const perm = await requestCallPermissions(cur.type);
     if (!perm.ok) {
+      acceptInFlightRef.current = false;
       const err = new Error(`Permission denied: ${perm.reason}`);
       err.name = "NotAllowedError";
       logCallFailure("media", err);
@@ -1543,15 +1734,33 @@ export function CallProvider({ navigationRef, children }) {
     }
 
     let stage = "peer";
+    let acquiredStream = null;
     try {
-      await ensureCallReady(curUser._id, 12000);
-      if (callSessionRef.current !== sessionId) return;
+      ensureSocketConnected(tokenRef.current, curUser.username);
+      const socketReadyPromise = waitForSocketConnected(5000).catch(() => {});
+      const peerReadyPromise = ensureCallReady(curUser._id, 12000).catch((peerErr) => {
+        if (peerErr && !peerErr.callStage) peerErr.callStage = "peer";
+        throw peerErr;
+      });
+      const mediaPromise = acquireMediaWithFallback(cur.type, confirm).then((res) => {
+        if (callSessionRef.current !== sessionId && res?.stream) {
+          try {
+            res.stream.getTracks().forEach((t) => t.stop());
+          } catch {
+            // ignore
+          }
+          return res;
+        }
+        acquiredStream = res?.stream || null;
+        return res;
+      });
 
-      stage = "media";
-      const { stream, effectiveType } = await acquireMediaWithFallback(
-        cur.type,
-        confirm
-      );
+      const [, , mediaResult] = await Promise.all([
+        socketReadyPromise,
+        peerReadyPromise,
+        mediaPromise,
+      ]);
+      const { stream, effectiveType } = mediaResult;
       if (callSessionRef.current !== sessionId) {
         try {
           stream.getTracks().forEach((t) => t.stop());
@@ -1560,6 +1769,7 @@ export function CallProvider({ navigationRef, children }) {
         }
         return;
       }
+      acceptInFlightRef.current = false;
 
       if (slowServerTimerRef.current) {
         clearTimeout(slowServerTimerRef.current);
@@ -1576,12 +1786,11 @@ export function CallProvider({ navigationRef, children }) {
       }));
 
       if (cur.peerUser?.name) {
-        ensureSocketConnected(tokenRef.current, curUser.username);
-        await waitForSocketConnected(5000).catch(() => {});
         getSocket()?.emit("accept-incoming-call", {
           to: cur.peerUser.name,
           callType: effectiveType,
           peerId: getMyPeerId() || `rq-${curUser._id}`,
+          ...(activeCallIdRef.current ? { callId: activeCallIdRef.current } : {}),
         });
         if (typeof __DEV__ !== "undefined" && __DEV__) {
           console.log("[call] accept emitted");
@@ -1599,6 +1808,14 @@ export function CallProvider({ navigationRef, children }) {
         pendingAcceptRef.current = true;
       }
     } catch (err) {
+      acceptInFlightRef.current = false;
+      if (acquiredStream && acquiredStream !== localStreamRef.current) {
+        try {
+          acquiredStream.getTracks().forEach((t) => t.stop());
+        } catch {
+          // ignore
+        }
+      }
       const errStage = err?.callStage || stage;
       if (err?.name !== "CallCancelled") {
         logCallFailure(errStage, err);
@@ -1633,10 +1850,15 @@ export function CallProvider({ navigationRef, children }) {
   const rejectCall = useCallback(() => {
     const cur = callStateRef.current;
     const curUser = userRef.current;
+    const callId = activeCallIdRef.current;
     if (cur.peerUser?.name && curUser?.username) {
       getSocket()?.emit(
         cur.type === "video" ? "reject-video-call" : "reject-voice-call",
-        { from: curUser.username, to: cur.peerUser.name }
+        {
+          from: curUser.username,
+          to: cur.peerUser.name,
+          ...(callId ? { callId } : {}),
+        }
       );
     }
     cleanupCall();
@@ -1645,13 +1867,17 @@ export function CallProvider({ navigationRef, children }) {
   const endCall = useCallback(() => {
     const cur = callStateRef.current;
     if (cur.state === "idle" || cur.state === "ended") return;
+    const callId = activeCallIdRef.current;
     const finalStatus =
       cur.state === "connected" || connectedAtRef.current
         ? "completed"
         : "cancelled";
     finalizeActiveRecord(finalStatus);
     if (cur.peerUser?.name) {
-      emitEndWithRetry(cur.type, cur.peerUser.name);
+      emitEndWithRetry(cur.type, cur.peerUser.name, {
+        callId,
+        reason: finalStatus,
+      });
     }
     showEndedAndCleanup();
   }, [emitEndWithRetry, finalizeActiveRecord, showEndedAndCleanup]);
@@ -1779,7 +2005,7 @@ export function CallProvider({ navigationRef, children }) {
         visible={callState.state === "incoming"}
         caller={callState.peerUser}
         callType={callState.type}
-        timeoutMs={CALL_RING_TIMEOUT_MS + 5000}
+        timeoutMs={callState.ringTimeoutMs || CALL_RING_TIMEOUT_MS}
         onAccept={acceptCall}
         onDecline={rejectCall}
         onTimeout={cleanupCall}

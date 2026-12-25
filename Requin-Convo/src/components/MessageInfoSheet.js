@@ -3,6 +3,7 @@ import {
   Modal,
   Pressable,
   ScrollView,
+  StatusBar,
   StyleSheet,
   Text,
   View,
@@ -45,47 +46,65 @@ export default function MessageInfoSheet({
     !isDm && ((deliveredList && deliveredList.length > 0) || (readList && readList.length > 0))
   );
 
+  const topPad = Math.max(insets.top, StatusBar.currentHeight || 0);
+
   return (
     <Modal
       visible={visible}
-      transparent
+      transparent={false}
       statusBarTranslucent
-      animationType="fade"
+      animationType="slide"
       onRequestClose={onClose}
     >
-      <Pressable
-        style={[styles.backdrop, { backgroundColor: theme.overlay }]}
-        onPress={onClose}
+      <View
+        style={[
+          styles.screen,
+          {
+            backgroundColor: theme.background,
+            paddingBottom: Math.max(insets.bottom, 12),
+          },
+        ]}
       >
-        <Pressable
-          onPress={() => {}}
+        <View
           style={[
-            styles.sheet,
+            styles.header,
             {
+              paddingTop: topPad + 6,
               backgroundColor: theme.surface,
-              borderColor: theme.border,
-              paddingBottom: Math.max(insets.bottom, 16) + 12,
+              borderBottomColor: theme.border,
             },
           ]}
         >
-          <View style={[styles.handle, { backgroundColor: theme.border }]} />
-
+          <Pressable
+            onPress={onClose}
+            hitSlop={10}
+            style={styles.backBtn}
+            accessibilityLabel="Back to chat"
+          >
+            <Ionicons name="arrow-back" size={24} color={theme.text} />
+          </Pressable>
           <Text style={[styles.heading, { color: theme.text }]}>
             Message info
           </Text>
+        </View>
 
+        <ScrollView
+          style={styles.scroll}
+          contentContainerStyle={styles.scrollContent}
+          bounces={false}
+        >
           {previewText ? (
             <View
               style={[
                 styles.previewBox,
                 {
-                  backgroundColor: theme.surfaceAlt,
+                  backgroundColor: theme.surface,
                   borderColor: theme.border,
                 },
               ]}
             >
               <Text
-                numberOfLines={2}
+                numberOfLines={4}
                 style={[styles.previewText, { color: theme.text }]}
               >
                 {previewText}
@@ -93,7 +112,15 @@ export default function MessageInfoSheet({
             </View>
           ) : null}
 
-          <ScrollView style={styles.scroll} bounces={false}>
+          <View
+            style={[
+              styles.card,
+              {
+                backgroundColor: theme.surface,
+                borderColor: theme.border,
+              },
+            ]}
+          >
             <View
               style={[
                 styles.row,
@@ -233,57 +260,64 @@ export default function MessageInfoSheet({
                 Receipts are available in direct chats
               </Text>
             )}
-          </ScrollView>
-        </Pressable>
-      </Pressable>
+          </View>
+        </ScrollView>
+      </View>
     </Modal>
   );
 }
 
 const styles = StyleSheet.create({
-  backdrop: {
+  screen: {
     flex: 1,
-    justifyContent: "flex-end",
   },
-  sheet: {
-    borderTopLeftRadius: 24,
-    borderTopRightRadius: 24,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    paddingTop: 10,
-    paddingHorizontal: 18,
-    maxHeight: "75%",
+  header: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 12,
+    paddingBottom: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 10,
   },
-  handle: {
-    width: 36,
-    height: 4,
-    borderRadius: 2,
-    alignSelf: "center",
-    marginBottom: 14,
+  backBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: "center",
+    justifyContent: "center",
   },
   heading: {
-    fontSize: 17,
+    fontSize: 18,
     fontWeight: "700",
-    marginBottom: 12,
-  },
-  previewBox: {
-    borderRadius: 12,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    marginBottom: 10,
-  },
-  previewText: {
-    fontSize: 13.5,
-    lineHeight: 18,
   },
   scroll: {
-    flexGrow: 0,
+    flex: 1,
+  },
+  scrollContent: {
+    padding: 16,
+    gap: 14,
+  },
+  previewBox: {
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  previewText: {
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  card: {
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 14,
+    overflow: "hidden",
   },
   row: {
     flexDirection: "row",
     alignItems: "center",
     gap: 10,
-    paddingVertical: 13,
+    paddingVertical: 14,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   rowLabel: {

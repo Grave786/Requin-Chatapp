@@ -36,17 +36,6 @@ export async function setupNotificationChannels() {
   const Notifications = getNotifications();
   if (!Notifications) return;
   try {
-    try {
-      await Notifications.deleteNotificationChannelAsync("messages");
-    } catch {
-      // ignore
-    }
-    try {
-      await Notifications.deleteNotificationChannelAsync("calls");
-    } catch {
-      // ignore
-    }
-
     await Notifications.setNotificationChannelAsync("messages_v2", {
       name: "Messages",
       importance: Notifications.AndroidImportance.HIGH,
@@ -55,7 +44,7 @@ export async function setupNotificationChannels() {
       vibrationPattern: [0, 250, 250, 250],
       enableLights: true,
       lightColor: "#00A884",
-      lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
+      lockscreenVisibility: Notifications.AndroidNotificationVisibility.PRIVATE,
       bypassDnd: false,
     });
 
@@ -64,7 +53,7 @@ export async function setupNotificationChannels() {
       importance: Notifications.AndroidImportance.MAX,
       sound: "default",
       enableVibrate: true,
-      vibrationPattern: [0, 600, 400, 600, 400, 600],
+      vibrationPattern: [0, 800, 400, 800, 400, 800],
       enableLights: true,
       lightColor: "#00A884",
       lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,

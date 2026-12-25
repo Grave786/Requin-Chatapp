@@ -345,47 +345,59 @@ export default function ChatsScreen({ navigation }) {
     }) => {
       const cid = toId(conversationId);
       const sNameLower = String(senderName || "").trim().toLowerCase();
-      setConversations((prev) => {
-        const idx = prev.findIndex((item) => {
-          if (type && item.type !== type) return false;
-          if (cid && toId(item.conversationId) === cid) return true;
-          if (type === "dm" && sNameLower) {
-            return String(item.title || "").trim().toLowerCase() === sNameLower;
-          }
-          return false;
-        });
-
-        if (idx === -1) {
-          if ((type === "group" || type === "channel") && cid) {
-            const now = Date.now();
-            if (now - lastMissingRefetchRef.current > 3000) {
-              lastMissingRefetchRef.current = now;
-              loadChats({ isRefresh: false });
-            }
-          }
-          return prev;
+      const matchItem = (item) => {
+        if (type && item.type !== type) return false;
+        if (cid && toId(item.conversationId) === cid) return true;
+        if (type === "dm" && sNameLower) {
+          return String(item.title || "").trim().toLowerCase() === sNameLower;
         }
+        return false;
+      };
+
+      const currentList = conversationsRef.current || [];
+      const currentTarget = currentList.find(matchItem);
+
+      if (!currentTarget) {
+        if ((type === "group" || type === "channel") && cid) {
+          const now = Date.now();
+          if (now - lastMissingRefetchRef.current > 3000) {
+            lastMissingRefetchRef.current = now;
+            loadChats({ isRefresh: false });
+          }
+        }
+      } else {
+        const isOpenNow =
+          activeConvRef.current &&
+          activeConvRef.current.type === currentTarget.type &&
+          toId(activeConvRef.current.conversationId) ===
+            toId(currentTarget.conversationId);
+
+        if (!isOpenNow && user?._id) {
+          invalidate(user._id, currentTarget.conversationId);
+        }
+
+        if (!fromSelf && !isOpenNow) {
+          publishInAppBanner({
+            conversationId: currentTarget.conversationId,
+            type: currentTarget.type,
+            title: currentTarget.title,
+            avatar: currentTarget.avatar || "",
+            senderName: senderName || currentTarget.title,
+            preview,
+          });
+        }
+      }
+
+      setConversations((prev) => {
+        const idx = prev.findIndex(matchItem);
+        if (idx === -1) return prev;
+
         const target = prev[idx];
         const isCurrentlyOpen =
           activeConvRef.current &&
           activeConvRef.current.type === target.type &&
           toId(activeConvRef.current.conversationId) ===
             toId(target.conversationId);
-
-        if (!isCurrentlyOpen && user?._id) {
-          invalidate(user._id, target.conversationId);
-        }
-
-        if (!fromSelf && !isCurrentlyOpen) {
-          publishInAppBanner({
-            conversationId: target.conversationId,
-            type: target.type,
-            title: target.title,
-            avatar: target.avatar || "",
-            senderName: senderName || target.title,
-            preview,
-          });
-        }
 
         const updated = {
           ...target,

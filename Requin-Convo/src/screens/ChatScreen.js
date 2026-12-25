@@ -1084,8 +1084,37 @@ export default function ChatScreen({ route, navigation }) {
   const singleSelected =
     selectedMessages.length === 1 ? selectedMessages[0] : null;
 
+  const listAreaRef = useRef(null);
+  const messageRowRefs = useRef(new Map());
+  const [reactionAnchor, setReactionAnchor] = useState(null);
+
   const exitSelection = useCallback(() => {
     setSelectedIds(new Set());
+    setReactionAnchor(null);
+  }, []);
+
+  const measureReactionAnchor = useCallback((msg) => {
+    const mid = getMsgId(msg);
+    const rowEl = mid ? messageRowRefs.current.get(mid) : null;
+    const areaEl = listAreaRef.current;
+    if (!rowEl?.measureInWindow || !areaEl?.measureInWindow) {
+      setReactionAnchor(null);
+      return;
+    }
+    areaEl.measureInWindow((ax, ay, aw, ah) => {
+      rowEl.measureInWindow((rx, ry, rw, rh) => {
+        if (!aw || !ah || !rh) return;
+        setReactionAnchor({
+          top: ry - ay,
+          left: rx - ax,
+          width: rw,
+          height: rh,
+          areaWidth: aw,
+          areaHeight: ah,
+          fromSelf: Boolean(msg?.fromSelf),
+        });
+      });
+    });
   }, []);
 
   const handleToggleSelect = useCallback((msg) => {
@@ -1095,16 +1124,23 @@ export default function ChatScreen({ route, navigation }) {
       const next = new Set(prev);
       if (next.has(mid)) next.delete(mid);
       else next.add(mid);
+      if (next.size !== 1) setReactionAnchor(null);
       return next;
     });
   }, []);
 
-  const handleEnterSelection = useCallback((msg) => {
-    const mid = getMsgId(msg);
-    if (!mid || mid.startsWith("temp-")) return;
-    setMenuOpen(false);
-    setSelectedIds(new Set([mid]));
-  }, []);
+  const handleEnterSelection = useCallback(
+    (msg) => {
+      const mid = getMsgId(msg);
+      if (!mid || mid.startsWith("temp-")) return;
+      setMenuOpen(false);
+      setSelectedIds(new Set([mid]));
+      requestAnimationFrame(() => {
+        measureReactionAnchor(msg);
+      });
+    },
+    [measureReactionAnchor]
+  );
 
   const isCopyableTextMsg = useCallback((m) => {
     if (!m || m.isDeletedForEveryone || m.isDeleted) return false;
@@ -1955,7 +1991,7 @@ export default function ChatScreen({ route, navigation }) {
             />
           )}
 
-          <View style={styles.listArea}>
+          <View ref={listAreaRef} collapsable={false} style={styles.listArea}>
           <GroupCallJoinBar
             visible={
               type === "group" &&
@@ -1977,6 +2013,7 @@ export default function ChatScreen({ route, navigation }) {
           !singleSelected.isDeleted ? (
             <ReactionPicker
               activeEmoji={activeSingleReaction}
+              anchor={reactionAnchor}
               onSelect={(emoji) => handleReact(singleSelected, emoji)}
             />
           ) : null}
@@ -2043,6 +2080,12 @@ export default function ChatScreen({ route, navigation }) {
               windowSize={7}
               updateCellsBatchingPeriod={50}
               scrollEventThrottle={100}
+              onScrollBeginDrag={() => {
+                if (reactionAnchor || selectedIds.size === 1) {
+                  setReactionAnchor(null);
+                  exitSelection();
+                }
+              }}
               onScroll={(e) => {
                 const y = e?.nativeEvent?.contentOffset?.y || 0;
                 scrollOffsetRef.current = y;
@@ -2139,6 +2182,11 @@ export default function ChatScreen({ route, navigation }) {
 
                 return (
                   <View
+                    ref={(el) => {
+                      if (el) messageRowRefs.current.set(msgId, el);
+                      else messageRowRefs.current.delete(msgId);
+                    }}
+                    collapsable={false}
                     style={
                       isHighlighted
                         ? { backgroundColor: theme.accentSoft }
@@ -2211,8 +2259,10 @@ export default function ChatScreen({ route, navigation }) {
               style={({ pressed }) => [
                 styles.scrollLatestBtn,
                 {
-                  backgroundColor: theme.surface,
-                  borderColor: theme.border,
+                  backgroundColor: theme.isDark ? "#202C33" : theme.surface,
+                  borderColor: theme.isDark
+                    ? "rgba(255,255,255,0.16)"
+                    : theme.border,
                   opacity: pressed ? 0.85 : 1,
                 },
               ]}
@@ -2220,8 +2270,8 @@ export default function ChatScreen({ route, navigation }) {
             >
               <Ionicons
                 name="chevron-down"
-                size={20}
-                color={theme.textPrimary}
+                size={22}
+                color={theme.isDark ? "#E9EDEF" : theme.text}
               />
               {scrolledUnreadCount > 0 ? (
                 <View
@@ -2323,17 +2373,17 @@ const styles = StyleSheet.create({
   scrollLatestBtn: {
     position: "absolute",
     right: 16,
-    bottom: 12,
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    borderWidth: StyleSheet.hairlineWidth,
+    bottom: 14,
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
-    elevation: 3,
+    elevation: 5,
     shadowColor: "#000000",
-    shadowOpacity: 0.14,
-    shadowRadius: 4,
+    shadowOpacity: 0.25,
+    shadowRadius: 5,
     shadowOffset: { width: 0, height: 2 },
   },
   scrollUnreadBadge: {

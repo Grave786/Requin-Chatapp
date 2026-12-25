@@ -11,6 +11,7 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
+import { useAuth } from "../auth/AuthContext";
 import { useTheme } from "../theme/theme";
 import { useAlert } from "../components/AppAlert";
 import { getFriendlyError } from "../api/client";
@@ -35,9 +36,13 @@ import { formatMessageTime } from "../utils/format";
 import ScreenHeader from "../components/ScreenHeader";
 
 export default function NotificationSettingsScreen({ navigation }) {
+  const { user } = useAuth();
   const { theme } = useTheme();
   const { showAlert } = useAlert();
   const insets = useSafeAreaInsets();
+  const isAdmin = ["admin", "super_admin", "superadmin"].includes(
+    String(user?.role || user?.globalRole || "").toLowerCase().trim()
+  );
 
   const [perm, setPerm] = useState({ granted: false, canAskAgain: true });
   const [prefs, setPrefs] = useState({
@@ -66,7 +71,7 @@ export default function NotificationSettingsScreen({ navigation }) {
           : Promise.resolve({ granted: false, canAskAgain: false }),
         PUSH_ENABLED ? hasLocalPushToken() : Promise.resolve(false),
         PUSH_ENABLED ? getDevicePrefsApi(did).catch(() => null) : Promise.resolve(null),
-        getDeviceStatusApi(did).catch(() => null),
+        isAdmin ? getDeviceStatusApi(did).catch(() => null) : Promise.resolve(null),
       ]);
       setPerm(pStatus);
       if (serverPrefs) setPrefs(serverPrefs);
@@ -80,7 +85,7 @@ export default function NotificationSettingsScreen({ navigation }) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [isAdmin]);
 
   useEffect(() => {
     loadState();
@@ -386,119 +391,121 @@ export default function NotificationSettingsScreen({ navigation }) {
           )}
         </View>
 
-        <View
-          style={[
-            styles.diagCard,
-            { backgroundColor: theme.surface, borderColor: theme.border },
-          ]}
-        >
-          <Text style={[styles.diagTitle, { color: theme.text }]}>
-            Push diagnostics
-          </Text>
-
-          {diagRows.map((d) => (
-            <View key={d.key} style={styles.diagRow}>
-              <Ionicons
-                name={d.ok ? "checkmark-circle" : "close-circle"}
-                size={19}
-                color={d.ok ? theme.success : theme.danger}
-              />
-              <View style={styles.diagBody}>
-                <Text style={[styles.diagLabel, { color: theme.text }]}>
-                  {d.label}
-                </Text>
-                {!d.ok ? (
-                  <Text style={[styles.diagHint, { color: theme.textSecondary }]}>
-                    {d.hint}
-                  </Text>
-                ) : null}
-              </View>
-            </View>
-          ))}
-
-          {lastTest ? (
-            <Text style={[styles.lastTestText, { color: theme.textSecondary }]}>
-              {`Last test (${formatMessageTime(lastTest.at)}): sent ${lastTest.sent}, failed ${lastTest.failed}`}
-              {Array.isArray(lastTest.errorCodes) && lastTest.errorCodes.length > 0
-                ? ` · ${lastTest.errorCodes.join(", ")}`
-                : ""}
+        {isAdmin ? (
+          <View
+            style={[
+              styles.diagCard,
+              { backgroundColor: theme.surface, borderColor: theme.border },
+            ]}
+          >
+            <Text style={[styles.diagTitle, { color: theme.text }]}>
+              Push diagnostics
             </Text>
-          ) : null}
 
-          <View style={styles.diagActions}>
-            <Pressable
-              onPress={handleLocalTest}
-              style={[
-                styles.diagBtn,
-                {
-                  backgroundColor: theme.surfaceAlt,
-                  borderColor: theme.border,
-                  borderWidth: StyleSheet.hairlineWidth,
-                },
-              ]}
-            >
-              <Text style={[styles.diagBtnTextAlt, { color: theme.text }]}>
-                Local test
-              </Text>
-            </Pressable>
+            {diagRows.map((d) => (
+              <View key={d.key} style={styles.diagRow}>
+                <Ionicons
+                  name={d.ok ? "checkmark-circle" : "close-circle"}
+                  size={19}
+                  color={d.ok ? theme.success : theme.danger}
+                />
+                <View style={styles.diagBody}>
+                  <Text style={[styles.diagLabel, { color: theme.text }]}>
+                    {d.label}
+                  </Text>
+                  {!d.ok ? (
+                    <Text style={[styles.diagHint, { color: theme.textSecondary }]}>
+                      {d.hint}
+                    </Text>
+                  ) : null}
+                </View>
+              </View>
+            ))}
 
-            <Pressable
-              onPress={handleSendTestPush}
-              disabled={testing}
-              style={[
-                styles.diagBtn,
-                {
-                  backgroundColor: theme.primary,
-                  opacity: testing ? 0.7 : 1,
-                },
-              ]}
-            >
-              <Text style={styles.diagBtnText}>
-                {testing ? "Scheduling..." : "Server test"}
+            {lastTest ? (
+              <Text style={[styles.lastTestText, { color: theme.textSecondary }]}>
+                {`Last test (${formatMessageTime(lastTest.at)}): sent ${lastTest.sent}, failed ${lastTest.failed}`}
+                {Array.isArray(lastTest.errorCodes) && lastTest.errorCodes.length > 0
+                  ? ` · ${lastTest.errorCodes.join(", ")}`
+                  : ""}
               </Text>
-            </Pressable>
+            ) : null}
+
+            <View style={styles.diagActions}>
+              <Pressable
+                onPress={handleLocalTest}
+                style={[
+                  styles.diagBtn,
+                  {
+                    backgroundColor: theme.surfaceAlt,
+                    borderColor: theme.border,
+                    borderWidth: StyleSheet.hairlineWidth,
+                  },
+                ]}
+              >
+                <Text style={[styles.diagBtnTextAlt, { color: theme.text }]}>
+                  Local test
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={handleSendTestPush}
+                disabled={testing}
+                style={[
+                  styles.diagBtn,
+                  {
+                    backgroundColor: theme.primary,
+                    opacity: testing ? 0.7 : 1,
+                  },
+                ]}
+              >
+                <Text style={styles.diagBtnText}>
+                  {testing ? "Scheduling..." : "Server test"}
+                </Text>
+              </Pressable>
+            </View>
+
+            <View style={styles.diagActions}>
+              <Pressable
+                onPress={handleFixRegistration}
+                disabled={fixing}
+                style={[
+                  styles.diagBtn,
+                  {
+                    backgroundColor: theme.surfaceAlt,
+                    borderColor: theme.border,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    opacity: fixing ? 0.7 : 1,
+                  },
+                ]}
+              >
+                <Text style={[styles.diagBtnTextAlt, { color: theme.text }]}>
+                  {fixing ? "Fixing..." : "Fix registration"}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => Linking.openSettings()}
+                style={[
+                  styles.diagBtn,
+                  {
+                    backgroundColor: theme.surfaceAlt,
+                    borderColor: theme.border,
+                    borderWidth: StyleSheet.hairlineWidth,
+                  },
+                ]}
+              >
+                <Text style={[styles.diagBtnTextAlt, { color: theme.text }]}>
+                  Open phone settings
+                </Text>
+              </Pressable>
+            </View>
+
+            <Text style={[styles.bgNote, { color: theme.textSecondary }]}>
+              Test with the app in the background
+            </Text>
           </View>
-
-          <View style={styles.diagActions}>
-            <Pressable
-              onPress={handleFixRegistration}
-              disabled={fixing}
-              style={[
-                styles.diagBtn,
-                {
-                  backgroundColor: theme.surfaceAlt,
-                  borderColor: theme.border,
-                  borderWidth: StyleSheet.hairlineWidth,
-                  opacity: fixing ? 0.7 : 1,
-                },
-              ]}
-            >
-              <Text style={[styles.diagBtnTextAlt, { color: theme.text }]}>
-                {fixing ? "Fixing..." : "Fix registration"}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              onPress={() => Linking.openSettings()}
-              style={[
-                styles.diagBtn,
-                {
-                  backgroundColor: theme.surfaceAlt,
-                  borderColor: theme.border,
-                  borderWidth: StyleSheet.hairlineWidth,
-                },
-              ]}
-            >
-              <Text style={[styles.diagBtnTextAlt, { color: theme.text }]}>
-                Open phone settings
-              </Text>
-            </Pressable>
-          </View>
-
-          <Text style={[styles.bgNote, { color: theme.textSecondary }]}>
-            Test with the app in the background
-          </Text>
-        </View>
+        ) : null}
       </ScrollView>
     </View>
   );

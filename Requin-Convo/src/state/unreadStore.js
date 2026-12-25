@@ -47,15 +47,22 @@ export function useUnreadTotal() {
   return count;
 }
 
+const scheduleBannerNotify =
+  typeof queueMicrotask === "function"
+    ? queueMicrotask
+    : (cb) => Promise.resolve().then(cb);
+
 export function publishInAppBanner(payload) {
   if (!payload) return;
-  for (const fn of bannerListeners) {
-    try {
-      fn(payload);
-    } catch {
-      // ignore
+  scheduleBannerNotify(() => {
+    for (const fn of bannerListeners) {
+      try {
+        fn(payload);
+      } catch {
+        // ignore
+      }
     }
-  }
+  });
 }
 
 export function subscribeInAppBanner(fn) {

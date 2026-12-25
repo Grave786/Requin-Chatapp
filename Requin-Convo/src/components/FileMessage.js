@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { memo, useState } from "react";
 import {
   ActivityIndicator,
   Image,
@@ -53,7 +53,7 @@ function getDocIcon(kind, fileName = "") {
   return "document-outline";
 }
 
-export default function FileMessage({
+function FileMessage({
   message,
   isSelf = false,
   selectionMode = false,
@@ -66,8 +66,17 @@ export default function FileMessage({
   const { theme } = useTheme();
   const { showAlert } = useAlert();
   const [downloading, setDownloading] = useState(false);
+  const [imgLoading, setImgLoading] = useState(false);
+  const [imgError, setImgError] = useState(false);
+  const [imgRetryTick, setImgRetryTick] = useState(0);
 
   const uri = String(message?.localUri || message?.message || "").trim();
+  const thumbUri = String(
+    message?.thumbnailUri ||
+      message?.messageDetails?.thumbnailUrl ||
+      message?.messageDetails?.thumbUrl ||
+      uri
+  ).trim();
   const kind = getFileKind(message);
   const fileName =
     message?.messageDetails?.fileName ||
@@ -174,18 +183,68 @@ export default function FileMessage({
   };
 
   if (kind === "image") {
+    const displayUri = thumbUri || uri;
+    const handleImagePress = () => {
+      if (selectionMode) {
+        onPressSelect?.(message);
+        return;
+      }
+      if (imgError) {
+        setImgError(false);
+        setImgLoading(true);
+        setImgRetryTick((t) => t + 1);
+        return;
+      }
+      handleMediaPress();
+    };
+
     return (
       <Pressable
-        onPress={handleMediaPress}
+        onPress={handleImagePress}
         onLongPress={() => onLongPress?.(message)}
         delayLongPress={300}
         style={styles.mediaWrap}
       >
-        <Image
-          source={{ uri }}
-          style={[styles.imageThumb, { backgroundColor: theme.surfaceAlt }]}
-          resizeMode="cover"
-        />
+        {displayUri && !imgError ? (
+          <Image
+            key={`${displayUri}:${imgRetryTick}`}
+            source={{ uri: displayUri, cache: "force-cache" }}
+            style={[styles.imageThumb, { backgroundColor: theme.surfaceAlt }]}
+            resizeMode="cover"
+            fadeDuration={150}
+            onLoadStart={() => {
+              setImgError(false);
+              setImgLoading(true);
+            }}
+            onLoad={() => setImgLoading(false)}
+            onError={() => {
+              setImgLoading(false);
+              setImgError(true);
+            }}
+          />
+        ) : (
+          <View
+            style={[
+              styles.imageThumb,
+              styles.imageFallback,
+              { backgroundColor: theme.surfaceAlt },
+            ]}
+          >
+            <Ionicons
+              name={imgError ? "refresh-circle-outline" : "image-outline"}
+              size={28}
+              color={theme.textSecondary}
+            />
+            <Text style={[styles.imageFallbackText, { color: theme.textSecondary }]}>
+              {imgError ? "Tap to retry" : "Image unavailable"}
+            </Text>
+          </View>
+        )}
+        {imgLoading && !isUploading && !isFailed && !imgError ? (
+          <View style={styles.imageLoadingOverlay} pointerEvents="none">
+            <ActivityIndicator size="small" color="#FFFFFF" />
+          </View>
+        ) : null}
         {renderUploadOverlay()}
       </Pressable>
     );
@@ -293,6 +352,21 @@ const styles = StyleSheet.create({
     height: 180,
     borderRadius: 12,
   },
+  imageFallback: {
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+  },
+  imageFallbackText: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  imageLoadingOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(0,0,0,0.18)",
+  },
   videoBox: {
     position: "relative",
     width: 220,
@@ -394,3 +468,5 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
 });
+
+export default memo(FileMessage);

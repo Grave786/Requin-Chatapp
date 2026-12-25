@@ -2520,6 +2520,11 @@ const finalizeCallMessage = async (req, res) => {
       return res.status(403).json({ status: false, msg: "Forbidden" });
     }
 
+    const TERMINAL_CALL_STATUSES = ["completed", "missed", "declined", "cancelled", "failed"];
+    if (existing.call?.status && TERMINAL_CALL_STATUSES.includes(existing.call.status)) {
+      return res.status(200).json({ status: true, data: existing, alreadyFinalized: true });
+    }
+
     const startMs = startedAt ? Date.parse(startedAt) : NaN;
     const endMs = endedAt ? Date.parse(endedAt) : Date.now();
     const computedDuration =
@@ -2535,8 +2540,11 @@ const finalizeCallMessage = async (req, res) => {
       durationSec: safeStatus === "completed" ? computedDuration : 0,
     };
 
-    const updated = await Messages.findByIdAndUpdate(
-      id,
+    const updated = await Messages.findOneAndUpdate(
+      {
+        _id: id,
+        "call.status": { $nin: TERMINAL_CALL_STATUSES },
+      },
       {
         $set: {
           messageType: "call",
@@ -2545,6 +2553,11 @@ const finalizeCallMessage = async (req, res) => {
       },
       { new: true }
     ).lean();
+
+    if (!updated) {
+      const latest = await Messages.findById(id).lean();
+      return res.status(200).json({ status: true, data: latest || existing, alreadyFinalized: true });
+    }
 
     const io = req.app?.get("io");
     const onlineUsers = global.onlineUsers;

@@ -232,11 +232,12 @@ function gracefulShutdown(signal) {
 process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
 process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 
-const CALL_RING_TIMEOUT_MS = 40000;
+const CALL_RING_TIMEOUT_MS = 60000;
 const MAX_PENDING_INVITES = 500;
 global.onlineUsers = new Map();
 const onlineUserSockets = new Map(); // username -> Set<socketId>
-const pendingCallInvites = new Map(); // normalized username -> { calleeId, eventName, payload, callerUsername, expiresAt }
+const pendingCallInvites = new Map(); // normalized username -> { callId, calleeId, eventName, payload, callerUsername, expiresAt }
+const activeCallSessions = new Map(); // callId -> { callId, callType, callerUsername, callerId, calleeUsername, calleeId, callMessageId, ringDeadline, state, timer }
 
 function normalizeInviteKey(name) {
   return String(name || "").trim().toLowerCase();
@@ -937,12 +938,166 @@ io.on("connection", (socket) => {
   });
 
   //voice calling (enforce org isolation, verified sender & delivery ack)
+  function clearPendingInviteIfMatches(targetUsername, callId = "") {
+    const key = normalizeInviteKey(targetUsername);
+    if (!key) return null;
+    const existing = pendingCallInvites.get(key);
+    if (!existing) return null;
+    if (callId && existing.callId && existing.callId !== callId) return null;
+    pendingCallInvites.delete(key);
+    return existing;
+  }
+
+  function isSameOrgSession(sock, session) {
+    if (!sock || !session) return false;
+    if (sock.identity?.globalRole === "super_admin") return true;
+    const sockOrg = sock.identity?.orgId || "";
+    if (!sockOrg || !session.orgId) return true;
+    return sockOrg === session.orgId;
+  }
+
+  function isSessionCallee(sock, session) {
+    if (!isSameOrgSession(sock, session)) return false;
+    const uname = normalizeInviteKey(sock.identity?.username);
+    const uid = String(sock.identity?.subjectId || "");
+    if (session.calleeId && uid && session.calleeId === uid) return true;
+    return Boolean(uname && uname === normalizeInviteKey(session.calleeUsername));
+  }
+
+  function isSessionParticipant(sock, session) {
+    if (!isSameOrgSession(sock, session)) return false;
+    const uname = normalizeInviteKey(sock.identity?.username);
+    const uid = String(sock.identity?.subjectId || "");
+    if (uid && (session.callerId === uid || session.calleeId === uid)) return true;
+    return Boolean(
+      uname &&
+        (uname === normalizeInviteKey(session.callerUsername) ||
+          uname === normalizeInviteKey(session.calleeUsername))
+    );
+  }
+
+  function findUniqueRingingSession({ actorUsername, peerUsername, callType = "", sock = null }) {
+    const actorKey = normalizeInviteKey(actorUsername);
+    const peerKey = normalizeInviteKey(peerUsername);
+    if (!actorKey || !peerKey || actorKey === peerKey) return null;
+    const matches = [];
+    for (const s of activeCallSessions.values()) {
+      if (!s || s.state !== "ringing") continue;
+      if (callType && s.callType !== callType) continue;
+      if (sock && !isSameOrgSession(sock, s)) continue;
+      const callerKey = normalizeInviteKey(s.callerUsername);
+      const calleeKey = normalizeInviteKey(s.calleeUsername);
+      if (
+        (callerKey === actorKey && calleeKey === peerKey) ||
+        (calleeKey === actorKey && callerKey === peerKey)
+      ) {
+        matches.push(s);
+      }
+    }
+    return matches.length === 1 ? matches[0] : null;
+  }
+
+  function terminateCallSession(callId, { reason = "cancelled", notifyCaller = true, notifyCallee = true, pushCancel = true } = {}) {
+    const cid = String(callId || "").trim();
+    if (!cid) return null;
+    const session = activeCallSessions.get(cid);
+    if (!session) return null;
+    if (session.state !== "ringing") return session;
+
+    session.state = reason;
+    if (session.timer) {
+      clearTimeout(session.timer);
+      session.timer = null;
+    }
+    clearPendingInviteIfMatches(session.calleeUsername, cid);
+
+    const endEvent = session.callType === "video" ? "Video-call-ended" : "voice-call-ended";
+    if (notifyCallee) {
+      for (const sid of getTargetSocketIds(session.calleeUsername)) {
+        const targetSock = io.sockets.sockets.get(sid);
+        if (!session.orgId || !targetSock?.identity?.orgId || targetSock.identity.orgId === session.orgId) {
+          io.to(sid).emit(endEvent, {
+            from: session.callerUsername,
+            callId: cid,
+            reason,
+          });
+        }
+      }
+    }
+    if (notifyCaller) {
+      for (const sid of getTargetSocketIds(session.callerUsername)) {
+        const targetSock = io.sockets.sockets.get(sid);
+        if (!session.orgId || !targetSock?.identity?.orgId || targetSock.identity.orgId === session.orgId) {
+          io.to(sid).emit(endEvent, {
+            from: session.calleeUsername,
+            callId: cid,
+            reason,
+          });
+        }
+      }
+    }
+    if (pushCancel && session.calleeId) {
+      sendFcmCallCancelled({
+        calleeId: session.calleeId,
+        callerId: session.callerId,
+        callId: cid,
+        callMessageId: session.callMessageId || "",
+        reason,
+      }).catch(() => {});
+    }
+    setTimeout(() => {
+      activeCallSessions.delete(cid);
+    }, 30000).unref?.();
+    return session;
+  }
+
+  function registerCallSession({ callId, callType, callerUsername, callerId, orgId, calleeUsername, calleeId, callMessageId, ringDeadline }) {
+    if (activeCallSessions.size >= MAX_PENDING_INVITES) {
+      const oldest = activeCallSessions.keys().next().value;
+      if (oldest) {
+        const old = activeCallSessions.get(oldest);
+        if (old?.timer) clearTimeout(old.timer);
+        activeCallSessions.delete(oldest);
+      }
+    }
+    const existing = activeCallSessions.get(callId);
+    if (existing?.timer) clearTimeout(existing.timer);
+    const delayMs = Math.max(1000, ringDeadline - Date.now());
+    const timer = setTimeout(() => {
+      terminateCallSession(callId, {
+        reason: "timeout",
+        notifyCaller: true,
+        notifyCallee: true,
+        pushCancel: true,
+      });
+    }, delayMs);
+    if (typeof timer.unref === "function") timer.unref();
+    activeCallSessions.set(callId, {
+      callId,
+      callType,
+      callerUsername,
+      callerId,
+      orgId: orgId || "",
+      calleeUsername,
+      calleeId: calleeId || "",
+      callMessageId: callMessageId || "",
+      ringDeadline,
+      state: "ringing",
+      timer,
+    });
+  }
+
   socket.on("outgoing-voice-call", async (data = {}, ack) => {
     const verifiedFrom = socket.identity?.username;
+    const callerId = String(socket.identity?.subjectId || "");
     if (!verifiedFrom || !data.to) {
       if (typeof ack === "function") ack({ ok: false, offline: true, delivered: false });
       return;
     }
+    const callId = String(
+      data.callId || data.callMessageId || `${callerId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`
+    ).trim();
+    const ringDeadline = Date.now() + CALL_RING_TIMEOUT_MS;
     const targetSockets = getTargetSocketIds(data.to).filter((sid) =>
       isSameOrgTarget(socket, sid)
     );
@@ -961,29 +1116,47 @@ io.on("connection", (socket) => {
         if (calleeId && (await hasUserCallTokens(calleeId))) {
           const invitePayload = {
             from: verifiedFrom,
-            callerId: socket.identity?.subjectId || "",
+            callerId,
             to: data.to,
             message: data.message,
             profilePicture: data.profilePicture,
             callMessageId: data.callMessageId || null,
+            callId,
+            ringDeadline,
           };
+          registerCallSession({
+            callId,
+            callType: "voice",
+            callerUsername: verifiedFrom,
+            callerId,
+            orgId: socket.identity?.orgId || "",
+            calleeUsername: data.to,
+            calleeId,
+            callMessageId: data.callMessageId || "",
+            ringDeadline,
+          });
           setPendingInvite(data.to, {
+            callId,
             calleeId,
             eventName: "incoming-voice-call",
             payload: invitePayload,
             callerUsername: verifiedFrom,
-            expiresAt: Date.now() + CALL_RING_TIMEOUT_MS,
+            expiresAt: ringDeadline,
           });
           sendFcmCallInvite({
             calleeId,
             callType: "voice",
             callerName: verifiedFrom,
-            callerId: socket.identity?.subjectId || "",
+            callerId,
+            callId,
             callMessageId: data.callMessageId || "",
-            conversationId: socket.identity?.subjectId || "",
+            conversationId: callerId,
+            ringDeadline,
             ttlMs: CALL_RING_TIMEOUT_MS,
           }).catch(() => {});
-          if (typeof ack === "function") ack({ ok: true, delivered: false, pushed: true });
+          if (typeof ack === "function") {
+            ack({ ok: true, delivered: false, pushed: true, callId, ringDeadline });
+          }
           return;
         }
       } catch {
@@ -992,17 +1165,32 @@ io.on("connection", (socket) => {
       if (typeof ack === "function") ack({ ok: false, offline: true, delivered: false });
       return;
     }
+    const firstTargetSock = io.sockets.sockets.get(targetSockets[0]);
+    const onlineCalleeId = String(firstTargetSock?.identity?.subjectId || "");
+    registerCallSession({
+      callId,
+      callType: "voice",
+      callerUsername: verifiedFrom,
+      callerId,
+      orgId: socket.identity?.orgId || "",
+      calleeUsername: data.to,
+      calleeId: onlineCalleeId,
+      callMessageId: data.callMessageId || "",
+      ringDeadline,
+    });
     for (const sid of targetSockets) {
       socket.to(sid).emit("incoming-voice-call", {
         from: verifiedFrom,
-        callerId: socket.identity?.subjectId || "",
+        callerId,
         to: data.to,
         message: data.message,
         profilePicture: data.profilePicture,
         callMessageId: data.callMessageId || null,
+        callId,
+        ringDeadline,
       });
     }
-    if (typeof ack === "function") ack({ ok: true, delivered: true });
+    if (typeof ack === "function") ack({ ok: true, delivered: true, callId, ringDeadline });
   });
 
   function allowCallRelay(sock) {
@@ -1040,12 +1228,50 @@ io.on("connection", (socket) => {
   socket.on("reject-voice-call", (data = {}) => {
     const verifiedFrom = socket.identity?.username;
     if (!verifiedFrom || !data || typeof data !== "object" || !allowCallRelay(socket)) return;
-    pendingCallInvites.delete(normalizeInviteKey(verifiedFrom));
+    const callId = typeof data.callId === "string" ? data.callId.trim() : "";
     const target = typeof data.to === "string" ? data.to.trim() : "";
+    if (callId) {
+      const session = activeCallSessions.get(callId);
+      if (session) {
+        if (
+          !isSessionCallee(socket, session) ||
+          session.callType !== "voice" ||
+          (target && normalizeInviteKey(target) !== normalizeInviteKey(session.callerUsername))
+        ) {
+          return;
+        }
+        terminateCallSession(callId, {
+          reason: "declined",
+          notifyCaller: false,
+          notifyCallee: false,
+          pushCancel: true,
+        });
+      }
+      clearPendingInviteIfMatches(verifiedFrom, callId);
+    } else if (target) {
+      const uniqueSession = findUniqueRingingSession({
+        actorUsername: verifiedFrom,
+        peerUsername: target,
+        callType: "voice",
+        sock: socket,
+      });
+      if (uniqueSession && isSessionCallee(socket, uniqueSession)) {
+        terminateCallSession(uniqueSession.callId, {
+          reason: "declined",
+          notifyCaller: false,
+          notifyCallee: false,
+          pushCancel: true,
+        });
+        clearPendingInviteIfMatches(verifiedFrom, uniqueSession.callId);
+      }
+    }
     if (!target) return;
     for (const sid of getTargetSocketIds(target)) {
       if (isSameOrgTarget(socket, sid)) {
-        socket.to(sid).emit("voice-call-rejected", {});
+        socket.to(sid).emit("voice-call-rejected", {
+          from: verifiedFrom,
+          ...(callId ? { callId } : {}),
+        });
       }
     }
     emitCallHandledElsewhere(socket, verifiedFrom, target, "rejected");
@@ -1053,11 +1279,48 @@ io.on("connection", (socket) => {
 
   socket.on("call-busy", (data = {}) => {
     const verifiedFrom = socket.identity?.username;
-    if (verifiedFrom) pendingCallInvites.delete(normalizeInviteKey(verifiedFrom));
-    if (!data.to || !verifiedFrom) return;
-    for (const sid of getTargetSocketIds(data.to)) {
+    const callId = typeof data.callId === "string" ? data.callId.trim() : "";
+    const target = typeof data.to === "string" ? data.to.trim() : "";
+    if (callId) {
+      const session = activeCallSessions.get(callId);
+      if (session) {
+        if (
+          !isSessionCallee(socket, session) ||
+          (target && normalizeInviteKey(target) !== normalizeInviteKey(session.callerUsername))
+        ) {
+          return;
+        }
+        terminateCallSession(callId, {
+          reason: "busy",
+          notifyCaller: false,
+          notifyCallee: false,
+          pushCancel: true,
+        });
+      }
+      if (verifiedFrom) clearPendingInviteIfMatches(verifiedFrom, callId);
+    } else if (verifiedFrom && target) {
+      const uniqueSession = findUniqueRingingSession({
+        actorUsername: verifiedFrom,
+        peerUsername: target,
+        sock: socket,
+      });
+      if (uniqueSession && isSessionCallee(socket, uniqueSession)) {
+        terminateCallSession(uniqueSession.callId, {
+          reason: "busy",
+          notifyCaller: false,
+          notifyCallee: false,
+          pushCancel: true,
+        });
+        clearPendingInviteIfMatches(verifiedFrom, uniqueSession.callId);
+      }
+    }
+    if (!target || !verifiedFrom) return;
+    for (const sid of getTargetSocketIds(target)) {
       if (isSameOrgTarget(socket, sid)) {
-        socket.to(sid).emit("call-busy", { from: verifiedFrom });
+        socket.to(sid).emit("call-busy", {
+          from: verifiedFrom,
+          ...(callId ? { callId } : {}),
+        });
       }
     }
   });
@@ -1065,44 +1328,145 @@ io.on("connection", (socket) => {
   socket.on("accept-incoming-call", (data = {}) => {
     const verifiedFrom = socket.identity?.username;
     if (!verifiedFrom || !data || typeof data !== "object" || !allowCallRelay(socket)) return;
-    pendingCallInvites.delete(normalizeInviteKey(verifiedFrom));
+    const callId = typeof data.callId === "string" ? data.callId.trim() : "";
     const target =
       typeof data.to === "string"
         ? data.to.trim()
         : typeof data.id === "string"
         ? data.id.trim()
         : "";
+    const expectedCallType =
+      data.callType === "video" ? "video" : data.callType === "voice" ? "voice" : "";
+    if (callId) {
+      const session = activeCallSessions.get(callId);
+      if (session) {
+        if (
+          !isSessionCallee(socket, session) ||
+          (expectedCallType && session.callType !== expectedCallType) ||
+          (target && normalizeInviteKey(target) !== normalizeInviteKey(session.callerUsername))
+        ) {
+          return;
+        }
+        if (session.state !== "ringing") {
+          const endEvent = session.callType === "video" ? "Video-call-ended" : "voice-call-ended";
+          socket.emit(endEvent, {
+            from: session.callerUsername,
+            callId,
+            reason: session.state,
+          });
+          return;
+        }
+        session.state = "accepted";
+        if (session.timer) {
+          clearTimeout(session.timer);
+          session.timer = null;
+        }
+      }
+      clearPendingInviteIfMatches(verifiedFrom, callId);
+    } else if (target) {
+      const uniqueSession = findUniqueRingingSession({
+        actorUsername: verifiedFrom,
+        peerUsername: target,
+        callType: expectedCallType,
+        sock: socket,
+      });
+      if (uniqueSession && isSessionCallee(socket, uniqueSession)) {
+        uniqueSession.state = "accepted";
+        if (uniqueSession.timer) {
+          clearTimeout(uniqueSession.timer);
+          uniqueSession.timer = null;
+        }
+        clearPendingInviteIfMatches(verifiedFrom, uniqueSession.callId);
+      }
+    }
     if (!target) return;
     const peerId = typeof data.peerId === "string" ? data.peerId.trim() : undefined;
     for (const sid of getTargetSocketIds(target)) {
       if (isSameOrgTarget(socket, sid)) {
         if (data.callType === "video") {
-          socket.to(sid).emit("accept-video-call", { from: verifiedFrom, peerId });
+          socket.to(sid).emit("accept-video-call", {
+            from: verifiedFrom,
+            peerId,
+            ...(callId ? { callId } : {}),
+          });
         } else {
-          socket.to(sid).emit("voice-call-accepted", { from: verifiedFrom, peerId });
+          socket.to(sid).emit("voice-call-accepted", {
+            from: verifiedFrom,
+            peerId,
+            ...(callId ? { callId } : {}),
+          });
         }
       }
     }
     emitCallHandledElsewhere(socket, verifiedFrom, target, "accepted");
   });
 
-  socket.on("end-voice-call", ({ to } = {}) => {
+  socket.on("end-voice-call", ({ to, callId, reason } = {}) => {
     const verifiedFrom = socket.identity?.username;
     if (!to || !verifiedFrom) return;
+    const cid = typeof callId === "string" ? callId.trim() : "";
+    const targetKey = normalizeInviteKey(to);
+    if (cid) {
+      const session = activeCallSessions.get(cid);
+      if (session) {
+        if (
+          !isSessionParticipant(socket, session) ||
+          session.callType !== "voice" ||
+          targetKey === normalizeInviteKey(verifiedFrom) ||
+          (targetKey !== normalizeInviteKey(session.callerUsername) &&
+            targetKey !== normalizeInviteKey(session.calleeUsername))
+        ) {
+          return;
+        }
+        terminateCallSession(cid, {
+          reason: reason || "cancelled",
+          notifyCaller: false,
+          notifyCallee: false,
+          pushCancel: true,
+        });
+      }
+    } else {
+      const uniqueSession = findUniqueRingingSession({
+        actorUsername: verifiedFrom,
+        peerUsername: to,
+        callType: "voice",
+        sock: socket,
+      });
+      if (uniqueSession) {
+        terminateCallSession(uniqueSession.callId, {
+          reason: reason || "cancelled",
+          notifyCaller: false,
+          notifyCallee: false,
+          pushCancel: true,
+        });
+      }
+    }
     const inviteKey = normalizeInviteKey(to);
     const pending = inviteKey ? pendingCallInvites.get(inviteKey) : null;
-    if (pending && pending.callerUsername === verifiedFrom) {
+    if (
+      pending &&
+      pending.callerUsername === verifiedFrom &&
+      pending.eventName === "incoming-voice-call" &&
+      (!cid || !pending.callId || pending.callId === cid)
+    ) {
       pendingCallInvites.delete(inviteKey);
       if (pending.calleeId) {
         sendFcmCallCancelled({
           calleeId: pending.calleeId,
           callerId: socket.identity?.subjectId || "",
+          callId: cid || pending.callId || "",
+          callMessageId: pending.payload?.callMessageId || "",
+          reason: reason || "cancelled",
         }).catch(() => {});
       }
     }
     for (const sid of getTargetSocketIds(to)) {
       if (isSameOrgTarget(socket, sid)) {
-        io.to(sid).emit("voice-call-ended", { from: verifiedFrom });
+        io.to(sid).emit("voice-call-ended", {
+          from: verifiedFrom,
+          ...(cid ? { callId: cid } : {}),
+          ...(reason ? { reason } : {}),
+        });
       }
     }
   });
@@ -1110,10 +1474,15 @@ io.on("connection", (socket) => {
   //video call
   socket.on("outgoing-video-call", async (data = {}, ack) => {
     const verifiedFrom = socket.identity?.username;
+    const callerId = String(socket.identity?.subjectId || "");
     if (!verifiedFrom || !data.to) {
       if (typeof ack === "function") ack({ ok: false, offline: true, delivered: false });
       return;
     }
+    const callId = String(
+      data.callId || data.callMessageId || `${callerId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`
+    ).trim();
+    const ringDeadline = Date.now() + CALL_RING_TIMEOUT_MS;
     const targetSockets = getTargetSocketIds(data.to).filter((sid) =>
       isSameOrgTarget(socket, sid)
     );
@@ -1132,29 +1501,47 @@ io.on("connection", (socket) => {
         if (calleeId && (await hasUserCallTokens(calleeId))) {
           const invitePayload = {
             from: verifiedFrom,
-            callerId: socket.identity?.subjectId || "",
+            callerId,
             to: data.to,
             message: data.message,
             profilePicture: data.profilePicture,
             callMessageId: data.callMessageId || null,
+            callId,
+            ringDeadline,
           };
+          registerCallSession({
+            callId,
+            callType: "video",
+            callerUsername: verifiedFrom,
+            callerId,
+            orgId: socket.identity?.orgId || "",
+            calleeUsername: data.to,
+            calleeId,
+            callMessageId: data.callMessageId || "",
+            ringDeadline,
+          });
           setPendingInvite(data.to, {
+            callId,
             calleeId,
             eventName: "incoming-video-call",
             payload: invitePayload,
             callerUsername: verifiedFrom,
-            expiresAt: Date.now() + CALL_RING_TIMEOUT_MS,
+            expiresAt: ringDeadline,
           });
           sendFcmCallInvite({
             calleeId,
             callType: "video",
             callerName: verifiedFrom,
-            callerId: socket.identity?.subjectId || "",
+            callerId,
+            callId,
             callMessageId: data.callMessageId || "",
-            conversationId: socket.identity?.subjectId || "",
+            conversationId: callerId,
+            ringDeadline,
             ttlMs: CALL_RING_TIMEOUT_MS,
           }).catch(() => {});
-          if (typeof ack === "function") ack({ ok: true, delivered: false, pushed: true });
+          if (typeof ack === "function") {
+            ack({ ok: true, delivered: false, pushed: true, callId, ringDeadline });
+          }
           return;
         }
       } catch {
@@ -1163,53 +1550,153 @@ io.on("connection", (socket) => {
       if (typeof ack === "function") ack({ ok: false, offline: true, delivered: false });
       return;
     }
+    const firstTargetSock = io.sockets.sockets.get(targetSockets[0]);
+    const onlineCalleeId = String(firstTargetSock?.identity?.subjectId || "");
+    registerCallSession({
+      callId,
+      callType: "video",
+      callerUsername: verifiedFrom,
+      callerId,
+      orgId: socket.identity?.orgId || "",
+      calleeUsername: data.to,
+      calleeId: onlineCalleeId,
+      callMessageId: data.callMessageId || "",
+      ringDeadline,
+    });
     for (const sid of targetSockets) {
       socket.to(sid).emit("incoming-video-call", {
         from: verifiedFrom,
-        callerId: socket.identity?.subjectId || "",
+        callerId,
         to: data.to,
         message: data.message,
         profilePicture: data.profilePicture,
         callMessageId: data.callMessageId || null,
+        callId,
+        ringDeadline,
       });
     }
-    if (typeof ack === "function") ack({ ok: true, delivered: true });
+    if (typeof ack === "function") ack({ ok: true, delivered: true, callId, ringDeadline });
   });
 
   socket.on("reject-video-call", (data = {}) => {
     const verifiedFrom = socket.identity?.username;
     if (!verifiedFrom || !data || typeof data !== "object" || !allowCallRelay(socket)) return;
-    pendingCallInvites.delete(normalizeInviteKey(verifiedFrom));
+    const callId = typeof data.callId === "string" ? data.callId.trim() : "";
     const target = typeof data.to === "string" ? data.to.trim() : "";
+    if (callId) {
+      const session = activeCallSessions.get(callId);
+      if (session) {
+        if (
+          !isSessionCallee(socket, session) ||
+          session.callType !== "video" ||
+          (target && normalizeInviteKey(target) !== normalizeInviteKey(session.callerUsername))
+        ) {
+          return;
+        }
+        terminateCallSession(callId, {
+          reason: "declined",
+          notifyCaller: false,
+          notifyCallee: false,
+          pushCancel: true,
+        });
+      }
+      clearPendingInviteIfMatches(verifiedFrom, callId);
+    } else if (target) {
+      const uniqueSession = findUniqueRingingSession({
+        actorUsername: verifiedFrom,
+        peerUsername: target,
+        callType: "video",
+        sock: socket,
+      });
+      if (uniqueSession && isSessionCallee(socket, uniqueSession)) {
+        terminateCallSession(uniqueSession.callId, {
+          reason: "declined",
+          notifyCaller: false,
+          notifyCallee: false,
+          pushCancel: true,
+        });
+        clearPendingInviteIfMatches(verifiedFrom, uniqueSession.callId);
+      }
+    }
     if (!target) return;
     for (const sid of getTargetSocketIds(target)) {
       if (isSameOrgTarget(socket, sid)) {
         socket.to(sid).emit("video-call-rejected", {
           from: verifiedFrom,
           to: target,
+          ...(callId ? { callId } : {}),
         });
       }
     }
     emitCallHandledElsewhere(socket, verifiedFrom, target, "rejected");
   });
 
-  socket.on("end-video-call", ({ to } = {}) => {
+  socket.on("end-video-call", ({ to, callId, reason } = {}) => {
     const verifiedFrom = socket.identity?.username;
     if (!to || !verifiedFrom) return;
+    const cid = typeof callId === "string" ? callId.trim() : "";
+    const targetKey = normalizeInviteKey(to);
+    if (cid) {
+      const session = activeCallSessions.get(cid);
+      if (session) {
+        if (
+          !isSessionParticipant(socket, session) ||
+          session.callType !== "video" ||
+          targetKey === normalizeInviteKey(verifiedFrom) ||
+          (targetKey !== normalizeInviteKey(session.callerUsername) &&
+            targetKey !== normalizeInviteKey(session.calleeUsername))
+        ) {
+          return;
+        }
+        terminateCallSession(cid, {
+          reason: reason || "cancelled",
+          notifyCaller: false,
+          notifyCallee: false,
+          pushCancel: true,
+        });
+      }
+    } else {
+      const uniqueSession = findUniqueRingingSession({
+        actorUsername: verifiedFrom,
+        peerUsername: to,
+        callType: "video",
+        sock: socket,
+      });
+      if (uniqueSession) {
+        terminateCallSession(uniqueSession.callId, {
+          reason: reason || "cancelled",
+          notifyCaller: false,
+          notifyCallee: false,
+          pushCancel: true,
+        });
+      }
+    }
     const inviteKey = normalizeInviteKey(to);
     const pending = inviteKey ? pendingCallInvites.get(inviteKey) : null;
-    if (pending && pending.callerUsername === verifiedFrom) {
+    if (
+      pending &&
+      pending.callerUsername === verifiedFrom &&
+      pending.eventName === "incoming-video-call" &&
+      (!cid || !pending.callId || pending.callId === cid)
+    ) {
       pendingCallInvites.delete(inviteKey);
       if (pending.calleeId) {
         sendFcmCallCancelled({
           calleeId: pending.calleeId,
           callerId: socket.identity?.subjectId || "",
+          callId: cid || pending.callId || "",
+          callMessageId: pending.payload?.callMessageId || "",
+          reason: reason || "cancelled",
         }).catch(() => {});
       }
     }
     for (const sid of getTargetSocketIds(to)) {
       if (isSameOrgTarget(socket, sid)) {
-        io.to(sid).emit("Video-call-ended", { from: verifiedFrom });
+        io.to(sid).emit("Video-call-ended", {
+          from: verifiedFrom,
+          ...(cid ? { callId: cid } : {}),
+          ...(reason ? { reason } : {}),
+        });
       }
     }
   });
