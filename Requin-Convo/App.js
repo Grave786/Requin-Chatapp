@@ -18,6 +18,14 @@ import InAppBanner from "./src/components/InAppBanner";
 import NotificationBootstrap from "./src/notifications/NotificationBootstrap";
 import RootNavigator from "./src/navigation/RootNavigator";
 
+let GestureHandlerRootView = null;
+try {
+  GestureHandlerRootView =
+    require("react-native-gesture-handler")?.GestureHandlerRootView || null;
+} catch {
+  GestureHandlerRootView = null;
+}
+
 export const navigationRef = createNavigationContainerRef();
 
 function AppShell() {
@@ -74,7 +82,7 @@ function AppShell() {
 }
 
 export default function App() {
-  return (
+  const tree = (
     <SafeAreaProvider>
       <ThemeProvider>
         <AlertProvider>
@@ -87,4 +95,13 @@ export default function App() {
       </ThemeProvider>
     </SafeAreaProvider>
   );
+
+  if (GestureHandlerRootView) {
+    return (
+      <GestureHandlerRootView style={{ flex: 1 }}>
+        {tree}
+      </GestureHandlerRootView>
+    );
+  }
+  return tree;
 }

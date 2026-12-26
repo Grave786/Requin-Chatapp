@@ -1,11 +1,32 @@
-import React, { useEffect, useMemo, useRef } from "react";
+import React, { useCallback, useEffect, useMemo, useRef } from "react";
 import { Animated, PanResponder, Platform, StyleSheet, Vibration, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../theme/theme";
 
+let RNGH = null;
+try {
+  RNGH = require("react-native-gesture-handler");
+} catch {
+  RNGH = null;
+}
+
+const USE_RNGH = Boolean(RNGH?.Gesture?.Pan && RNGH?.GestureDetector);
+if (typeof __DEV__ !== "undefined" && __DEV__) {
+  console.log(USE_RNGH ? "[swipe] engine=rngh" : "[swipe] engine=panresponder");
+}
+
 const TRIGGER_THRESHOLD = 48;
 const MAX_TRANSLATE = 64;
 const EDGE_GUARD_PX = 24;
+
+function clampSwipeDx(rawDx) {
+  const dx = Math.max(0, Number(rawDx) || 0);
+  if (dx <= TRIGGER_THRESHOLD) return dx;
+  return Math.min(
+    MAX_TRANSLATE,
+    TRIGGER_THRESHOLD + (dx - TRIGGER_THRESHOLD) * 0.35
+  );
+}
 
 function SwipeableMessage({
   message,
@@ -34,7 +55,7 @@ function SwipeableMessage({
     onReplyRef.current = onReply;
   }, [onReply]);
 
-  const springBack = () => {
+  const springBack = useCallback(() => {
     swipingRef.current = false;
     Animated.spring(translateX, {
       toValue: 0,
@@ -42,80 +63,115 @@ function SwipeableMessage({
       friction: 7,
       tension: 80,
     }).start();
-  };
+  }, [translateX]);
 
-  const panResponder = useMemo(
-    () =>
-      PanResponder.create({
-        onStartShouldSetPanResponder: () => false,
-        onStartShouldSetPanResponderCapture: () => false,
-        onMoveShouldSetPanResponderCapture: (_, gs) => {
-          if (disabledRef.current) return false;
-          if (gs.x0 <= EDGE_GUARD_PX) return false;
-          const shouldClaim =
-            gs.dx > 10 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.5;
-          if (shouldClaim) {
-            swipingRef.current = true;
-            triggeredRef.current = false;
-            thresholdNotifiedRef.current = false;
+  const beginSwipe = useCallback(() => {
+    swipingRef.current = true;
+    triggeredRef.current = false;
+    thresholdNotifiedRef.current = false;
+    if (typeof __DEV__ !== "undefined" && __DEV__) {
+      console.log("[swipe] begin");
+    }
+  }, []);
+
+  const updateSwipe = useCallback(
+    (rawDx) => {
+      if (disabledRef.current) return;
+      const dx = Math.max(0, Number(rawDx) || 0);
+      if (dx >= TRIGGER_THRESHOLD && !thresholdNotifiedRef.current) {
+        thresholdNotifiedRef.current = true;
+        if (typeof __DEV__ !== "undefined" && __DEV__) {
+          console.log("[swipe] threshold");
+        }
+        if (Platform.OS === "android") {
+          try {
+            Vibration.vibrate(10);
+          } catch {
+            // ignore
           }
-          return shouldClaim;
-        },
-        onMoveShouldSetPanResponder: (_, gs) => {
-          if (disabledRef.current) return false;
-          if (gs.x0 <= EDGE_GUARD_PX) return false;
-          return gs.dx > 10 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.5;
-        },
-        onPanResponderGrant: () => {
-          swipingRef.current = true;
-          triggeredRef.current = false;
-          thresholdNotifiedRef.current = false;
-        },
-        onPanResponderTerminationRequest: () => !swipingRef.current,
-        onPanResponderMove: (_, gs) => {
-          if (disabledRef.current) return;
-          const dx = Math.max(0, gs.dx);
-          if (dx >= TRIGGER_THRESHOLD && !thresholdNotifiedRef.current) {
-            thresholdNotifiedRef.current = true;
-            if (Platform.OS === "android") {
-              try {
-                Vibration.vibrate(10);
-              } catch {
-                // ignore
-              }
-            }
-          } else if (dx < TRIGGER_THRESHOLD) {
-            thresholdNotifiedRef.current = false;
-          }
-          const clamped =
-            dx <= TRIGGER_THRESHOLD
-              ? dx
-              : Math.min(
-                  MAX_TRANSLATE,
-                  TRIGGER_THRESHOLD + (dx - TRIGGER_THRESHOLD) * 0.35
-                );
-          translateX.setValue(clamped);
-        },
-        onPanResponderRelease: (_, gs) => {
-          if (
-            !disabledRef.current &&
-            !triggeredRef.current &&
-            gs.dx >= TRIGGER_THRESHOLD
-          ) {
-            triggeredRef.current = true;
-            if (typeof __DEV__ !== "undefined" && __DEV__) {
-              console.log("[swipe] reply");
-            }
-            onReplyRef.current?.(messageRef.current);
-          }
-          springBack();
-        },
-        onPanResponderTerminate: () => {
-          springBack();
-        },
-      }),
+        }
+      } else if (dx < TRIGGER_THRESHOLD) {
+        thresholdNotifiedRef.current = false;
+      }
+      translateX.setValue(clampSwipeDx(dx));
+    },
     [translateX]
   );
+
+  const endSwipe = useCallback(
+    (rawDx) => {
+      if (
+        !disabledRef.current &&
+        !triggeredRef.current &&
+        Number(rawDx) >= TRIGGER_THRESHOLD
+      ) {
+        triggeredRef.current = true;
+        if (typeof __DEV__ !== "undefined" && __DEV__) {
+          console.log("[swipe] reply");
+        }
+        onReplyRef.current?.(messageRef.current);
+      }
+      springBack();
+    },
+    [springBack]
+  );
+
+  const rnghGesture = useMemo(() => {
+    if (!USE_RNGH) return null;
+    return RNGH.Gesture.Pan()
+      .runOnJS(true)
+      .activeOffsetX(10)
+      .failOffsetY([-15, 15])
+      .enabled(!disabled)
+      .onBegin(() => {
+        beginSwipe();
+      })
+      .onUpdate((e) => {
+        updateSwipe(e?.translationX);
+      })
+      .onEnd((e) => {
+        endSwipe(e?.translationX);
+      })
+      .onFinalize(() => {
+        springBack();
+      });
+  }, [disabled, beginSwipe, updateSwipe, endSwipe, springBack]);
+
+  const panResponder = useMemo(() => {
+    if (USE_RNGH) return null;
+    return PanResponder.create({
+      onStartShouldSetPanResponder: () => false,
+      onStartShouldSetPanResponderCapture: () => false,
+      onMoveShouldSetPanResponderCapture: (_, gs) => {
+        if (disabledRef.current) return false;
+        if (gs.x0 <= EDGE_GUARD_PX) return false;
+        const shouldClaim =
+          gs.dx > 10 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.5;
+        if (shouldClaim) {
+          beginSwipe();
+        }
+        return shouldClaim;
+      },
+      onMoveShouldSetPanResponder: (_, gs) => {
+        if (disabledRef.current) return false;
+        if (gs.x0 <= EDGE_GUARD_PX) return false;
+        return gs.dx > 10 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.5;
+      },
+      onPanResponderGrant: () => {
+        beginSwipe();
+      },
+      onPanResponderTerminationRequest: () => !swipingRef.current,
+      onPanResponderMove: (_, gs) => {
+        updateSwipe(gs.dx);
+      },
+      onPanResponderRelease: (_, gs) => {
+        endSwipe(gs.dx);
+      },
+      onPanResponderTerminate: () => {
+        springBack();
+      },
+    });
+  }, [beginSwipe, updateSwipe, endSwipe, springBack]);
 
   const iconOpacity = translateX.interpolate({
     inputRange: [0, 20, TRIGGER_THRESHOLD],
@@ -128,6 +184,21 @@ function SwipeableMessage({
     outputRange: [0.6, 0.85, 1, 1.08],
     extrapolate: "clamp",
   });
+
+  const rowContent = USE_RNGH ? (
+    <RNGH.GestureDetector gesture={rnghGesture}>
+      <Animated.View style={{ transform: [{ translateX }] }}>
+        {children}
+      </Animated.View>
+    </RNGH.GestureDetector>
+  ) : (
+    <Animated.View
+      {...(panResponder ? panResponder.panHandlers : {})}
+      style={{ transform: [{ translateX }] }}
+    >
+      {children}
+    </Animated.View>
+  );
 
   return (
     <View style={styles.wrap}>
@@ -149,12 +220,7 @@ function SwipeableMessage({
         />
       </Animated.View>
 
-      <Animated.View
-        {...panResponder.panHandlers}
-        style={{ transform: [{ translateX }] }}
-      >
-        {children}
-      </Animated.View>
+      {rowContent}
     </View>
   );
 }
