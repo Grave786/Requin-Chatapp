@@ -13,7 +13,7 @@
         "buildType": "apk"
       },
       "env": {
-        "EXPO_PUBLIC_API_URL": "https://requin-chatapp.onrender.com"
+        "EXPO_PUBLIC_API_URL": "https://requin-chatapp-f8x4.onrender.com"
       }
     },
     "production": {
@@ -21,7 +21,7 @@
         "buildType": "app-bundle"
       },
       "env": {
-        "EXPO_PUBLIC_API_URL": "https://requin-chatapp.onrender.com"
+        "EXPO_PUBLIC_API_URL": "https://requin-chatapp-f8x4.onrender.com"
       }
     }
   }
