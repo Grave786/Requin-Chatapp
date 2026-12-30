@@ -12,6 +12,23 @@ const DEFAULT_PREFS = {
   showPreview: true,
 };
 
+const DEFAULT_CAPABILITIES = {
+  dataMessages: false,
+  callUi: false,
+};
+
+function extractCapabilities(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object") return out;
+  if (typeof raw.dataMessages === "boolean") {
+    out.dataMessages = raw.dataMessages;
+  }
+  if (typeof raw.callUi === "boolean") {
+    out.callUi = raw.callUi;
+  }
+  return out;
+}
+
 function cleanStr(val, maxLen = 256) {
   if (typeof val !== "string") return "";
   return val.trim().slice(0, maxLen);
@@ -40,21 +57,35 @@ const registerDevice = async (req, res) => {
       return res.status(400).json({ status: false, msg: "Unsupported platform" });
     }
 
+    const caps = extractCapabilities(req.body?.capabilities);
+    const setFields = {
+      organizationId,
+      userId,
+      token,
+      platform: "android",
+      deviceId,
+      appVersion,
+      lastSeenAt: new Date(),
+    };
+    const setOnInsertFields = {
+      prefs: { ...DEFAULT_PREFS },
+    };
+    if (caps.dataMessages !== undefined) {
+      setFields["capabilities.dataMessages"] = caps.dataMessages;
+    } else {
+      setOnInsertFields["capabilities.dataMessages"] = DEFAULT_CAPABILITIES.dataMessages;
+    }
+    if (caps.callUi !== undefined) {
+      setFields["capabilities.callUi"] = caps.callUi;
+    } else {
+      setOnInsertFields["capabilities.callUi"] = DEFAULT_CAPABILITIES.callUi;
+    }
+
     const doc = await DeviceToken.findOneAndUpdate(
       { token },
       {
-        $set: {
-          organizationId,
-          userId,
-          token,
-          platform: "android",
-          deviceId,
-          appVersion,
-          lastSeenAt: new Date(),
-        },
-        $setOnInsert: {
-          prefs: { ...DEFAULT_PREFS },
-        },
+        $set: setFields,
+        $setOnInsert: setOnInsertFields,
       },
       { upsert: true, new: true }
     ).lean();
@@ -63,6 +94,10 @@ const registerDevice = async (req, res) => {
       status: true,
       deviceId: doc.deviceId,
       prefs: doc.prefs || DEFAULT_PREFS,
+      capabilities: {
+        dataMessages: Boolean(doc.capabilities?.dataMessages),
+        callUi: Boolean(doc.capabilities?.callUi),
+      },
     });
   } catch (err) {
     console.error("registerDevice error:", err.message);
@@ -177,7 +212,7 @@ const getDeviceStatus = async (req, res) => {
 
     const deviceId = cleanStr(req.query?.deviceId, 128);
     const docs = await DeviceToken.find({ userId })
-      .select("deviceId platform lastSeenAt prefs -_id")
+      .select("deviceId platform lastSeenAt prefs capabilities -_id")
       .sort({ lastSeenAt: -1 })
       .lean();
 
@@ -199,6 +234,10 @@ const getDeviceStatus = async (req, res) => {
         deviceId: String(d.deviceId || ""),
         platform: String(d.platform || "android"),
         lastSeenAt: d.lastSeenAt || null,
+        capabilities: {
+          dataMessages: Boolean(d.capabilities?.dataMessages),
+          callUi: Boolean(d.capabilities?.callUi),
+        },
       })),
       prefs: matched?.prefs || docs[0]?.prefs || DEFAULT_PREFS,
       lastTest: lastTestByUser.get(userId) || null,

@@ -2,7 +2,7 @@ const rawHost = (
   process.env.REACT_APP_API_URL ||
   (process.env.NODE_ENV === "development"
     ? "http://localhost:5000"
-    : "https://backendchatapp-xmbh.onrender.com")
+    : "https://requin-chatapp-h795.onrender.com")
 ).trim();
 
 const normalizedHost = /^:?\d+$/.test(rawHost)
@@ -26,20 +26,20 @@ export const openFileRoute = `${host}/api/messages/open-files`
 export const sendAudioRoute = `${host}/api/messages/get-audio`
 export const getCallToken = `${host}/api/calls/generate-token`
 export const getGroupMessagesRoute = `${host}/api/messages/group`
-export const sendMessageToGroupRoute =  `${host}/api/messages/addMsg-to-grp`
+export const sendMessageToGroupRoute = `${host}/api/messages/addMsg-to-grp`
 export const allGroupRoute = `${host}/api/chat/allChats`
 export const updateGroupRoute = `${host}/api/chat/rename`
 export const leaveGroupRoute = `${host}/api/chat/removeGroup`
 export const sendGroupFileRoute = `${host}/api/messages`
-export const sendGroupAudioRoute=`${host}/api/messages/getVoiceFiles`
+export const sendGroupAudioRoute = `${host}/api/messages/getVoiceFiles`
 //export const voiceCallRoute =`${host}/api/messages/start-voice-call`
-export const videoCallRoute =`${host}/api/messages/start-video-call`
+export const videoCallRoute = `${host}/api/messages/start-video-call`
 export const voiceCallRoute = `${host}/api/messages/start-voice-call`
 export const GroupvoiceCallRoute = `${host}/api/messages/start-group-call`
-export const GroupvideoCallRoute =  `${host}/api/messages/start-group-video-call`
-export const exitGroupRoute =  `${host}/api/chat/exitGroup`
-export const removeParticipant =  `${host}/api/chat/removeParticipant`
-export const sendMessageToChannel= `${host}/api/messages/addMsg-to-channel`
+export const GroupvideoCallRoute = `${host}/api/messages/start-group-video-call`
+export const exitGroupRoute = `${host}/api/chat/exitGroup`
+export const removeParticipant = `${host}/api/chat/removeParticipant`
+export const sendMessageToChannel = `${host}/api/messages/addMsg-to-channel`
 export const getChannelMessagesRoute = `${host}/api/messages/channel`
 export const sendChannelFileRoute = `${host}/api/messages`
 export const sendChannelAudioRoute = `${host}/api/messages/get-channel-audio`

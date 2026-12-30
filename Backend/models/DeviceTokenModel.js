@@ -36,6 +36,10 @@ const DeviceTokenSchema = new mongoose.Schema(
       calls: { type: Boolean, default: true },
       showPreview: { type: Boolean, default: true },
     },
+    capabilities: {
+      dataMessages: { type: Boolean, default: false },
+      callUi: { type: Boolean, default: false },
+    },
     lastSeenAt: {
       type: Date,
       default: Date.now,

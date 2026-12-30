@@ -232,7 +232,7 @@ function gracefulShutdown(signal) {
 process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
 process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 
-const CALL_RING_TIMEOUT_MS = 60000;
+const CALL_RING_TIMEOUT_MS = 40000;
 const MAX_PENDING_INVITES = 500;
 global.onlineUsers = new Map();
 const onlineUserSockets = new Map(); // username -> Set<socketId>

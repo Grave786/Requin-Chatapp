@@ -209,7 +209,7 @@ function getFcmProjectId() {
   return fcmProjectId;
 }
 
-const FOREGROUND_FRESH_MS = 60000;
+const FOREGROUND_FRESH_MS = 45000;
 const deviceForegroundMap = new Map(); // deviceId -> { userId, foreground, socketId, updatedAt }
 
 function setDeviceForeground(deviceId, userId, socketId, foreground) {
@@ -434,18 +434,21 @@ async function sendFcmMulticast({ tokens = [], notification, data = {}, android 
 
 function logPushDispatch({
   kind,
-  recipients = 0,
-  tokens = 0,
+  sockets = 0,
+  devices = 0,
+  dataMode = 0,
+  notifMode = 0,
   skippedForeground = 0,
   sent = 0,
   failed = 0,
   errorCodes = [],
 }) {
-  const codesStr = Array.isArray(errorCodes) && errorCodes.length > 0
-    ? Array.from(new Set(errorCodes)).join(",")
-    : "none";
+  const codesStr =
+    Array.isArray(errorCodes) && errorCodes.length > 0
+      ? Array.from(new Set(errorCodes)).join(",")
+      : "none";
   console.log(
-    `[push] kind=${kind} recipients=${recipients} tokens=${tokens} skippedForeground=${skippedForeground} sent=${sent} failed=${failed} codes=${codesStr}`
+    `[push] kind=${kind} sockets=${sockets} devices=${devices} dataMode=${dataMode} notifMode=${notifMode} skippedForeground=${skippedForeground} sent=${sent} failed=${failed} codes=${codesStr}`
   );
 }
 
@@ -453,6 +456,7 @@ async function sendFcmMessageNotifications({
   createdDocs = [],
   type,
   conversationId,
+  conversationName = "",
   senderId,
   title,
 }) {
@@ -465,39 +469,57 @@ async function sendFcmMessageNotifications({
       userId: { $in: recipientIds },
       "prefs.messages": { $ne: false },
     })
-      .select("userId token deviceId prefs")
+      .select("userId token deviceId prefs capabilities")
       .lean();
 
     if (!deviceDocs.length) {
-      logPushDispatch({ kind: "message", recipients: recipientIds.length, tokens: 0 });
+      logPushDispatch({ kind: "message", devices: 0 });
       return;
     }
 
-    const previewTokens = [];
-    const hiddenTokens = [];
+    const previewNotifTokens = [];
+    const hiddenNotifTokens = [];
+    const previewDataTokens = [];
+    const hiddenDataTokens = [];
     let skippedForeground = 0;
+
     for (const dt of deviceDocs) {
       if (isDeviceForeground(dt.deviceId)) {
         skippedForeground += 1;
         continue;
       }
-      if (dt.prefs?.showPreview === false) hiddenTokens.push(dt.token);
-      else previewTokens.push(dt.token);
+      const isDataMode = dt.capabilities?.dataMessages === true;
+      const hidePreview = dt.prefs?.showPreview === false;
+      if (isDataMode) {
+        if (hidePreview) hiddenDataTokens.push(dt.token);
+        else previewDataTokens.push(dt.token);
+      } else {
+        if (hidePreview) hiddenNotifTokens.push(dt.token);
+        else previewNotifTokens.push(dt.token);
+      }
     }
 
     const sample = createdDocs[0];
     const cleanBody = stripRichMarkers(sample.preview);
     const body =
       cleanBody.length > 120 ? `${cleanBody.slice(0, 117)}...` : cleanBody || "New message";
+    const ts = String(Date.now());
+    const convNameStr = String(sample.conversationName || conversationName || "");
+    const senderNameStr = String(sample.senderName || "");
+    const msgTypeStr = String(sample.type || type || "dm");
 
-    const dataPayload = {
+    const baseData = {
       type: "message",
       conversationId: String(conversationId),
       conversationType: String(type),
+      conversationName: convNameStr,
       messageId: sample.messageId ? String(sample.messageId) : "",
       senderId: String(senderId),
+      senderName: senderNameStr,
+      messageType: msgTypeStr,
+      ts,
     };
-    const androidCfg = {
+    const androidNotifCfg = {
       priority: "high",
       notification: {
         channelId: "messages_v2",
@@ -505,36 +527,60 @@ async function sendFcmMessageNotifications({
         tag: String(conversationId),
       },
     };
+    const androidDataCfg = {
+      priority: "high",
+      ttl: 86400 * 1000,
+    };
 
     const tasks = [];
-    if (previewTokens.length > 0) {
+    if (previewNotifTokens.length > 0) {
       tasks.push(
         sendFcmMulticast({
-          tokens: previewTokens,
+          tokens: previewNotifTokens,
           notification: { title, body },
-          data: dataPayload,
-          android: androidCfg,
+          data: baseData,
+          android: androidNotifCfg,
         })
       );
     }
-    if (hiddenTokens.length > 0) {
+    if (hiddenNotifTokens.length > 0) {
       tasks.push(
         sendFcmMulticast({
-          tokens: hiddenTokens,
+          tokens: hiddenNotifTokens,
           notification: { title, body: "New message" },
-          data: dataPayload,
-          android: androidCfg,
+          data: baseData,
+          android: androidNotifCfg,
         })
       );
     }
+    if (previewDataTokens.length > 0) {
+      tasks.push(
+        sendFcmMulticast({
+          tokens: previewDataTokens,
+          data: { ...baseData, text: body },
+          android: androidDataCfg,
+        })
+      );
+    }
+    if (hiddenDataTokens.length > 0) {
+      tasks.push(
+        sendFcmMulticast({
+          tokens: hiddenDataTokens,
+          data: { ...baseData, text: "New message" },
+          android: androidDataCfg,
+        })
+      );
+    }
+
     const results = tasks.length > 0 ? await Promise.all(tasks) : [];
     const totalSent = results.reduce((s, r) => s + (r?.sent || 0), 0);
     const totalFailed = results.reduce((s, r) => s + (r?.failed || 0), 0);
     const allCodes = results.flatMap((r) => r?.errorCodes || []);
     logPushDispatch({
       kind: "message",
-      recipients: recipientIds.length,
-      tokens: previewTokens.length + hiddenTokens.length,
+      devices: deviceDocs.length,
+      dataMode: previewDataTokens.length + hiddenDataTokens.length,
+      notifMode: previewNotifTokens.length + hiddenNotifTokens.length,
       skippedForeground,
       sent: totalSent,
       failed: totalFailed,
@@ -559,11 +605,6 @@ async function hasUserCallTokens(calleeId) {
   }
 }
 
-const CALL_PUSH_MODE =
-  String(process.env.CALL_PUSH_MODE || "notification").trim().toLowerCase() === "data"
-    ? "data"
-    : "notification";
-
 async function sendFcmCallInvite({
   calleeId,
   callType = "voice",
@@ -584,29 +625,37 @@ async function sendFcmCallInvite({
       userId: uid,
       "prefs.calls": { $ne: false },
     })
-      .select("token deviceId")
+      .select("token deviceId capabilities")
       .lean();
     if (!docs.length) {
-      console.log(
-        `[push] kind=call mode=${CALL_PUSH_MODE} sockets=${socketCount} devices=0 skippedForeground=0 sent=0 failed=0 codes=none`
-      );
+      logPushDispatch({ kind: "call", sockets: socketCount, devices: 0 });
       return { pushed: 0, sent: 0 };
     }
 
     let skippedForeground = 0;
-    const eligibleTokens = [];
+    const dataTokens = [];
+    const notifTokens = [];
     for (const d of docs) {
       if (isDeviceForeground(d.deviceId)) {
         skippedForeground += 1;
-      } else if (d.token) {
-        eligibleTokens.push(d.token);
+        continue;
+      }
+      if (!d.token) continue;
+      if (d.capabilities?.callUi === true) {
+        dataTokens.push(d.token);
+      } else {
+        notifTokens.push(d.token);
       }
     }
 
-    if (!eligibleTokens.length) {
-      console.log(
-        `[push] kind=call mode=${CALL_PUSH_MODE} sockets=${socketCount} devices=${docs.length} skippedForeground=${skippedForeground} sent=0 failed=0 codes=none`
-      );
+    const eligibleCount = dataTokens.length + notifTokens.length;
+    if (!eligibleCount) {
+      logPushDispatch({
+        kind: "call",
+        sockets: socketCount,
+        devices: docs.length,
+        skippedForeground,
+      });
       return { pushed: 0, sent: 0 };
     }
 
@@ -630,40 +679,58 @@ async function sendFcmCallInvite({
       ...(Number(ringDeadline) > 0 ? { ringDeadline: String(ringDeadline) } : {}),
     };
 
-    const messagePayload =
-      CALL_PUSH_MODE === "data"
-        ? {
-            tokens: eligibleTokens,
-            data,
-            android: {
-              priority: "high",
-              ttl: safeTtlMs,
-            },
-          }
-        : {
-            tokens: eligibleTokens,
+    const tasks = [];
+    if (dataTokens.length > 0) {
+      tasks.push(
+        sendFcmMulticast({
+          tokens: dataTokens,
+          data,
+          android: {
+            priority: "high",
+            ttl: safeTtlMs,
+          },
+        })
+      );
+    }
+    if (notifTokens.length > 0) {
+      tasks.push(
+        sendFcmMulticast({
+          tokens: notifTokens,
+          notification: {
+            title: String(callerName || "Incoming call"),
+            body: callType === "video" ? "Incoming video call" : "Incoming voice call",
+          },
+          data,
+          android: {
+            priority: "high",
+            ttl: safeTtlMs,
             notification: {
-              title: String(callerName || "Incoming call"),
-              body: callType === "video" ? "Incoming video call" : "Incoming voice call",
+              channelId: "calls_v2",
+              sound: "default",
+              visibility: "public",
+              tag,
             },
-            data,
-            android: {
-              priority: "high",
-              ttl: safeTtlMs,
-              notification: {
-                channelId: "calls_v2",
-                sound: "default",
-                visibility: "public",
-                tag,
-              },
-            },
-          };
+          },
+        })
+      );
+    }
 
-    const res = await sendFcmMulticast(messagePayload);
-    console.log(
-      `[push] kind=call mode=${CALL_PUSH_MODE} sockets=${socketCount} devices=${docs.length} skippedForeground=${skippedForeground} sent=${res.sent} failed=${res.failed} codes=${res.errorCodes.join(",") || "none"}`
-    );
-    return { pushed: eligibleTokens.length, sent: res.sent };
+    const results = await Promise.all(tasks);
+    const totalSent = results.reduce((s, r) => s + (r?.sent || 0), 0);
+    const totalFailed = results.reduce((s, r) => s + (r?.failed || 0), 0);
+    const allCodes = results.flatMap((r) => r?.errorCodes || []);
+    logPushDispatch({
+      kind: "call",
+      sockets: socketCount,
+      devices: docs.length,
+      dataMode: dataTokens.length,
+      notifMode: notifTokens.length,
+      skippedForeground,
+      sent: totalSent,
+      failed: totalFailed,
+      errorCodes: allCodes,
+    });
+    return { pushed: eligibleCount, sent: totalSent };
   } catch {
     return { pushed: 0, sent: 0 };
   }
@@ -680,22 +747,32 @@ async function sendFcmCallCancelled({
 }) {
   const uid = String(calleeId || "").trim();
   if (!uid || !getFcmMessaging()) return;
-  if (reason === "handled-elsewhere" && CALL_PUSH_MODE === "notification") {
-    return;
-  }
   try {
     const docs = await DeviceToken.find({
       userId: uid,
       "prefs.calls": { $ne: false },
     })
-      .select("token deviceId")
+      .select("token deviceId capabilities")
       .lean();
     if (!docs.length) return;
-    const tokens = docs
-      .filter((d) => !isDeviceForeground(d.deviceId))
-      .map((d) => d.token)
-      .filter(Boolean);
-    if (!tokens.length) return;
+
+    let skippedForeground = 0;
+    const dataTokens = [];
+    const notifTokens = [];
+    for (const d of docs) {
+      if (isDeviceForeground(d.deviceId)) {
+        skippedForeground += 1;
+        continue;
+      }
+      if (!d.token) continue;
+      if (d.capabilities?.callUi === true) {
+        dataTokens.push(d.token);
+      } else if (reason !== "handled-elsewhere") {
+        notifTokens.push(d.token);
+      }
+    }
+
+    if (!dataTokens.length && !notifTokens.length) return;
 
     const ts = String(Date.now());
     const tag = callerId
@@ -709,33 +786,52 @@ async function sendFcmCallCancelled({
       ...(callId || callMessageId ? { callId: String(callId || callMessageId) } : {}),
     };
 
-    const payload =
-      CALL_PUSH_MODE === "data" || reason === "handled-elsewhere"
-        ? {
-            tokens,
-            data,
-            android: {
-              priority: "high",
-            },
-          }
-        : {
-            tokens,
+    const tasks = [];
+    if (dataTokens.length > 0) {
+      tasks.push(
+        sendFcmMulticast({
+          tokens: dataTokens,
+          data,
+          android: {
+            priority: "high",
+          },
+        })
+      );
+    }
+    if (notifTokens.length > 0) {
+      tasks.push(
+        sendFcmMulticast({
+          tokens: notifTokens,
+          notification: {
+            title: String(callerName || "Missed call"),
+            body: callType === "video" ? "Missed video call" : "Missed voice call",
+          },
+          data,
+          android: {
+            priority: "high",
             notification: {
-              title: String(callerName || "Missed call"),
-              body: callType === "video" ? "Missed video call" : "Missed voice call",
+              channelId: "calls_v2",
+              tag,
             },
-            data,
-            android: {
-              priority: "high",
-              notification: {
-                channelId: "calls_v2",
-                tag,
-              },
-            },
-          };
+          },
+        })
+      );
+    }
 
-    const res = await sendFcmMulticast(payload);
-    console.log(`[push] kind=call-cancel sent=${res.sent}`);
+    const results = await Promise.all(tasks);
+    const totalSent = results.reduce((s, r) => s + (r?.sent || 0), 0);
+    const totalFailed = results.reduce((s, r) => s + (r?.failed || 0), 0);
+    const allCodes = results.flatMap((r) => r?.errorCodes || []);
+    logPushDispatch({
+      kind: "call-cancel",
+      devices: docs.length,
+      dataMode: dataTokens.length,
+      notifMode: notifTokens.length,
+      skippedForeground,
+      sent: totalSent,
+      failed: totalFailed,
+      errorCodes: allCodes,
+    });
   } catch {
     // ignore
   }
