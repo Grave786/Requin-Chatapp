@@ -1,7 +1,7 @@
 const isDevMode = typeof __DEV__ !== "undefined" && __DEV__;
 const rawEnvUrl = (process.env.EXPO_PUBLIC_API_URL || "").trim();
 // Fallback to production backend URL in release builds if EXPO_PUBLIC_API_URL was omitted.
-const rawApiUrl = rawEnvUrl || (!isDevMode ? "https://requin-chatapp.onrender.com" : "");
+const rawApiUrl = rawEnvUrl || (!isDevMode ? "https://requin-chatapp-h795.onrender.com" : "");
 
 export const API_URL = rawApiUrl.replace(/\/+$/, "");
 export const isApiConfigured = Boolean(API_URL);
