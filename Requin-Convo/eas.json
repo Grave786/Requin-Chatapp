@@ -21,7 +21,7 @@
         "buildType": "app-bundle"
       },
       "env": {
-        "EXPO_PUBLIC_API_URL": "hhttps://requin-chatapp-h795.onrender.com"
+        "EXPO_PUBLIC_API_URL": "https://requin-chatapp-h795.onrender.com"
       }
     }
   }

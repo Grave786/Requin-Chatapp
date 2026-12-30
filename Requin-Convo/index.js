@@ -1,3 +1,8 @@
+try {
+  require('react-native-gesture-handler');
+} catch {
+  // ignore if not linked in this build
+}
 import './src/calls/webrtcPolyfill';
 import { registerRootComponent } from 'expo';
 import { PUSH_ENABLED } from './src/config/features';
@@ -7,7 +12,11 @@ import { getNotifee, handleNotifeeEvent } from './src/calls/callNotifications';
 import App from './App';
 
 if (PUSH_ENABLED) {
-  registerBackgroundNotificationTask();
+  try {
+    registerBackgroundNotificationTask();
+  } catch {
+    // ignore in unsupported native builds
+  }
 
   try {
     const notifeeMod = getNotifee();

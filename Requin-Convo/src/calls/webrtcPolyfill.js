@@ -16,7 +16,11 @@ if (NativeModules?.WebRTCModule) {
 export const isWebRTCAvailable = webRTCAvailable;
 
 if (typeof webrtc?.registerGlobals === "function") {
-  webrtc.registerGlobals();
+  try {
+    webrtc.registerGlobals();
+  } catch {
+    // ignore if native WebRTC globals cannot be registered
+  }
 }
 
 if (typeof global.window === "undefined") {
