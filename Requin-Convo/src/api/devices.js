@@ -5,12 +5,14 @@ export async function registerDeviceApi({
   deviceId,
   platform = "android",
   appVersion = "",
+  capabilities,
 } = {}) {
   const res = await apiClient.post("/api/devices/register", {
     token,
     deviceId,
     platform,
     appVersion,
+    ...(capabilities ? { capabilities } : {}),
   });
   return res.data;
 }

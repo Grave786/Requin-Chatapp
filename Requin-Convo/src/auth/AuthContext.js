@@ -43,6 +43,7 @@ import {
 } from "../socket/socket";
 import { PUSH_ENABLED } from "../config/features";
 import { unregisterDevice } from "../notifications/pushClient";
+import { clearAllMessageNotifications } from "../notifications/messageNotifications";
 
 const AuthContext = createContext({
   user: null,
@@ -92,6 +93,7 @@ export function AuthProvider({ children }) {
     clearCache();
     clearMessageCache();
     await clearPersistentUserCache().catch(() => {});
+    await clearAllMessageNotifications().catch(() => {});
     setInMemoryToken(null);
     await Promise.all([
       deleteToken(),

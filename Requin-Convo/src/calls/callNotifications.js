@@ -15,7 +15,7 @@ let pendingCallActionMem = null;
 
 function logCallPush(msg) {
   if (typeof __DEV__ !== "undefined" && __DEV__) {
-    console.log(`[callpush] ${msg}`);
+    console.log(`[bgpush] ${msg}`);
   }
 }
 
@@ -129,7 +129,7 @@ export async function displayIncomingCallNotification(payload = {}) {
         ],
       },
     });
-    logCallPush("notifee shown");
+    logCallPush("call shown");
     return true;
   } catch {
     return false;
@@ -278,6 +278,13 @@ async function handleDeclineFromNotification(data = {}) {
 }
 
 export async function handleNotifeeEvent({ type, detail }) {
+  const notifId = String(detail?.notification?.id || "");
+  if (notifId.startsWith("conv-")) {
+    const { handleMessageNotificationEvent } = require("../notifications/messageNotifications");
+    await handleMessageNotificationEvent({ type, detail });
+    return;
+  }
+
   const mod = getNotifee();
   if (!mod) return;
   const { EventType } = mod;

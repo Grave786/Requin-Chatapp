@@ -15,8 +15,10 @@ import { getNotifications, PUSH_ENABLED } from "../config/features";
 import { isCallTerminated, markCallTerminated } from "../calls/constants";
 import {
   cancelIncomingCallNotification,
+  getNotifee,
   registerForegroundNotifeeHandler,
 } from "../calls/callNotifications";
+import { consumePendingMessageNav } from "./messageNotifications";
 import {
   dismissConversationNotifications,
   ensurePermission,
@@ -143,8 +145,48 @@ export default function NotificationBootstrap({ navigationRef }) {
   useEffect(() => {
     if (!PUSH_ENABLED) return undefined;
     Promise.resolve(setupNotificationChannels()).catch(() => {});
-    return registerForegroundNotifeeHandler();
-  }, []);
+    const notifeeMod = getNotifee();
+    if (notifeeMod?.default?.getInitialNotification) {
+      notifeeMod.default
+        .getInitialNotification()
+        .then((initial) => {
+          const data = initial?.notification?.data;
+          if (data?.type === "message" && data?.conversationId) {
+            const payload = {
+              type: "message",
+              conversationId: data.conversationId,
+              conversationType: data.conversationType || "dm",
+              conversationName: data.conversationName || data.senderName || "Chat",
+            };
+            if (user?._id && token && !loading) {
+              executeNotificationAction(payload);
+            } else {
+              pendingActionRef.current = payload;
+            }
+          }
+        })
+        .catch(() => {});
+    }
+    const openSub = DeviceEventEmitter.addListener("rq-notif-open-chat", (nav) => {
+      if (!nav?.conversationId) return;
+      const payload = {
+        type: "message",
+        conversationId: nav.conversationId,
+        conversationType: nav.conversationType || "dm",
+        conversationName: nav.title || "Chat",
+      };
+      if (user?._id && token && !loading) {
+        executeNotificationAction(payload);
+      } else {
+        pendingActionRef.current = payload;
+      }
+    });
+    const unsubNotifee = registerForegroundNotifeeHandler();
+    return () => {
+      openSub?.remove?.();
+      unsubNotifee?.();
+    };
+  }, [user?._id, token, loading, executeNotificationAction]);
 
   // Capture cold-start & runtime notification taps
   useEffect(() => {
@@ -231,10 +273,24 @@ export default function NotificationBootstrap({ navigationRef }) {
 
   // Flush queued notification tap once session is ready
   useEffect(() => {
-    if (!user?._id || !token || loading || !pendingActionRef.current) return;
-    const data = pendingActionRef.current;
-    pendingActionRef.current = null;
-    executeNotificationAction(data);
+    if (!user?._id || !token || loading) return;
+    if (pendingActionRef.current) {
+      const data = pendingActionRef.current;
+      pendingActionRef.current = null;
+      executeNotificationAction(data);
+    }
+    consumePendingMessageNav()
+      .then((nav) => {
+        if (nav?.conversationId) {
+          executeNotificationAction({
+            type: "message",
+            conversationId: nav.conversationId,
+            conversationType: nav.conversationType || "dm",
+            conversationName: nav.title || "Chat",
+          });
+        }
+      })
+      .catch(() => {});
   }, [user?._id, token, loading, executeNotificationAction]);
 
   // First-time permission prompt + registration

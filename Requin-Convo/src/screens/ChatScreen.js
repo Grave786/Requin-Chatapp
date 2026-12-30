@@ -55,6 +55,7 @@ import SelectionBar from "../components/SelectionBar";
 import MessageInfoSheet from "../components/MessageInfoSheet";
 import ReactionPicker from "../components/ReactionPicker";
 import SwipeableMessage from "../components/SwipeableMessage";
+import HighlightableRow from "../components/HighlightableRow";
 import AttachmentSheet from "../components/AttachmentSheet";
 import AttachmentPreview from "../components/AttachmentPreview";
 import MessageBubble from "../components/MessageBubble";
@@ -1470,13 +1471,29 @@ export default function ChatScreen({ route, navigation }) {
     return () => clearTimeout(timer);
   }, [searchOpen, searchQuery, type, cid, searchRetryTick]);
 
+  const highlightTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const flashHighlight = useCallback((targetId) => {
     const tid = toId(targetId);
     if (!tid) return;
+    if (highlightTimerRef.current) {
+      clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
     setHighlightedMessageId(tid);
-    setTimeout(() => {
-      setHighlightedMessageId((curr) => (curr === tid ? "" : curr));
-    }, 2500);
+    highlightTimerRef.current = setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedMessageId((curr) => (curr === tid ? null : curr));
+    }, 1400);
   }, []);
 
   const handleSelectSearchResult = useCallback(
@@ -2181,16 +2198,16 @@ export default function ChatScreen({ route, navigation }) {
                   item?.messageType === "call" || Boolean(item?.call?.kind);
 
                 return (
-                  <View
-                    ref={(el) => {
+                  <HighlightableRow
+                    rowRef={(el) => {
                       if (el) messageRowRefs.current.set(msgId, el);
                       else messageRowRefs.current.delete(msgId);
                     }}
-                    collapsable={false}
-                    style={
-                      isHighlighted
-                        ? { backgroundColor: theme.accentSoft }
-                        : null
+                    isHighlighted={isHighlighted}
+                    highlightColor={
+                      theme.isDark
+                        ? "rgba(0, 168, 132, 0.22)"
+                        : "rgba(0, 168, 132, 0.16)"
                     }
                   >
                     {showDate ? <DateSeparator date={item.date} /> : null}
@@ -2235,19 +2252,21 @@ export default function ChatScreen({ route, navigation }) {
                           navigation.navigate("UserProfile", info)
                         }
                         onPressQuote={(targetId) => {
+                          const tid = toId(targetId);
                           const idx = invertedMessages.findIndex(
-                            (m) => getMsgId(m) === toId(targetId)
+                            (m) => getMsgId(m) === tid
                           );
                           if (idx >= 0) {
                             listRef.current?.scrollToIndex({
                               index: idx,
                               animated: true,
                             });
+                            flashHighlight(tid);
                           }
                         }}
                       />
                     </SwipeableMessage>
-                  </View>
+                  </HighlightableRow>
                 );
               }}
             />

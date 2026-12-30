@@ -3,6 +3,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import Constants from "expo-constants";
 import { registerDeviceApi, unregisterDeviceApi } from "../api/devices";
 import { getNotifications, PUSH_ENABLED } from "../config/features";
+import { getBackgroundCapabilities } from "./backgroundTask";
 
 export { getNotifications, PUSH_ENABLED };
 
@@ -208,6 +209,12 @@ export async function registerDevice({
     const appVersion = String(
       Constants?.expoConfig?.version || Constants?.manifest2?.extra?.expoClient?.version || "1.0.0"
     );
+    const capabilities = getBackgroundCapabilities();
+    if (typeof __DEV__ !== "undefined" && __DEV__) {
+      console.log(
+        `[bgpush] capabilities data=${Boolean(capabilities.dataMessages)} callUi=${Boolean(capabilities.callUi)}`
+      );
+    }
 
     const maxAttempts = Math.max(1, Number(retries) || 1);
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -217,6 +224,7 @@ export async function registerDevice({
           deviceId,
           platform: "android",
           appVersion,
+          capabilities,
         });
         await Promise.all([
           AsyncStorage.setItem(LAST_TOKEN_KEY, fcmToken),
@@ -253,7 +261,14 @@ export async function unregisterDevice() {
 export async function dismissConversationNotifications(conversationId) {
   const Notifications = getNotifications();
   const cid = String(conversationId || "").trim();
-  if (!Notifications || !cid) return;
+  if (!cid) return;
+  try {
+    const { clearConversationNotificationStorage } = require("./messageNotifications");
+    await clearConversationNotificationStorage(cid);
+  } catch {
+    // ignore
+  }
+  if (!Notifications) return;
   try {
     const presented = await Notifications.getPresentedNotificationsAsync();
     for (const item of presented || []) {

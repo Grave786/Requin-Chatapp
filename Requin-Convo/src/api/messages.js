@@ -1,3 +1,4 @@
+import axios from "axios";
 import apiClient from "./client";
 import { toId } from "../utils/format";
 import { getCached, setCached } from "../utils/messageCache";
@@ -192,6 +193,91 @@ export async function sendMessage({
     id: toId(doc._id || doc.id),
     date: doc.createdAt || new Date().toISOString(),
   };
+}
+
+export async function sendTextMessage({
+  baseUrl,
+  token,
+  conversationId,
+  conversationType = "dm",
+  conversationName = "",
+  peerUsername = "",
+  userId = "",
+  username = "",
+  text,
+} = {}) {
+  const cid = toId(conversationId);
+  const cleanText = String(text || "").trim();
+  if (!baseUrl || !token || !cleanText) {
+    throw new Error("Missing message parameters");
+  }
+  const headers = { Authorization: `Bearer ${token}` };
+  const client = axios.create({ baseURL: baseUrl, timeout: 10000, headers });
+
+  if (conversationType === "channel") {
+    const res = await client.post("/api/messages/addMsg-to-channel", {
+      senderId: String(userId || ""),
+      senderName: String(username || ""),
+      channelId: cid,
+      messageContent: cleanText,
+    });
+    const doc = res.data?.data || {};
+    return {
+      id: toId(doc._id || doc.id),
+      date: doc.createdAt || new Date().toISOString(),
+    };
+  }
+
+  if (conversationType === "group") {
+    const res = await client.post("/api/messages/addMsg-to-grp", {
+      senderId: String(userId || ""),
+      chatId: cid,
+      chatName: String(conversationName || ""),
+      senderName: String(username || ""),
+      messageContent: cleanText,
+    });
+    const doc = res.data || {};
+    return {
+      id: toId(doc._id || doc.id),
+      date: doc.createdAt || new Date().toISOString(),
+    };
+  }
+
+  const res = await client.post("/api/messages/addmsg", {
+    from: String(username || ""),
+    to: String(peerUsername || conversationName || ""),
+    message: cleanText,
+  });
+  const doc = res.data?.data || {};
+  return {
+    id: toId(doc._id || doc.id),
+    date: doc.createdAt || new Date().toISOString(),
+  };
+}
+
+export async function markConversationRead({
+  baseUrl,
+  token,
+  conversationId,
+  conversationType = "dm",
+  peerUsername = "",
+} = {}) {
+  const cid = toId(conversationId);
+  if (!baseUrl || !token) return;
+  const headers = { Authorization: `Bearer ${token}` };
+  const client = axios.create({ baseURL: baseUrl, timeout: 10000, headers });
+  const tasks = [];
+  if (conversationType === "dm" && peerUsername) {
+    tasks.push(
+      client.post("/api/messages/mark-read", { peerUsername }).catch(() => {})
+    );
+  }
+  if (cid) {
+    tasks.push(
+      client.put(`/api/notifications/read-conversation/${cid}`).catch(() => {})
+    );
+  }
+  await Promise.all(tasks);
 }
 
 export async function markRead({ type = "dm", conversationId, peerUsername } = {}) {

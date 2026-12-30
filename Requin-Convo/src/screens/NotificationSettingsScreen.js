@@ -39,6 +39,8 @@ import {
   getNotifee,
   triggerTestIncomingCallNotification,
 } from "../calls/callNotifications";
+import { getBackgroundCapabilities } from "../notifications/backgroundTask";
+import { triggerTestMessageNotification } from "../notifications/messageNotifications";
 import { formatMessageTime } from "../utils/format";
 import ScreenHeader from "../components/ScreenHeader";
 
@@ -243,6 +245,31 @@ export default function NotificationSettingsScreen({ navigation }) {
     }
   };
 
+  const handleTestMessageNotif = async () => {
+    try {
+      const ok = await triggerTestMessageNotification();
+      if (!ok) {
+        showAlert({
+          type: "warning",
+          title: "Unavailable",
+          message: "Use the installed Requin Chat build with Notifee enabled.",
+        });
+        return;
+      }
+      showAlert({
+        type: "info",
+        title: "Test message scheduled",
+        message: "Lock or background the app now. Showing in 8 seconds.",
+      });
+    } catch (err) {
+      showAlert({
+        type: "danger",
+        title: "Test failed",
+        message: getFriendlyError(err),
+      });
+    }
+  };
+
   const handleToggle = async (key, nextVal) => {
     const prev = prefs;
     const updated = { ...prefs, [key]: nextVal };
@@ -317,6 +344,9 @@ export default function NotificationSettingsScreen({ navigation }) {
     },
   ];
   const lastTest = serverStatus?.lastTest || null;
+
+  const bgCaps = getBackgroundCapabilities();
+  const bgCallsActive = Boolean(bgCaps.callUi);
 
   return (
     <View style={[styles.container, { backgroundColor: theme.background }]}>
@@ -480,7 +510,7 @@ export default function NotificationSettingsScreen({ navigation }) {
               />
               <View style={styles.rowBody}>
                 <Text style={[styles.rowTitle, { color: theme.text }]}>
-                  Full-screen calls
+                  Allow full-screen calls
                 </Text>
                 <Text style={[styles.rowSub, { color: theme.textSecondary }]}>
                   {fullScreenStatus === 1
@@ -496,6 +526,18 @@ export default function NotificationSettingsScreen({ navigation }) {
                 color={theme.textSecondary}
               />
             </Pressable>
+
+            <Text
+              style={[
+                styles.bgNote,
+                {
+                  color: bgCallsActive ? theme.success : theme.textSecondary,
+                  marginTop: 8,
+                },
+              ]}
+            >
+              {`Background calls: ${bgCallsActive ? "active" : "inactive"}`}
+            </Text>
 
             <View style={styles.diagActions}>
               <Pressable
@@ -528,6 +570,30 @@ export default function NotificationSettingsScreen({ navigation }) {
                 <Text style={styles.diagBtnText}>Test incoming call</Text>
               </Pressable>
             </View>
+
+            <View style={styles.diagActions}>
+              <Pressable
+                onPress={handleTestMessageNotif}
+                disabled={!getNotifee()}
+                style={[
+                  styles.diagBtn,
+                  {
+                    backgroundColor: theme.surfaceAlt,
+                    borderColor: theme.border,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    opacity: getNotifee() ? 1 : 0.55,
+                  },
+                ]}
+              >
+                <Text style={[styles.diagBtnTextAlt, { color: theme.text }]}>
+                  Test message notification
+                </Text>
+              </Pressable>
+            </View>
+
+            <Text style={[styles.bgNote, { color: theme.textSecondary }]}>
+              Reply and Mark as read need the latest app build
+            </Text>
 
             <Text style={[styles.bgNote, { color: theme.textSecondary }]}>
               Some phones (Xiaomi, Oppo, Vivo) also need Autostart and Lock screen permission in their own settings.
