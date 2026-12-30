@@ -8,20 +8,22 @@
       }
     },
     "preview": {
+      "developmentClient": false,
       "distribution": "internal",
       "android": {
         "buildType": "apk"
       },
       "env": {
-        "EXPO_PUBLIC_API_URL": "https://requin-chatapp-h795.onrender.com"
+        "EXPO_PUBLIC_API_URL": "https://requin-chatapp.onrender.com"
       }
     },
     "production": {
+      "developmentClient": false,
       "android": {
         "buildType": "app-bundle"
       },
       "env": {
-        "EXPO_PUBLIC_API_URL": "https://requin-chatapp-h795.onrender.com"
+        "EXPO_PUBLIC_API_URL": "https://requin-chatapp.onrender.com"
       }
     }
   }

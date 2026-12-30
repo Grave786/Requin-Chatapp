@@ -40,7 +40,6 @@ export async function setupNotificationChannels() {
     await Notifications.setNotificationChannelAsync("messages_v2", {
       name: "Messages",
       importance: Notifications.AndroidImportance.HIGH,
-      sound: "default",
       enableVibrate: true,
       vibrationPattern: [0, 250, 250, 250],
       enableLights: true,
@@ -52,7 +51,6 @@ export async function setupNotificationChannels() {
     await Notifications.setNotificationChannelAsync("calls_v2", {
       name: "Calls",
       importance: Notifications.AndroidImportance.MAX,
-      sound: "default",
       enableVibrate: true,
       vibrationPattern: [0, 800, 400, 800, 400, 800],
       enableLights: true,
@@ -77,7 +75,7 @@ export async function scheduleLocalTestNotification() {
     content: {
       title: "Requin Chat",
       body: "Local test notification",
-      sound: "default",
+      sound: true,
       data: { type: "test" },
     },
     trigger: {

@@ -1,14 +1,20 @@
 import { NativeModules } from "react-native";
-import Constants from "expo-constants";
+
+let isStoreClient = false;
+try {
+  const Constants = require("expo-constants")?.default || require("expo-constants");
+  isStoreClient = Constants?.executionEnvironment === "storeClient";
+} catch {
+  isStoreClient = false;
+}
 
 export const PUSH_ENABLED =
-  Constants?.executionEnvironment !== "storeClient" &&
-  process.env.EXPO_PUBLIC_PUSH_ENABLED !== "0";
+  !isStoreClient && process.env.EXPO_PUBLIC_PUSH_ENABLED !== "0";
 
 // Set to true only after the message notification handler (Notifee MESSAGING style with Reply / Mark as read) is implemented and tested.
 export const MESSAGE_DATA_ENABLED = true;
 
-if (__DEV__) {
+if (typeof __DEV__ !== "undefined" && __DEV__) {
   console.log(PUSH_ENABLED ? "[push] enabled" : "[push] disabled (Expo Go)");
 }
 

@@ -17,6 +17,7 @@ import CallBanner from "./src/components/CallBanner";
 import InAppBanner from "./src/components/InAppBanner";
 import NotificationBootstrap from "./src/notifications/NotificationBootstrap";
 import RootNavigator from "./src/navigation/RootNavigator";
+import BootErrorScreen from "./src/components/BootErrorScreen";
 
 let GestureHandlerRootView = null;
 try {
@@ -24,6 +25,27 @@ try {
     require("react-native-gesture-handler")?.GestureHandlerRootView || null;
 } catch {
   GestureHandlerRootView = null;
+}
+
+class AppErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null };
+  }
+
+  static getDerivedStateFromError(error) {
+    return { error };
+  }
+
+  render() {
+    if (this.state.error) {
+      if (typeof __DEV__ !== "undefined" && __DEV__) {
+        throw this.state.error;
+      }
+      return <BootErrorScreen error={this.state.error} />;
+    }
+    return this.props.children;
+  }
 }
 
 export const navigationRef = createNavigationContainerRef();
@@ -83,17 +105,19 @@ function AppShell() {
 
 export default function App() {
   const tree = (
-    <SafeAreaProvider>
-      <ThemeProvider>
-        <AlertProvider>
-          <AuthProvider>
-            <CallProvider navigationRef={navigationRef}>
-              <AppShell />
-            </CallProvider>
-          </AuthProvider>
-        </AlertProvider>
-      </ThemeProvider>
-    </SafeAreaProvider>
+    <AppErrorBoundary>
+      <SafeAreaProvider>
+        <ThemeProvider>
+          <AlertProvider>
+            <AuthProvider>
+              <CallProvider navigationRef={navigationRef}>
+                <AppShell />
+              </CallProvider>
+            </AuthProvider>
+          </AlertProvider>
+        </ThemeProvider>
+      </SafeAreaProvider>
+    </AppErrorBoundary>
   );
 
   if (GestureHandlerRootView) {
