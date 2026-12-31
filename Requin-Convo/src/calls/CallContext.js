@@ -242,14 +242,6 @@ function mapCallError(stage, err) {
     };
   }
   if (stage === "peer") {
-    if (msg === "unavailable-id") {
-      return {
-        title: "Account active elsewhere",
-        message:
-          "Your account is already connected to calls on another device or web tab. Close the other session to place a call.",
-        canRetry: false,
-      };
-    }
     return {
       title: "Calling service unavailable",
       message: "Could not connect to the calling service, tap to retry",
@@ -809,11 +801,7 @@ export function CallProvider({ navigationRef, children }) {
     const sub = AppState.addEventListener("change", (nextState) => {
       if (nextState !== "active") return;
       prefetchIceServers();
-      if (
-        isWebRTCAvailable &&
-        getPeerStatus() !== "open" &&
-        getPeerStatus() !== "id-taken"
-      ) {
+      if (isWebRTCAvailable && getPeerStatus() !== "open") {
         createPeer(uid);
       }
     });
@@ -990,7 +978,7 @@ export function CallProvider({ navigationRef, children }) {
       });
       if (isWebRTCAvailable && uid) {
         prefetchIceServers().catch(() => {});
-        if (getPeerStatus() !== "open" && getPeerStatus() !== "id-taken") {
+        if (getPeerStatus() !== "open") {
           createPeer(uid).catch(() => {});
         }
       }
@@ -1113,6 +1101,9 @@ export function CallProvider({ navigationRef, children }) {
         String(cur.peerUser.name || "") !== fromVal
       ) {
         return;
+      }
+      if (typeof __DEV__ !== "undefined" && __DEV__) {
+        console.log("[call] handled-elsewhere");
       }
       cancelIncomingCallNotification(cur.peerUser?.id || "").catch(() => {});
       cleanupCall();

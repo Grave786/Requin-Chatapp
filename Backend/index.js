@@ -2060,8 +2060,17 @@ io.on("connection", (socket) => {
       };
       call.participants.set(uid, participant);
     } else {
+      for (const oldSid of participant.socketIds || []) {
+        if (oldSid && oldSid !== socket.id) {
+          io.to(oldSid).emit("group-call:ended", {
+            chatId,
+            callId: call.callId,
+            reason: "joined-elsewhere",
+          });
+        }
+      }
       participant.peerId = validPeerId;
-      participant.socketIds.add(socket.id);
+      participant.socketIds = new Set([socket.id]);
     }
 
     if (!call.firstConnectedAt && call.participants.size >= 2) {

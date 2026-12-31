@@ -1,24 +1,64 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import Peer from "peerjs";
 import { getPeerConfig } from "../config/env";
 import { fetchIceServers } from "../api/calls";
 
+const PEER_DEVICE_KEY_STORAGE = "requin:peer:deviceKey";
+
 let peerInstance = null;
 let currentPeerUid = "";
 let currentDeviceKey = "";
-let peerStatus = "idle"; // "idle" | "connecting" | "open" | "disconnected" | "id-taken" | "error"
+let peerStatus = "idle"; // "idle" | "connecting" | "open" | "disconnected" | "error"
 let shouldReconnect = false;
 let reconnectAttempt = 0;
 let reconnectTimer = null;
+let unavailableRetryTimer = null;
 let createEpoch = 0;
+
+function randomDeviceSuffix() {
+  const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+  let key = "";
+  for (let i = 0; i < 8; i += 1) {
+    key += chars.charAt(Math.floor(Math.random() * chars.length));
+  }
+  return key;
+}
 
 function getDeviceKey() {
   if (!currentDeviceKey) {
-    const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
-    let key = "";
-    for (let i = 0; i < 8; i += 1) {
-      key += chars.charAt(Math.floor(Math.random() * chars.length));
+    currentDeviceKey = randomDeviceSuffix();
+  }
+  return currentDeviceKey;
+}
+
+async function ensurePersistedDeviceKey() {
+  if (currentDeviceKey && /^[a-z0-9]{8}$/.test(currentDeviceKey)) {
+    return currentDeviceKey;
+  }
+  try {
+    const stored = await AsyncStorage.getItem(PEER_DEVICE_KEY_STORAGE);
+    if (stored && /^[a-z0-9]{8}$/.test(stored)) {
+      currentDeviceKey = stored;
+      return currentDeviceKey;
     }
-    currentDeviceKey = key;
+  } catch {
+    // ignore
+  }
+  currentDeviceKey = randomDeviceSuffix();
+  try {
+    await AsyncStorage.setItem(PEER_DEVICE_KEY_STORAGE, currentDeviceKey);
+  } catch {
+    // ignore
+  }
+  return currentDeviceKey;
+}
+
+async function regenerateDeviceKey() {
+  currentDeviceKey = randomDeviceSuffix();
+  try {
+    await AsyncStorage.setItem(PEER_DEVICE_KEY_STORAGE, currentDeviceKey);
+  } catch {
+    // ignore
   }
   return currentDeviceKey;
 }
@@ -64,6 +104,10 @@ export function destroyPeer() {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+  if (unavailableRetryTimer) {
+    clearTimeout(unavailableRetryTimer);
+    unavailableRetryTimer = null;
+  }
   resolveOpenWaiters(false, new Error("Peer destroyed"));
   if (peerInstance) {
     try {
@@ -79,9 +123,6 @@ export function destroyPeer() {
 export function ensurePeerOpen(timeoutMs = 8000) {
   if (peerInstance && peerStatus === "open" && !peerInstance.destroyed) {
     return Promise.resolve(peerInstance);
-  }
-  if (peerStatus === "id-taken") {
-    return Promise.reject(new Error("unavailable-id"));
   }
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -114,11 +155,6 @@ export async function ensureCallReady(userId, timeoutMs = 12000) {
     fetchIceServers().catch(() => {});
     return peerInstance;
   }
-  if (peerStatus === "id-taken") {
-    const err = new Error("unavailable-id");
-    err.callStage = "peer";
-    throw err;
-  }
 
   const startedAt = Date.now();
   try {
@@ -141,10 +177,6 @@ export async function ensureCallReady(userId, timeoutMs = 12000) {
   try {
     return await ensurePeerOpen(remaining);
   } catch (firstErr) {
-    if (firstErr?.message === "unavailable-id") {
-      firstErr.callStage = "peer";
-      throw firstErr;
-    }
     const left = timeoutMs - (Date.now() - startedAt);
     if (left > 2500) {
       await createPeer(uid);
@@ -155,7 +187,7 @@ export async function ensureCallReady(userId, timeoutMs = 12000) {
   }
 }
 
-export async function createPeer(userId, { onStatusChange } = {}) {
+export async function createPeer(userId, { onStatusChange, unavailableRetry = 0 } = {}) {
   const uid = String(userId || "").trim();
   if (!uid) return null;
 
@@ -174,7 +206,10 @@ export async function createPeer(userId, { onStatusChange } = {}) {
   shouldReconnect = true;
   peerStatus = "connecting";
 
-  const iceServers = await fetchIceServers();
+  const [, iceServers] = await Promise.all([
+    ensurePersistedDeviceKey(),
+    fetchIceServers(),
+  ]);
   if (epoch !== createEpoch || !shouldReconnect) {
     return null;
   }
@@ -198,13 +233,11 @@ export async function createPeer(userId, { onStatusChange } = {}) {
 
   const scheduleReconnect = () => {
     if (!shouldReconnect || epoch !== createEpoch || reconnectTimer) return;
-    if (peerStatus === "id-taken") return;
     const delay = Math.min(1000 * Math.pow(2, reconnectAttempt), 15000);
     reconnectAttempt += 1;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       if (!shouldReconnect || epoch !== createEpoch || !peerInstance) return;
-      if (peerStatus === "id-taken") return;
       try {
         if (!peerInstance.destroyed) {
           peerInstance.reconnect();
@@ -223,6 +256,9 @@ export async function createPeer(userId, { onStatusChange } = {}) {
       reconnectTimer = null;
     }
     peerStatus = "open";
+    if (typeof __DEV__ !== "undefined" && __DEV__) {
+      console.log("[call] peer id ready");
+    }
     onStatusChange?.("open");
     resolveOpenWaiters(true);
   });
@@ -240,24 +276,39 @@ export async function createPeer(userId, { onStatusChange } = {}) {
 
   peer.on("disconnected", () => {
     if (epoch !== createEpoch) return;
-    if (peerStatus !== "id-taken") {
-      peerStatus = "disconnected";
-      onStatusChange?.("disconnected");
-      scheduleReconnect();
-    }
+    peerStatus = "disconnected";
+    onStatusChange?.("disconnected");
+    scheduleReconnect();
   });
 
   peer.on("error", (err) => {
     if (epoch !== createEpoch) return;
     const errType = String(err?.type || "unknown");
     if (errType === "unavailable-id") {
-      shouldReconnect = false;
-      if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
+      if (unavailableRetry < 3) {
+        const nextRetry = unavailableRetry + 1;
+        if (typeof __DEV__ !== "undefined" && __DEV__) {
+          console.log(`[call] unavailable-id retry=${nextRetry}`);
+        }
+        regenerateDeviceKey()
+          .then(() => {
+            if (epoch !== createEpoch) return;
+            try {
+              peer.destroy();
+            } catch {
+              // ignore
+            }
+            unavailableRetryTimer = setTimeout(() => {
+              unavailableRetryTimer = null;
+              if (epoch !== createEpoch) return;
+              createPeer(uid, { onStatusChange, unavailableRetry: nextRetry });
+            }, 500);
+          })
+          .catch(() => {});
+        return;
       }
-      peerStatus = "id-taken";
-      onStatusChange?.("id-taken", errType);
+      peerStatus = "error";
+      onStatusChange?.("error", errType);
       resolveOpenWaiters(false, err);
       return;
     }

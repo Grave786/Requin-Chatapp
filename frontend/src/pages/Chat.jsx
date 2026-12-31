@@ -76,6 +76,15 @@ import {
 const CALL_RING_TIMEOUT_MS = 40000;
 
 let fallbackDeviceKey = "";
+function resetTabDeviceKey() {
+  fallbackDeviceKey = "";
+  try {
+    sessionStorage.removeItem("rq:peer:deviceKey");
+  } catch {
+    // ignore
+  }
+}
+
 function getTabDeviceKey() {
   try {
     const existing = sessionStorage.getItem("rq:peer:deviceKey");
@@ -1288,6 +1297,7 @@ export default function Chat() {
     if (!userDetails?._id) return;
     let cancelled = false;
     let reconnectAttempt = 0;
+    let unavailableRetry = 0;
     let reconnectTimer = null;
 
     let defaultPeerHost = "";
@@ -1330,6 +1340,10 @@ export default function Chat() {
 
       peer.on("open", () => {
         reconnectAttempt = 0;
+        unavailableRetry = 0;
+        if (process.env.NODE_ENV !== "production") {
+          console.log("[call] peer id ready");
+        }
       });
 
       peer.on("call", (incomingCall) => {
@@ -1434,7 +1448,21 @@ export default function Chat() {
       };
 
       peer.on("disconnected", scheduleReconnect);
-      peer.on("error", () => {
+      peer.on("error", (err) => {
+        if (err?.type === "unavailable-id" && unavailableRetry < 3) {
+          unavailableRetry += 1;
+          if (process.env.NODE_ENV !== "production") {
+            console.log(`[call] peer unavailable-id retry=${unavailableRetry}`);
+          }
+          resetTabDeviceKey();
+          try {
+            peer.destroy();
+          } catch {
+            // ignore
+          }
+          createPeer();
+          return;
+        }
         if (peer.destroyed) scheduleReconnect();
       });
     };
