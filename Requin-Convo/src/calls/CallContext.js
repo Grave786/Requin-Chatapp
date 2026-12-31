@@ -2028,6 +2028,35 @@ export function CallProvider({ navigationRef, children }) {
     callState.state !== "incoming" &&
     callState.isMinimized;
 
+  const wasLockScreenEnabledRef = useRef(false);
+
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
+    const isActiveCall =
+      callState.state === "incoming" ||
+      callState.state === "outgoing" ||
+      callState.state === "ringing" ||
+      callState.state === "connecting" ||
+      callState.state === "connected";
+
+    if (isActiveCall) {
+      wasLockScreenEnabledRef.current = true;
+      NativeModules?.CallLockScreen?.setShowWhenLocked?.(true);
+    } else if (wasLockScreenEnabledRef.current) {
+      wasLockScreenEnabledRef.current = false;
+      NativeModules?.CallLockScreen?.setShowWhenLocked?.(false);
+    }
+  }, [callState.state]);
+
+  useEffect(() => {
+    return () => {
+      if (Platform.OS === "android" && wasLockScreenEnabledRef.current) {
+        wasLockScreenEnabledRef.current = false;
+        NativeModules?.CallLockScreen?.setShowWhenLocked?.(false);
+      }
+    };
+  }, []);
+
   const isCallBusy = callState.state !== "idle";
 
   return (

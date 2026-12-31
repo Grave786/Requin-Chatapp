@@ -255,6 +255,40 @@ export async function sendTextMessage({
   };
 }
 
+export async function markMessagesDeliveredHeadless({
+  baseUrl,
+  token,
+  messageIds,
+  fromUsername = "",
+} = {}) {
+  if (!baseUrl || !token) return;
+  const headers = { Authorization: `Bearer ${token}` };
+  const body = {};
+  if (Array.isArray(messageIds) && messageIds.length > 0) {
+    body.messageIds = messageIds.map(String);
+  }
+  if (fromUsername) {
+    body.fromUsername = String(fromUsername);
+  }
+  await axios
+    .post(`${baseUrl}/api/messages/mark-delivered`, body, {
+      headers,
+      timeout: 8000,
+    })
+    .catch(() => {});
+}
+
+export async function markDelivered({ messageIds, fromUsername = "" } = {}) {
+  const body = {};
+  if (Array.isArray(messageIds) && messageIds.length > 0) {
+    body.messageIds = messageIds.map(String);
+  }
+  if (fromUsername) {
+    body.fromUsername = String(fromUsername);
+  }
+  await apiClient.post("/api/messages/mark-delivered", body).catch(() => {});
+}
+
 export async function markConversationRead({
   baseUrl,
   token,
@@ -269,7 +303,9 @@ export async function markConversationRead({
   const tasks = [];
   if (conversationType === "dm" && peerUsername) {
     tasks.push(
-      client.post("/api/messages/mark-read", { peerUsername }).catch(() => {})
+      client
+        .post("/api/messages/mark-read", { fromUsername: peerUsername })
+        .catch(() => {})
     );
   }
   if (cid) {
@@ -285,7 +321,9 @@ export async function markRead({ type = "dm", conversationId, peerUsername } = {
   const tasks = [];
   if (type === "dm" && peerUsername) {
     tasks.push(
-      apiClient.post("/api/messages/mark-read", { peerUsername }).catch(() => {})
+      apiClient
+        .post("/api/messages/mark-read", { fromUsername: peerUsername })
+        .catch(() => {})
     );
   }
   if (cid) {

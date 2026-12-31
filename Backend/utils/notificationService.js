@@ -558,7 +558,7 @@ async function sendFcmMessageNotifications({
     const androidNotifCfg = {
       priority: "high",
       notification: {
-        channelId: "messages_v2",
+        channelId: "messages_v3",
         sound: "default",
         tag: String(conversationId),
       },
@@ -931,7 +931,7 @@ async function sendFcmMissedCall({
       android: {
         priority: "high",
         notification: {
-          channelId: "messages_v2",
+          channelId: "messages_v3",
           sound: "default",
           ...(conversationId ? { tag: String(conversationId) } : {}),
         },

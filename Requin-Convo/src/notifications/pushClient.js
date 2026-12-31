@@ -4,6 +4,7 @@ import Constants from "expo-constants";
 import { registerDeviceApi, unregisterDeviceApi } from "../api/devices";
 import { getNotifications, PUSH_ENABLED } from "../config/features";
 import { getBackgroundCapabilities } from "./backgroundTask";
+import { ensureMessageChannel, MESSAGE_CHANNEL_ID } from "./messageNotifications";
 
 export { getNotifications, PUSH_ENABLED };
 
@@ -45,16 +46,7 @@ export async function setupNotificationChannels() {
   const Notifications = getNotifications();
   if (!Notifications) return;
   try {
-    await Notifications.setNotificationChannelAsync("messages_v2", {
-      name: "Messages",
-      importance: Notifications.AndroidImportance.HIGH,
-      enableVibrate: true,
-      vibrationPattern: [0, 250, 250, 250],
-      enableLights: true,
-      lightColor: "#00A884",
-      lockscreenVisibility: Notifications.AndroidNotificationVisibility.PRIVATE,
-      bypassDnd: false,
-    });
+    await ensureMessageChannel();
 
     await Notifications.setNotificationChannelAsync("calls_v2", {
       name: "Calls",
@@ -68,8 +60,8 @@ export async function setupNotificationChannels() {
     });
     channelsReady = true;
     logPushDev("channels ready");
-  } catch {
-    // non-fatal; allow retry
+  } catch (err) {
+    console.warn("[push] setupNotificationChannels failed:", err?.name, err?.message);
   }
 }
 
@@ -89,7 +81,7 @@ export async function scheduleLocalTestNotification() {
     trigger: {
       type: triggerType,
       seconds: 3,
-      channelId: "messages_v2",
+      channelId: MESSAGE_CHANNEL_ID,
     },
   });
   return true;

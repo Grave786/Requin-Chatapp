@@ -912,6 +912,34 @@ export function GroupCallProvider({
     });
   }, []);
 
+  const wasLockScreenEnabledRef = useRef(false);
+
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
+    const isActiveGroupCall =
+      groupCall.status === "incoming" ||
+      groupCall.status === "outgoing" ||
+      groupCall.status === "connecting" ||
+      groupCall.status === "connected";
+
+    if (isActiveGroupCall) {
+      wasLockScreenEnabledRef.current = true;
+      NativeModules?.CallLockScreen?.setShowWhenLocked?.(true);
+    } else if (wasLockScreenEnabledRef.current) {
+      wasLockScreenEnabledRef.current = false;
+      NativeModules?.CallLockScreen?.setShowWhenLocked?.(false);
+    }
+  }, [groupCall.status]);
+
+  useEffect(() => {
+    return () => {
+      if (Platform.OS === "android" && wasLockScreenEnabledRef.current) {
+        wasLockScreenEnabledRef.current = false;
+        NativeModules?.CallLockScreen?.setShowWhenLocked?.(false);
+      }
+    };
+  }, []);
+
   const groupBannerVisible =
     groupCall.status === "connected" && groupCall.isMinimized;
 

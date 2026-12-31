@@ -36,7 +36,8 @@ export function getNotifee() {
     const mod = require("@notifee/react-native");
     cachedNotifee = mod?.default ? mod : null;
     return cachedNotifee;
-  } catch {
+  } catch (err) {
+    console.warn("[push] notifee require failed:", err?.name, err?.message);
     cachedNotifee = null;
     return null;
   }
@@ -66,7 +67,8 @@ export async function ensureIncomingCallChannel() {
     });
     channelCreated = true;
     return true;
-  } catch {
+  } catch (err) {
+    console.warn("[push] call channel failed:", err?.name, err?.message);
     return false;
   }
 }

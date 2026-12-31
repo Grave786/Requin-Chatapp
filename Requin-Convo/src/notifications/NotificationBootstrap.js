@@ -4,6 +4,7 @@ import { useAuth } from "../auth/AuthContext";
 import { useTheme } from "../theme/theme";
 import { useAlert } from "../components/AppAlert";
 import { useCall } from "../calls/CallContext";
+import { markDelivered } from "../api/messages";
 import {
   emitAppState,
   reRegisterSocketUser,
@@ -432,6 +433,7 @@ export default function NotificationBootstrap({ navigationRef }) {
     if (AppState.currentState === "active") {
       emitAppState(true);
       startHeartbeat();
+      markDelivered().catch(() => {});
     }
 
     const appSub = AppState.addEventListener("change", (nextState) => {
@@ -439,6 +441,7 @@ export default function NotificationBootstrap({ navigationRef }) {
       if (isFg) {
         emitAppState(true);
         startHeartbeat();
+        markDelivered().catch(() => {});
         if (PUSH_ENABLED) {
           registerDevice({ userId: uid, trigger: "foreground" });
           getActiveCallNotification()

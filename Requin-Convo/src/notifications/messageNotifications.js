@@ -5,9 +5,13 @@ import { API_URL } from "../config/env";
 import { PUSH_ENABLED } from "../config/features";
 import { getNotifee } from "../calls/callNotifications";
 import { getStoredUserProfile, getToken } from "../storage/secureStore";
-import { markConversationRead, sendTextMessage } from "../api/messages";
+import {
+  markConversationRead,
+  markMessagesDeliveredHeadless,
+  sendTextMessage,
+} from "../api/messages";
 
-export const MESSAGE_CHANNEL_ID = "messages_v2";
+export const MESSAGE_CHANNEL_ID = "messages_v3";
 const MSG_STORAGE_PREFIX = "rq:notif:";
 const PENDING_NAV_KEY = "rq:notif:pendingNav";
 const SUMMARY_NOTIF_ID = "conv-summary";
@@ -56,10 +60,13 @@ function formatFallbackTypeText(messageType) {
   return "New message";
 }
 
-async function ensureMessageChannel() {
+export async function ensureMessageChannel() {
   if (msgChannelReady) return true;
   const mod = getNotifee();
-  if (!mod) return false;
+  if (!mod) {
+    console.warn("[push] message channel skipped: Notifee unavailable");
+    return false;
+  }
   const { AndroidImportance, AndroidVisibility } = mod;
   try {
     await mod.default.createChannel({
@@ -74,7 +81,8 @@ async function ensureMessageChannel() {
     });
     msgChannelReady = true;
     return true;
-  } catch {
+  } catch (err) {
+    console.warn("[push] message channel failed:", err?.name, err?.message);
     return false;
   }
 }
@@ -142,7 +150,10 @@ async function displayConversationNotification({
   lines = [],
 }) {
   const mod = getNotifee();
-  if (!mod || !conversationId || !lines.length) return false;
+  if (!mod || !conversationId || !lines.length) {
+    console.warn("[push] displayConversationNotification skipped: missing mod/id/lines");
+    return false;
+  }
   const okChannel = await ensureMessageChannel();
   if (!okChannel) return false;
 
@@ -210,31 +221,65 @@ async function displayConversationNotification({
     await refreshSummaryNotification();
     logMsgNotif("shown");
     return true;
-  } catch {
+  } catch (err) {
+    console.warn(
+      "[push] displayConversationNotification failed:",
+      err?.name,
+      err?.message
+    );
     return false;
   }
 }
 
 export async function showMessageNotification(data = {}) {
-  if (!PUSH_ENABLED || Platform.OS !== "android") return false;
-  if (AppState.currentState === "active") return false;
+  if (!PUSH_ENABLED || Platform.OS !== "android") {
+    console.warn("[push] showMessageNotification skipped: push disabled or non-android");
+    return false;
+  }
+  if (!data?._fromBackgroundTask && AppState.currentState === "active") {
+    console.warn("[push] showMessageNotification skipped: AppState active");
+    return false;
+  }
 
   const conversationId = String(data?.conversationId || "").trim();
-  if (!conversationId) return false;
+  if (!conversationId) {
+    console.warn("[push] showMessageNotification skipped: missing conversationId");
+    return false;
+  }
 
   const messageId = String(data?.messageId || "").trim();
+  const conversationType = String(data?.conversationType || "dm").trim();
+  const senderName = String(data?.senderName || data?.conversationName || "Someone").trim();
+
+  if (conversationType === "dm" && messageId && API_URL) {
+    getToken()
+      .then((token) => {
+        if (!token) return;
+        return markMessagesDeliveredHeadless({
+          baseUrl: API_URL,
+          token,
+          messageIds: [messageId],
+          fromUsername: data?.senderName || "",
+        });
+      })
+      .catch((err) => {
+        console.warn("[push] mark-delivered failed:", err?.name, err?.message);
+      });
+  }
+
   if (messageId && rememberMessageId(messageId)) {
+    console.warn("[push] showMessageNotification skipped: duplicate in memory");
     return false;
   }
 
   const existing = await loadStoredLines(conversationId);
   if (messageId && existing.some((l) => String(l?.messageId || "") === messageId)) {
+    console.warn("[push] showMessageNotification skipped: duplicate in storage");
     return false;
   }
 
   const rawText = String(data?.text || "").trim();
   const displayLine = rawText || formatFallbackTypeText(data?.messageType);
-  const senderName = String(data?.senderName || data?.conversationName || "Someone").trim();
   const ts = Number(data?.ts || Date.now()) || Date.now();
 
   const nextLines = [
@@ -246,7 +291,7 @@ export async function showMessageNotification(data = {}) {
 
   return displayConversationNotification({
     conversationId,
-    conversationType: String(data?.conversationType || "dm"),
+    conversationType,
     conversationName: String(data?.conversationName || ""),
     senderName,
     lines: nextLines,
@@ -615,8 +660,12 @@ export async function handleMessageNotificationEvent({ type, detail }) {
       }
       await clearConversationNotificationStorage(conversationId);
     }
-  } catch {
-    // never throw out of event handler
+  } catch (err) {
+    console.warn(
+      "[push] handleMessageNotificationEvent failed:",
+      err?.name,
+      err?.message
+    );
   }
 }
 

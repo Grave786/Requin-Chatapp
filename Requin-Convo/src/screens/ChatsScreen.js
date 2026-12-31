@@ -413,13 +413,20 @@ export default function ChatsScreen({ navigation }) {
       });
     };
 
-    const onDmMsg = (p) =>
-      bumpConversation({
+    const onDmMsg = (p) => {
+      if (p?.id && p?.sender && sock?.connected) {
+        sock.emit("dm:ack-delivered", {
+          messageId: p.id,
+          fromUsername: p.sender,
+        });
+      }
+      return bumpConversation({
         type: "dm",
         senderName: p?.sender,
         preview: formatMessagePreview(p?.message, p?.messageDetails),
         date: p?.date,
       });
+    };
 
     const onGroupMsg = (p) =>
       bumpConversation({

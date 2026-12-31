@@ -1,6 +1,7 @@
 import { AppState } from "react-native";
 import { io } from "socket.io-client";
 import { API_URL } from "../config/env";
+import { markDelivered } from "../api/messages";
 import { getDeviceId } from "../notifications/pushClient";
 
 let activeSocket = null;
@@ -86,6 +87,7 @@ export function createSocket(token, username = "") {
   });
 
   sock.on("connect", () => {
+    markDelivered().catch(() => {});
     if (pendingAddUserTimer) {
       clearTimeout(pendingAddUserTimer);
       pendingAddUserTimer = null;

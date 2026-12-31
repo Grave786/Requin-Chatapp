@@ -57,7 +57,10 @@ export function parseTaskDataPayload(rawData) {
 
 // Separate message data-push handler hook
 export async function handleMessageData(data) {
-  await showMessageNotification(data);
+  return showMessageNotification({
+    ...(data && typeof data === "object" ? data : {}),
+    _fromBackgroundTask: true,
+  });
 }
 
 export function registerBackgroundNotificationTask() {
@@ -68,16 +71,26 @@ export function registerBackgroundNotificationTask() {
     const TaskManager = require("expo-task-manager");
     const Notifications = getNotifications();
     if (!TaskManager?.defineTask || !Notifications?.registerTaskAsync) {
+      console.warn("[push] bg task skipped: TaskManager or Notifications unavailable");
       return;
     }
 
     if (!TaskManager.isTaskDefined?.(CALL_PUSH_TASK)) {
       TaskManager.defineTask(CALL_PUSH_TASK, async ({ data, error }) => {
         try {
-          if (error || !data) return;
+          if (error || !data) {
+            console.warn(
+              "[push] bg task skipped:",
+              error?.message || "empty data"
+            );
+            return;
+          }
           const payload = parseTaskDataPayload(data);
           const msgType = String(payload?.type || "").trim();
-          if (!msgType) return;
+          if (!msgType) {
+            console.warn("[push] bg task skipped: missing payload type");
+            return;
+          }
           logBgPush(`data type=${msgType}`);
 
           if (msgType === "call") {
@@ -85,10 +98,13 @@ export function registerBackgroundNotificationTask() {
           } else if (msgType === "call-cancelled" || msgType === "call_cancel") {
             await cancelIncomingCallNotification(payload?.callerId || "");
           } else if (msgType === "message") {
-            await handleMessageData(payload);
+            const shown = await handleMessageData(payload);
+            if (!shown) {
+              console.warn("[push] bg task message notification not shown");
+            }
           }
-        } catch {
-          // never throw out of background task
+        } catch (err) {
+          console.warn("[push] bg task failed:", err?.name, err?.message);
         }
       });
     }
@@ -98,10 +114,12 @@ export function registerBackgroundNotificationTask() {
         taskRegistered = true;
         logBgPush("task registered");
       })
-      .catch(() => {
+      .catch((err) => {
+        console.warn("[push] registerTaskAsync failed:", err?.name, err?.message);
         taskRegistered = false;
       });
-  } catch {
+  } catch (err) {
+    console.warn("[push] taskManager init failed:", err?.name, err?.message);
     taskRegistered = false;
   }
 }
