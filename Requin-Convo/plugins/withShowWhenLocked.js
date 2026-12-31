@@ -13,8 +13,12 @@ const PACKAGE_NAME = "CallLockScreenPackage";
 function buildModuleKt(pkg) {
   return `package ${pkg}
 
+import android.app.KeyguardManager
+import android.content.Context
 import android.os.Build
+import android.os.PowerManager
 import android.view.WindowManager
+import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
@@ -23,6 +27,16 @@ class ${MODULE_NAME}(reactContext: ReactApplicationContext) :
   ReactContextBaseJavaModule(reactContext) {
 
   override fun getName(): String = "CallLockScreen"
+
+  @ReactMethod
+  fun isDeviceLocked(promise: Promise) {
+    try {
+      val km = reactApplicationContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+      promise.resolve(km?.isKeyguardLocked == true)
+    } catch (_: Exception) {
+      promise.resolve(false)
+    }
+  }
 
   @ReactMethod
   fun setShowWhenLocked(enabled: Boolean) {
@@ -44,6 +58,31 @@ class ${MODULE_NAME}(reactContext: ReactApplicationContext) :
             WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
               WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
           )
+        }
+      }
+
+      if (enabled) {
+        try {
+          val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+          @Suppress("DEPRECATION")
+          val wl = pm?.newWakeLock(
+            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+              PowerManager.ACQUIRE_CAUSES_WAKEUP or
+              PowerManager.ON_AFTER_RELEASE,
+            "requin:CallWakeLock"
+          )
+          wl?.acquire(5000L)
+        } catch (_: Exception) {
+          // ignore wake lock errors
+        }
+      } else {
+        try {
+          val km = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+          if (km?.isKeyguardLocked == true) {
+            activity.moveTaskToBack(true)
+          }
+        } catch (_: Exception) {
+          // ignore
         }
       }
     }
@@ -75,8 +114,11 @@ function injectMainActivityLockHelper(contents) {
 
   let next = contents;
   const requiredImports = [
+    "import android.content.Context",
     "import android.content.Intent",
     "import android.os.Build",
+    "import android.os.Bundle",
+    "import android.os.PowerManager",
     "import android.view.WindowManager",
   ];
   const missingImports = requiredImports.filter(
@@ -90,13 +132,27 @@ function injectMainActivityLockHelper(contents) {
   }
 
   const helper = `
+  private fun bundleHasCallType(bundle: Bundle?): Boolean {
+    if (bundle == null) return false
+    if (bundle.getString("type") == "call") return true
+    if (bundle.containsKey("callId") || bundle.containsKey("callMessageId")) return true
+    val nestedData = bundle.getBundle("data")
+    if (nestedData != null && (nestedData.getString("type") == "call" || nestedData.containsKey("callId"))) {
+      return true
+    }
+    return false
+  }
+
   private fun isCallFullScreenIntent(intent: Intent?): Boolean {
     if (intent == null) return false
     val action = intent.action ?: ""
     if (action == "io.invertase.notifee.FULL_SCREEN_ACTION") return true
     val extras = intent.extras ?: return false
+    if (bundleHasCallType(extras)) return true
     for (key in extras.keySet()) {
-      if (key.contains("notifee", ignoreCase = true) || key == "callId") {
+      @Suppress("DEPRECATION")
+      val valObj = extras.get(key)
+      if (valObj is Bundle && bundleHasCallType(valObj)) {
         return true
       }
     }
@@ -120,6 +176,21 @@ function injectMainActivityLockHelper(contents) {
         WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
           WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
       )
+    }
+    if (enabled) {
+      try {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        @Suppress("DEPRECATION")
+        val wl = pm?.newWakeLock(
+          PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+            PowerManager.ACQUIRE_CAUSES_WAKEUP or
+            PowerManager.ON_AFTER_RELEASE,
+          "requin:CallLaunchWakeLock"
+        )
+        wl?.acquire(5000L)
+      } catch (_: Exception) {
+        // ignore
+      }
     }
   }
 `;

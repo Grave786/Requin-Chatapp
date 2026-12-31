@@ -1,6 +1,6 @@
 let audioCtx = null;
 let unlocked = false;
-let activeTimer = null;
+let activeAudio = null;
 let activeMode = null; // "ringtone" | "ringback" | null
 let titleTimer = null;
 let originalTitle = typeof document !== "undefined" ? document.title : "Requin Chat";
@@ -59,38 +59,47 @@ function playTone(freq, durationSec, gainValue = 0.08, delaySec = 0) {
 }
 
 export function stopCallSounds() {
-  if (activeTimer) {
-    clearInterval(activeTimer);
-    activeTimer = null;
+  if (activeAudio) {
+    try {
+      activeAudio.pause();
+      activeAudio.currentTime = 0;
+      activeAudio.src = "";
+    } catch {
+      // ignore
+    }
+    activeAudio = null;
   }
   activeMode = null;
   stopIncomingCallAlert();
 }
 
-export function startRingtone() {
-  if (activeMode === "ringtone") return;
+function playLoopingSound(src, mode) {
+  if (activeMode === mode && activeAudio) return;
   stopCallSounds();
-  activeMode = "ringtone";
-  const ringBurst = () => {
-    playTone(659.25, 0.25, 0.1, 0);
-    playTone(783.99, 0.25, 0.1, 0.28);
-    playTone(659.25, 0.25, 0.1, 0.6);
-    playTone(783.99, 0.35, 0.1, 0.88);
-  };
-  ringBurst();
-  activeTimer = setInterval(ringBurst, 2600);
+  activeMode = mode;
+  if (typeof Audio === "undefined") return;
+  try {
+    const audio = new Audio(src);
+    audio.loop = true;
+    audio.preload = "auto";
+    activeAudio = audio;
+    const p = audio.play();
+    if (p && typeof p.catch === "function") {
+      p.catch(() => {
+        // Ignore browser autoplay rejection without breaking the call
+      });
+    }
+  } catch {
+    // Ignore audio errors
+  }
+}
+
+export function startRingtone() {
+  playLoopingSound("/sounds/ringtone.mp3", "ringtone");
 }
 
 export function startRingback() {
-  if (activeMode === "ringback") return;
-  stopCallSounds();
-  activeMode = "ringback";
-  const ringbackBurst = () => {
-    playTone(440, 0.6, 0.04, 0);
-    playTone(480, 0.6, 0.04, 0);
-  };
-  ringbackBurst();
-  activeTimer = setInterval(ringbackBurst, 3200);
+  playLoopingSound("/sounds/caller_tune.mp3", "ringback");
 }
 
 export function playEndCallTone() {

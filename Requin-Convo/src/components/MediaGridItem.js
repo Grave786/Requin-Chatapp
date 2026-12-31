@@ -1,7 +1,18 @@
-import React, { memo } from "react";
+import React, { memo, useState } from "react";
 import { ActivityIndicator, Image, Pressable, StyleSheet, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../theme/theme";
+
+let ExpoImage = null;
+try {
+  ExpoImage = require("expo-image")?.Image || null;
+} catch {
+  ExpoImage = null;
+}
+
+function safeLogUrl(url) {
+  return String(url || "").split("?")[0].slice(0, 160);
+}
 
 function formatDuration(sec) {
   const total = Math.max(0, Math.floor(Number(sec || 0)));
@@ -13,12 +24,33 @@ function formatDuration(sec) {
 
 function MediaGridItem({ item, size, opening = false, onPress }) {
   const { theme } = useTheme();
+  const [failed, setFailed] = useState(false);
+  const [imgLoading, setImgLoading] = useState(Boolean(item?.thumbnailUrl || item?.url));
+  const [retryTick, setRetryTick] = useState(0);
   const isVideo = item?.mediaKind === "video";
   const durLabel = isVideo ? formatDuration(item?.durationSec) : "";
+  const thumbUri = item?.thumbnailUrl || item?.url || "";
+
+  const handleImageError = (err) => {
+    const errMsg = err?.error || err?.nativeEvent?.error || "load failed";
+    console.warn("[files] thumb error:", safeLogUrl(thumbUri), errMsg);
+    setImgLoading(false);
+    setFailed(true);
+  };
+
+  const handlePress = () => {
+    if (failed) {
+      setFailed(false);
+      setImgLoading(true);
+      setRetryTick((t) => t + 1);
+      return;
+    }
+    onPress?.(item);
+  };
 
   return (
     <Pressable
-      onPress={() => onPress?.(item)}
+      onPress={handlePress}
       style={({ pressed }) => [
         styles.tile,
         {
@@ -29,23 +61,56 @@ function MediaGridItem({ item, size, opening = false, onPress }) {
           opacity: pressed ? 0.8 : 1,
         },
       ]}
-      accessibilityLabel={isVideo ? "Open video" : "Open image"}
+      accessibilityLabel={failed ? "Retry thumbnail" : isVideo ? "Open video" : "Open image"}
     >
-      {item?.url ? (
-        <Image
-          source={{ uri: item.url }}
-          style={styles.image}
-          resizeMode="cover"
-        />
+      {thumbUri && !failed ? (
+        ExpoImage ? (
+          <ExpoImage
+            key={`${thumbUri}:${retryTick}`}
+            source={{ uri: thumbUri }}
+            style={styles.image}
+            contentFit="cover"
+            cachePolicy="memory-disk"
+            recyclingKey={String(item?.id || thumbUri)}
+            onLoadStart={() => setImgLoading(true)}
+            onLoadEnd={() => setImgLoading(false)}
+            onError={handleImageError}
+          />
+        ) : (
+          <Image
+            key={`${thumbUri}:${retryTick}`}
+            source={{ uri: thumbUri }}
+            style={styles.image}
+            resizeMode="cover"
+            onLoadStart={() => setImgLoading(true)}
+            onLoadEnd={() => setImgLoading(false)}
+            onError={handleImageError}
+          />
+        )
       ) : (
         <View style={styles.placeholder}>
           <Ionicons
-            name={isVideo ? "videocam-outline" : "image-outline"}
-            size={26}
+            name={failed ? "refresh-circle-outline" : isVideo ? "videocam-outline" : "image-outline"}
+            size={24}
             color={theme.textSecondary}
           />
+          {failed ? (
+            <Text style={[styles.retryHint, { color: theme.textSecondary }]}>
+              Tap to retry
+            </Text>
+          ) : null}
         </View>
       )}
+
+      {imgLoading && thumbUri && !failed ? (
+        <View
+          style={[
+            StyleSheet.absoluteFillObject,
+            { backgroundColor: theme.surfaceAlt, opacity: 0.65 },
+          ]}
+          pointerEvents="none"
+        />
+      ) : null}
 
       {isVideo ? (
         <View style={styles.playOverlay} pointerEvents="none">
@@ -87,6 +152,13 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: "center",
     justifyContent: "center",
+    gap: 3,
+    paddingHorizontal: 4,
+  },
+  retryHint: {
+    fontSize: 10,
+    fontWeight: "600",
+    textAlign: "center",
   },
   playOverlay: {
     ...StyleSheet.absoluteFillObject,

@@ -3,6 +3,7 @@ const Chat = require("../models/chatModel");
 const Channel = require("../models/ChannelModel");
 const DeletedChats = require("../models/DeleteChats");
 const Notification = require("../models/notificationModel");
+const ConversationPreference = require("../models/ConversationPreferenceModel");
 const {
   findHrmsUserById,
   findHrmsUsersByIds,
@@ -637,6 +638,143 @@ const clearChatForUser = async (req, res) => {
   }
 };
 
+const MAX_PINNED_CONVERSATIONS = 3;
+const ALWAYS_MUTE_DATE = new Date("9999-12-31T23:59:59.999Z");
+
+function formatPreference(doc) {
+  if (!doc) return null;
+  return {
+    conversationType: doc.conversationType,
+    conversationId: doc.conversationId,
+    pinned: Boolean(doc.pinned),
+    pinnedAt: doc.pinnedAt || null,
+    mutedUntil: doc.mutedUntil || null,
+    theme: {
+      colorId: String(doc.theme?.colorId || ""),
+      wallpaperId: String(doc.theme?.wallpaperId || ""),
+    },
+  };
+}
+
+const getConversationPreferences = async (req, res) => {
+  try {
+    const userId = String(req.identity?.subjectId || "");
+    if (!userId) {
+      return res.status(401).json({ status: false, msg: "Unauthorized" });
+    }
+    const docs = await ConversationPreference.find({ userId })
+      .sort({ pinned: -1, pinnedAt: -1, updatedAt: -1 })
+      .lean();
+    return res.status(200).json({
+      status: true,
+      data: docs.map(formatPreference),
+    });
+  } catch (error) {
+    console.error("getConversationPreferences error:", error.message);
+    return res.status(500).json({ status: false, msg: "Failed to load preferences" });
+  }
+};
+
+const updateConversationPreference = async (req, res) => {
+  try {
+    const userId = String(req.identity?.subjectId || "");
+    if (!userId) {
+      return res.status(401).json({ status: false, msg: "Unauthorized" });
+    }
+
+    const conversationType = String(req.params?.type || "").trim().toLowerCase();
+    const conversationId = String(req.params?.conversationId || "").trim();
+    if (!["dm", "group", "channel"].includes(conversationType) || !conversationId) {
+      return res.status(400).json({
+        status: false,
+        msg: "Valid conversationType (dm|group|channel) and conversationId are required",
+      });
+    }
+
+    const existing = await ConversationPreference.findOne({
+      userId,
+      conversationType,
+      conversationId,
+    }).lean();
+
+    const body = req.body || {};
+    const update = {};
+
+    if (body.pinned !== undefined) {
+      const nextPinned = Boolean(body.pinned);
+      if (nextPinned && !existing?.pinned) {
+        const pinnedCount = await ConversationPreference.countDocuments({
+          userId,
+          pinned: true,
+        });
+        if (pinnedCount >= MAX_PINNED_CONVERSATIONS) {
+          return res.status(400).json({
+            status: false,
+            msg: `You can pin up to ${MAX_PINNED_CONVERSATIONS} conversations.`,
+          });
+        }
+      }
+      update.pinned = nextPinned;
+      update.pinnedAt = nextPinned ? existing?.pinnedAt || new Date() : null;
+    }
+
+    if (body.muteDuration !== undefined) {
+      const dur = String(body.muteDuration || "").trim().toLowerCase();
+      if (dur === "8h") {
+        update.mutedUntil = new Date(Date.now() + 8 * 60 * 60 * 1000);
+      } else if (dur === "1w") {
+        update.mutedUntil = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+      } else if (dur === "always") {
+        update.mutedUntil = ALWAYS_MUTE_DATE;
+      } else if (dur === "off" || dur === "" || body.muteDuration === null) {
+        update.mutedUntil = null;
+      } else {
+        return res.status(400).json({ status: false, msg: "Invalid muteDuration" });
+      }
+    } else if (body.mutedUntil !== undefined) {
+      if (body.mutedUntil === null || body.mutedUntil === "") {
+        update.mutedUntil = null;
+      } else {
+        const parsed = new Date(body.mutedUntil);
+        if (Number.isNaN(parsed.getTime())) {
+          return res.status(400).json({ status: false, msg: "Invalid mutedUntil" });
+        }
+        update.mutedUntil = parsed;
+      }
+    }
+
+    if (body.theme !== undefined && body.theme && typeof body.theme === "object") {
+      if (body.theme.colorId !== undefined) {
+        update["theme.colorId"] = String(body.theme.colorId || "").trim().slice(0, 48);
+      }
+      if (body.theme.wallpaperId !== undefined) {
+        update["theme.wallpaperId"] = String(body.theme.wallpaperId || "").trim().slice(0, 48);
+      }
+    }
+
+    if (Object.keys(update).length === 0) {
+      return res.status(400).json({ status: false, msg: "No valid fields provided" });
+    }
+
+    const updated = await ConversationPreference.findOneAndUpdate(
+      { userId, conversationType, conversationId },
+      { $set: update },
+      { upsert: true, new: true }
+    ).lean();
+
+    const payload = formatPreference(updated);
+    const io = req.app?.get("io");
+    if (io) {
+      io.to(`user:${userId}`).emit("conversation:prefs-updated", payload);
+    }
+
+    return res.status(200).json({ status: true, data: payload });
+  } catch (error) {
+    console.error("updateConversationPreference error:", error.message);
+    return res.status(500).json({ status: false, msg: "Failed to update preference" });
+  }
+};
+
 module.exports = {
   createGroup,
   removeParticipant,
@@ -646,4 +784,6 @@ module.exports = {
   exitGroup,
   addMemberToGroup,
   clearChatForUser,
+  getConversationPreferences,
+  updateConversationPreference,
 };

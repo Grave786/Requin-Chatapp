@@ -287,10 +287,31 @@ export default function FilesScreen() {
         const finalUrl = url || item.url;
         if (!finalUrl) throw new Error("Media link unavailable");
 
+        const mediaItems = filteredItems
+          .filter((f) => f?.isMedia)
+          .map((f) => ({
+            id: toId(f.messageId || f.id),
+            kind: f.mediaKind === "video" ? "video" : "image",
+            uri: toId(f.messageId || f.id) === msgId ? finalUrl : f.url,
+            thumbnailUri: f.thumbnailUrl || f.url || "",
+            title: f.fileName || "Media",
+            senderName: f.senderName || "",
+            createdAt: f.createdAt || "",
+          }));
+        const initialIndex = Math.max(
+          0,
+          mediaItems.findIndex((m) => m.id === msgId)
+        );
+
         navigation.navigate("MediaViewer", {
           kind: item.mediaKind === "video" ? "video" : "image",
           uri: finalUrl,
+          thumbnailUri: item.thumbnailUrl || item.url || "",
           title: item.fileName || "Media",
+          senderName: item.senderName || "",
+          createdAt: item.createdAt || "",
+          items: mediaItems,
+          initialIndex,
         });
       } catch (err) {
         showAlert({
@@ -302,7 +323,7 @@ export default function FilesScreen() {
         setOpeningId("");
       }
     },
-    [openingId, navigation, showAlert]
+    [openingId, filteredItems, navigation, showAlert]
   );
 
   const handleOpenDoc = useCallback(

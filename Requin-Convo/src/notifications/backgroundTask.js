@@ -111,7 +111,7 @@ export function registerBackgroundNotificationTask() {
           if (msgType === "call") {
             await displayIncomingCallNotification(payload);
           } else if (msgType === "call-cancelled" || msgType === "call_cancel") {
-            await cancelIncomingCallNotification(payload?.callerId || "");
+            await cancelIncomingCallNotification(payload?.callerId || "", payload);
           } else if (msgType === "message") {
             const shown = await handleMessageData(payload);
             if (!shown) {

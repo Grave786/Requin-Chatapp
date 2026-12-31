@@ -925,10 +925,25 @@ export function CallProvider({ navigationRef, children }) {
       if (typeof __DEV__ !== "undefined" && __DEV__) {
         console.log(`[call] invite received type=${type}`);
       }
+      appendDiagLog({
+        source: "callFlow",
+        event: "invite-received",
+        type,
+        testId: incomingCallId,
+        ok: true,
+      });
       if (groupCallBusyRef.current) {
         if (typeof __DEV__ !== "undefined" && __DEV__) {
           console.log("[call] busy-rejected reason=group-call");
         }
+        appendDiagLog({
+          source: "callFlow",
+          event: "busy-rejected",
+          type,
+          testId: incomingCallId,
+          ok: false,
+          detail: "group-call-active",
+        });
         sock.emit("call-busy", {
           to: fromName,
           from: username,
@@ -939,23 +954,40 @@ export function CallProvider({ navigationRef, children }) {
       const cur = callStateRef.current;
 
       if (cur.state !== "idle") {
-        const sameIncoming =
-          cur.state === "incoming" &&
-          ((incomingCallId &&
+        const isSameCall =
+          (incomingCallId &&
             activeCallIdRef.current &&
             incomingCallId === activeCallIdRef.current) ||
+          (cur.state === "incoming" &&
             String(cur.peerUser?.name || "").trim().toLowerCase() ===
               String(fromName).trim().toLowerCase());
-        if (!sameIncoming) {
-          if (typeof __DEV__ !== "undefined" && __DEV__) {
-            console.log(`[call] busy-rejected reason=${cur.state}`);
-          }
-          sock.emit("call-busy", {
-            to: fromName,
-            from: username,
-            ...(incomingCallId ? { callId: incomingCallId } : {}),
+        if (isSameCall) {
+          appendDiagLog({
+            source: "callFlow",
+            event: "duplicate-invite-ignored",
+            type,
+            testId: incomingCallId,
+            ok: true,
+            detail: `state=${cur.state}`,
           });
+          return;
         }
+        if (typeof __DEV__ !== "undefined" && __DEV__) {
+          console.log(`[call] busy-rejected reason=${cur.state}`);
+        }
+        appendDiagLog({
+          source: "callFlow",
+          event: "busy-rejected",
+          type,
+          testId: incomingCallId,
+          ok: false,
+          detail: `state=${cur.state}`,
+        });
+        sock.emit("call-busy", {
+          to: fromName,
+          from: username,
+          ...(incomingCallId ? { callId: incomingCallId } : {}),
+        });
         return;
       }
 
@@ -1053,9 +1085,9 @@ export function CallProvider({ navigationRef, children }) {
           ? `rq-${cur.peerUser.id}`
           : "";
 
-      const placeMediaCall = () => {
-        if (!peer || peer.destroyed || !targetPeerId || !localStreamRef.current) return;
-        const mediaCall = peer.call(targetPeerId, localStreamRef.current, {
+      const placeMediaCall = (activePeer = peer) => {
+        if (!activePeer || activePeer.destroyed || !targetPeerId || !localStreamRef.current) return;
+        const mediaCall = activePeer.call(targetPeerId, localStreamRef.current, {
           metadata: {
             callType: cur.type,
             callerId: uid,
@@ -1068,8 +1100,18 @@ export function CallProvider({ navigationRef, children }) {
         }
       };
 
-      if (!activeMediaCallRef.current && peer && targetPeerId && localStreamRef.current) {
-        placeMediaCall();
+      if (!activeMediaCallRef.current && targetPeerId && localStreamRef.current) {
+        if (peer && !peer.destroyed && getPeerStatus() === "open") {
+          placeMediaCall(peer);
+        } else {
+          ensureCallReady(uid, 6000)
+            .then((readyPeer) => {
+              if (callStateRef.current.state === "connecting" && !activeMediaCallRef.current) {
+                placeMediaCall(readyPeer);
+              }
+            })
+            .catch(() => {});
+        }
         if (callRetryTimerRef.current) {
           clearTimeout(callRetryTimerRef.current);
         }
@@ -1092,7 +1134,10 @@ export function CallProvider({ navigationRef, children }) {
                 // ignore
               }
             }
-            placeMediaCall();
+            const curPeer = getPeer();
+            if (curPeer && !curPeer.destroyed) {
+              placeMediaCall(curPeer);
+            }
           }
         }, 2000);
       }
@@ -1412,10 +1457,7 @@ export function CallProvider({ navigationRef, children }) {
           sockErr.callStage = "invite";
           throw sockErr;
         });
-        const peerReadyPromise = ensureCallReady(curUser._id, 12000).catch((peerErr) => {
-          if (peerErr && !peerErr.callStage) peerErr.callStage = "peer";
-          throw peerErr;
-        });
+        ensureCallReady(curUser._id, 12000).catch(() => null);
         const mediaPromise = acquireMediaWithFallback(type, confirm).then((res) => {
           if (callSessionRef.current !== sessionId && res?.stream) {
             try {
@@ -1429,9 +1471,8 @@ export function CallProvider({ navigationRef, children }) {
           return res;
         });
 
-        const [, , mediaResult] = await Promise.all([
+        const [, mediaResult] = await Promise.all([
           socketReadyPromise,
-          peerReadyPromise,
           mediaPromise,
         ]);
         const { stream, effectiveType } = mediaResult;
@@ -1700,6 +1741,13 @@ export function CallProvider({ navigationRef, children }) {
     }
     if (acceptInFlightRef.current || cur.state !== "incoming" || !curUser?._id) return;
     acceptInFlightRef.current = true;
+    appendDiagLog({
+      source: "callFlow",
+      event: "accept-start",
+      type: cur.type,
+      testId: activeCallIdRef.current || "",
+      ok: true,
+    });
 
     if (typeof __DEV__ !== "undefined" && __DEV__) {
       console.log("[call] accept pressed");
@@ -2011,7 +2059,17 @@ export function CallProvider({ navigationRef, children }) {
     }));
   }, []);
 
-  const minimizeCall = useCallback(() => {
+  const minimizeCall = useCallback(async () => {
+    if (Platform.OS === "android" && NativeModules?.CallLockScreen?.isDeviceLocked) {
+      try {
+        const locked = await NativeModules.CallLockScreen.isDeviceLocked();
+        if (locked) {
+          return;
+        }
+      } catch {
+        // ignore
+      }
+    }
     setCallState((prev) => ({ ...prev, isMinimized: true }));
     try {
       if (

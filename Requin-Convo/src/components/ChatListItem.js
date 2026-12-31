@@ -208,6 +208,22 @@ function ChatListItem({
                 </Text>
               </View>
             ) : null}
+            {item?.isMuted ? (
+              <Ionicons
+                name="volume-mute"
+                size={15}
+                color={theme.textSecondary}
+                style={{ marginLeft: 6 }}
+              />
+            ) : null}
+            {item?.pinned ? (
+              <Ionicons
+                name="pin"
+                size={15}
+                color={theme.textSecondary}
+                style={{ marginLeft: 5, transform: [{ rotate: "30deg" }] }}
+              />
+            ) : null}
           </View>
         </View>
       </Pressable>

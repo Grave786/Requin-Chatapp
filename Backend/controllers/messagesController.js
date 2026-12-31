@@ -855,7 +855,17 @@ const getMsgHistory = async (req, res) => {
       const limit = Math.max(1, Math.min(60, Number(req.query.limit) || 24));
       const page = Math.max(1, Number(req.query.page) || 1);
       const start = (page - 1) * limit;
-      const paged = filtered.slice(start, start + limit);
+      const pagedSlice = filtered.slice(start, start + limit);
+      const paged = await Promise.all(
+        pagedSlice.map(async (item) => {
+          const signedUrl = item.url ? await signSpacesUrl(item.url) : "";
+          return {
+            ...item,
+            url: signedUrl,
+            message: item.message ? { ...item.message, text: signedUrl } : item.message,
+          };
+        })
+      );
       return res.json({
         status: 200,
         data: paged,
@@ -867,10 +877,21 @@ const getMsgHistory = async (req, res) => {
       });
     }
 
+    const signedAll = await Promise.all(
+      filtered.map(async (item) => {
+        const signedUrl = item.url ? await signSpacesUrl(item.url) : "";
+        return {
+          ...item,
+          url: signedUrl,
+          message: item.message ? { ...item.message, text: signedUrl } : item.message,
+        };
+      })
+    );
+
     return res.json({
       status: 200,
-      data: filtered,
-      total: filtered.length,
+      data: signedAll,
+      total: signedAll.length,
       counts,
       senders,
     });

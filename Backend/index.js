@@ -681,6 +681,22 @@ io.on("connection", (socket) => {
         onlineUserSockets.delete(userId);
       }
       onlineUsers.delete(userId);
+      const disconnectedKey = normalizeInviteKey(userId);
+      for (const [cid, s] of activeCallSessions.entries()) {
+        if (s?.state === "ringing" && normalizeInviteKey(s.callerUsername) === disconnectedKey) {
+          terminateCallSession(cid, {
+            reason: "cancelled",
+            notifyCaller: false,
+            notifyCallee: true,
+            pushCancel: true,
+          });
+        }
+      }
+      for (const [invKey, inv] of pendingCallInvites.entries()) {
+        if (inv && normalizeInviteKey(inv.callerUsername) === disconnectedKey) {
+          pendingCallInvites.delete(invKey);
+        }
+      }
       const orgId = socket.identity?.orgId || "";
 
       const onlineUsersArray = Array.from(onlineUsers.entries())
@@ -1112,11 +1128,22 @@ io.on("connection", (socket) => {
     toUserId = "",
     actingSock = socket,
   }) {
-    const cleanTargetId = String(toUserId || "").trim();
+    const rawTargetId = String(toUserId || "").trim();
+    const cleanTargetId =
+      rawTargetId && rawTargetId !== "undefined" && rawTargetId !== "null"
+        ? rawTargetId
+        : "";
     const orgId = actingSock.identity?.orgId || "";
     const isGlobalSuper = actingSock.identity?.globalRole === "super_admin";
 
     if (cleanTargetId) {
+      const roomSids = io.sockets?.adapter?.rooms?.get(`user:${cleanTargetId}`);
+      const roomSockets = roomSids
+        ? Array.from(roomSids).filter(
+            (sid) => sid !== actingSock.id && isSameOrgTarget(actingSock, sid)
+          )
+        : [];
+      let resolvedName = String(toUsername || "").trim();
       try {
         const orgUsers = await listAuthorizedChatUsers({
           excludeId: null,
@@ -1126,26 +1153,22 @@ io.on("connection", (socket) => {
         const found = (orgUsers || []).find(
           (u) => String(u?._id || "") === cleanTargetId
         );
-        if (found) {
-          const resolvedName = String(found.username || toUsername || "").trim();
-          const roomSids = io.sockets?.adapter?.rooms?.get(`user:${cleanTargetId}`);
-          const roomSockets = roomSids
-            ? Array.from(roomSids).filter(
-                (sid) => sid !== actingSock.id && isSameOrgTarget(actingSock, sid)
-              )
-            : [];
-          const nameSockets = getTargetSocketIds(resolvedName).filter(
-            (sid) => sid !== actingSock.id && isSameOrgTarget(actingSock, sid)
-          );
-          const mergedSockets = Array.from(new Set([...roomSockets, ...nameSockets]));
-          return {
-            calleeId: cleanTargetId,
-            calleeUsername: resolvedName,
-            targetSockets: mergedSockets,
-          };
+        if (found?.username) {
+          resolvedName = String(found.username).trim();
         }
       } catch {
-        // fall through to username lookup
+        // fall through with toUsername
+      }
+      const nameSockets = getTargetSocketIds(resolvedName).filter(
+        (sid) => sid !== actingSock.id && isSameOrgTarget(actingSock, sid)
+      );
+      const mergedSockets = Array.from(new Set([...roomSockets, ...nameSockets]));
+      if (mergedSockets.length > 0 || resolvedName) {
+        return {
+          calleeId: cleanTargetId,
+          calleeUsername: resolvedName || String(toUsername || ""),
+          targetSockets: mergedSockets,
+        };
       }
     }
 
@@ -1383,6 +1406,7 @@ io.on("connection", (socket) => {
       const session = activeCallSessions.get(callId);
       if (session) {
         if (
+          session.state !== "ringing" ||
           !isSessionCallee(socket, session) ||
           (target && normalizeInviteKey(target) !== normalizeInviteKey(session.callerUsername))
         ) {
@@ -1402,15 +1426,16 @@ io.on("connection", (socket) => {
         peerUsername: target,
         sock: socket,
       });
-      if (uniqueSession && isSessionCallee(socket, uniqueSession)) {
-        terminateCallSession(uniqueSession.callId, {
-          reason: "busy",
-          notifyCaller: false,
-          notifyCallee: false,
-          pushCancel: true,
-        });
-        clearPendingInviteIfMatches(verifiedFrom, uniqueSession.callId);
+      if (!uniqueSession || !isSessionCallee(socket, uniqueSession)) {
+        return;
       }
+      terminateCallSession(uniqueSession.callId, {
+        reason: "busy",
+        notifyCaller: false,
+        notifyCallee: false,
+        pushCancel: true,
+      });
+      clearPendingInviteIfMatches(verifiedFrom, uniqueSession.callId);
     }
     if (!target || !verifiedFrom) return;
     for (const sid of getTargetSocketIds(target)) {

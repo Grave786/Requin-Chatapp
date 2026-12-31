@@ -291,6 +291,10 @@ export async function showMessageNotification(data = {}) {
 
   const messageId = String(data?.messageId || "").trim();
   const conversationType = String(data?.conversationType || "dm").trim();
+  const messageType = String(data?.messageType || "").trim().toLowerCase();
+  if (messageType === "voice_call" || messageType === "video_call") {
+    return false;
+  }
   const senderName = String(data?.senderName || data?.conversationName || "Someone").trim();
 
   if (conversationType === "dm" && messageId && API_URL) {

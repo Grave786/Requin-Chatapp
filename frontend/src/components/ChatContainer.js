@@ -29,7 +29,8 @@ import VoiceCall from "./VoiceCall";
 import VideoCall from "./VideoCall";
 import { IoMdNotifications } from "react-icons/io";
 import { BsFillFilePdfFill } from "react-icons/bs";
-import { Users, Hash, Info, MessageSquare, Menu, RefreshCw, ArrowDown, Search, MoreVertical, Eraser } from "lucide-react";
+import { Users, Hash, Info, MessageSquare, Menu, RefreshCw, ArrowDown, Search, MoreVertical, Eraser, Palette, X } from "lucide-react";
+import { CHAT_COLOR_THEMES, CHAT_WALLPAPERS, resolveChatTheme } from "../utilis/chatThemes";
 import { Avatar, IconButton, EmptyState, Skeleton } from "./ui";
 import { MessageRow } from "./chat/MessageRow";
 import { DateDivider } from "./chat/DateDivider";
@@ -143,7 +144,7 @@ function mergeUniqueMessages(existing, incoming, { prepend = false } = {}) {
   return result;
 }
 
-function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUsers, typingUsers = [], onOpenSidebar, socketStatus = "connected", socketReconnectKey = 0, onStartVoiceCall, onStartVideoCall, isCallCoveringChat = false, isAnyCallActive = false, activeGroupCallStatus = null, onJoinGroupCall, savedMessageIds, onToggleSave, initialThreadParentId = null, onClearInitialThread, jumpToMessageId = null, onClearJumpToMessage, onChatCleared }) {
+function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUsers, typingUsers = [], onOpenSidebar, socketStatus = "connected", socketReconnectKey = 0, onStartVoiceCall, onStartVideoCall, isCallCoveringChat = false, isAnyCallActive = false, activeGroupCallStatus = null, onJoinGroupCall, savedMessageIds, onToggleSave, initialThreadParentId = null, onClearInitialThread, jumpToMessageId = null, onClearJumpToMessage, onChatCleared, convPrefs = {}, onUpdateConvPref }) {
   const [messages, setMessages] = useState([]);
   const [arrivalMessage, setArrivalMessage] = useState(null);
   const [OpenContactDetails, setOpenContactDetails] = useState(false);
@@ -178,6 +179,9 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
   const [pendingUploadFiles, setPendingUploadFiles] = useState([]);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [isHeaderMenuOpen, setIsHeaderMenuOpen] = useState(false);
+  const [isThemeModalOpen, setIsThemeModalOpen] = useState(false);
+  const [themeColorDraft, setThemeColorDraft] = useState("default");
+  const [themeWallpaperDraft, setThemeWallpaperDraft] = useState("none");
   const [isClearDialogOpen, setIsClearDialogOpen] = useState(false);
   const [isClearingChat, setIsClearingChat] = useState(false);
   const lastSelectedIdRef = useRef(null);
@@ -2516,6 +2520,25 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
                       type="button"
                       onClick={() => {
                         setIsHeaderMenuOpen(false);
+                        const convType = currentChat.isGroupChat
+                          ? "group"
+                          : currentChat.isChannel
+                          ? "channel"
+                          : "dm";
+                        const curPref = convPrefs?.[`${convType}:${String(currentChat._id)}`];
+                        setThemeColorDraft(curPref?.theme?.colorId || "default");
+                        setThemeWallpaperDraft(curPref?.theme?.wallpaperId || "none");
+                        setIsThemeModalOpen(true);
+                      }}
+                      className="w-full px-3 py-2 text-left text-xs font-medium text-rq-text hover:bg-rq-hover flex items-center gap-2 transition"
+                    >
+                      <Palette size={14} />
+                      <span>Chat theme</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsHeaderMenuOpen(false);
                         setIsClearDialogOpen(true);
                       }}
                       className="w-full px-3 py-2 text-left text-xs font-medium text-red-500 hover:bg-rq-hover flex items-center gap-2 transition"
@@ -2567,9 +2590,33 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
             activeHitId={activeSearchHitId}
             onSearchQueryChange={setSearchQuery}
           />
+          {(() => {
+            const convType = currentChat.isGroupChat
+              ? "group"
+              : currentChat.isChannel
+              ? "channel"
+              : "dm";
+            const curPref = convPrefs?.[`${convType}:${String(currentChat._id)}`];
+            const resolved = resolveChatTheme({
+              colorId: curPref?.theme?.colorId || "default",
+              wallpaperId: curPref?.theme?.wallpaperId || "none",
+              isDark: document.documentElement.classList.contains("dark"),
+            });
+            const msgBgStyle = {
+              ...(resolved.backgroundColor ? { backgroundColor: resolved.backgroundColor } : {}),
+              ...(resolved.wallpaperUrl
+                ? {
+                    backgroundImage: `url(${resolved.wallpaperUrl})`,
+                    backgroundSize: "cover",
+                    backgroundPosition: "center",
+                  }
+                : {}),
+            };
+            return (
           <div
             ref={messagesContainerRef}
             onScroll={handleMessagesScroll}
+            style={msgBgStyle}
             className="flex-1 overflow-y-auto rq-scroll px-5 py-4 bg-rq-panel"
           >
             <div ref={topSentinelRef} className="h-px w-full shrink-0" aria-hidden="true" />
@@ -2785,6 +2832,8 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
             />
             <div ref={bottomRef} />
           </div>
+            );
+          })()}
 
           <div className="relative shrink-0">
             {(showJumpToLatest || hasMoreNewer || hasNewIncoming) && (
@@ -2994,6 +3043,139 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
         onConfirm={handleConfirmClearChat}
         onClose={() => setIsClearDialogOpen(false)}
       />
+
+      {isThemeModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          onClick={() => setIsThemeModalOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-2xl border border-rq-line bg-rq-panel p-5 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-rq-text">Chat theme</h3>
+              <button
+                type="button"
+                onClick={() => setIsThemeModalOpen(false)}
+                className="p-1 rounded-lg text-rq-muted hover:text-rq-text hover:bg-rq-hover"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {(() => {
+              const previewTheme = resolveChatTheme({
+                colorId: themeColorDraft,
+                wallpaperId: themeWallpaperDraft,
+                isDark: document.documentElement.classList.contains("dark"),
+              });
+              return (
+                <div
+                  style={{
+                    ...(previewTheme.backgroundColor ? { backgroundColor: previewTheme.backgroundColor } : {}),
+                    ...(previewTheme.wallpaperUrl
+                      ? {
+                          backgroundImage: `url(${previewTheme.wallpaperUrl})`,
+                          backgroundSize: "cover",
+                          backgroundPosition: "center",
+                        }
+                      : {}),
+                  }}
+                  className="rounded-xl border border-rq-line p-3 space-y-2 bg-rq-elevated"
+                >
+                  <div className="max-w-[80%] rounded-xl bg-rq-panel px-3 py-1.5 text-xs text-rq-text shadow-sm">
+                    Hey! How does this theme look?
+                  </div>
+                  <div className="ml-auto max-w-[80%] rounded-xl bg-rq-accent px-3 py-1.5 text-xs text-white shadow-sm">
+                    Clean and easy to read!
+                  </div>
+                </div>
+              );
+            })()}
+
+            <div>
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-rq-muted mb-2">
+                Color theme
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {CHAT_COLOR_THEMES.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => setThemeColorDraft(c.id)}
+                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs transition ${
+                      themeColorDraft === c.id
+                        ? "border-rq-accent bg-rq-accent-soft text-rq-text font-medium"
+                        : "border-rq-line text-rq-muted hover:text-rq-text"
+                    }`}
+                  >
+                    <span
+                      className="h-3 w-3 rounded-full shrink-0"
+                      style={{ backgroundColor: c.swatch }}
+                    />
+                    <span>{c.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-rq-muted mb-2">
+                Wallpaper
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {CHAT_WALLPAPERS.map((w) => (
+                  <button
+                    key={w.id}
+                    type="button"
+                    onClick={() => setThemeWallpaperDraft(w.id)}
+                    className={`px-2.5 py-1 rounded-lg border text-xs transition ${
+                      themeWallpaperDraft === w.id
+                        ? "border-rq-accent bg-rq-accent-soft text-rq-accent font-medium"
+                        : "border-rq-line text-rq-muted hover:text-rq-text"
+                    }`}
+                  >
+                    {w.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setIsThemeModalOpen(false)}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium text-rq-muted hover:bg-rq-hover"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const convType = currentChat.isGroupChat
+                    ? "group"
+                    : currentChat.isChannel
+                    ? "channel"
+                    : "dm";
+                  onUpdateConvPref?.({
+                    conversationType: convType,
+                    conversationId: currentChat._id,
+                    theme: {
+                      colorId: themeColorDraft,
+                      wallpaperId: themeWallpaperDraft,
+                    },
+                  });
+                  setIsThemeModalOpen(false);
+                }}
+                className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-rq-accent text-white hover:opacity-90 transition"
+              >
+                Apply
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <FileSendDialog
         open={pendingUploadFiles.length > 0}

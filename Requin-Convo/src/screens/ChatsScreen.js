@@ -35,6 +35,15 @@ import {
 } from "../utils/persistentCache";
 import { getCached, invalidate, patchCached } from "../utils/messageCache";
 import { publishInAppBanner, setTotalUnread } from "../state/unreadStore";
+import {
+  bindConversationPrefsSocket,
+  getAllConversationPrefs,
+  getConversationPref,
+  isConversationMuted,
+  loadConversationPreferences,
+  saveConversationPreference,
+  subscribeConversationPrefs,
+} from "../state/chatPrefsStore";
 import { formatMessagePreview, toId } from "../utils/format";
 import ChatListItem from "../components/ChatListItem";
 import ChatsMenu from "../components/ChatsMenu";
@@ -104,6 +113,7 @@ export default function ChatsScreen({ navigation }) {
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [socketRev, setSocketRev] = useState(0);
   const [typingByConv, setTypingByConv] = useState({});
+  const [chatPrefs, setChatPrefs] = useState(() => getAllConversationPrefs());
   const typingTimersRef = useRef(new Map());
 
   const allowCreateGroup = canCreateGroup(user);
@@ -176,6 +186,10 @@ export default function ChatsScreen({ navigation }) {
 
   useEffect(() => {
     loadChats();
+    loadConversationPreferences();
+    return subscribeConversationPrefs((next) => {
+      setChatPrefs({ ...next });
+    });
   }, [loadChats]);
 
   useEffect(() => {
@@ -376,7 +390,7 @@ export default function ChatsScreen({ navigation }) {
           invalidate(user._id, currentTarget.conversationId);
         }
 
-        if (!fromSelf && !isOpenNow) {
+        if (!fromSelf && !isOpenNow && !isConversationMuted(currentTarget.type, currentTarget.conversationId)) {
           publishInAppBanner({
             conversationId: currentTarget.conversationId,
             type: currentTarget.type,
@@ -618,6 +632,7 @@ export default function ChatsScreen({ navigation }) {
       clearTypingEntry(`${t}:${cid}`, uid);
     };
 
+    const unbindPrefs = bindConversationPrefsSocket(sock);
     sock.on("connect", onSocketConnect);
     sock.on("disconnect", onSocketDisconnect);
     sock.on("typing:start", onTypingStart);
@@ -651,6 +666,7 @@ export default function ChatsScreen({ navigation }) {
       typingTimersRef.current.clear();
       localClearSub?.remove?.();
       localConvSub?.remove?.();
+      unbindPrefs?.();
       sock.off("connect", onSocketConnect);
       sock.off("disconnect", onSocketDisconnect);
       sock.off("typing:start", onTypingStart);
@@ -672,7 +688,21 @@ export default function ChatsScreen({ navigation }) {
 
   const listData = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const filtered = conversations.filter((item) => {
+    const enriched = conversations.map((item) => {
+      const pref =
+        chatPrefs[`${String(item.type || "dm").toLowerCase()}:${toId(item.conversationId)}`] ||
+        getConversationPref(item.type, item.conversationId);
+      const mutedUntilTs = pref?.mutedUntil ? new Date(pref.mutedUntil).getTime() : 0;
+      const isMuted = Number.isFinite(mutedUntilTs) && mutedUntilTs > Date.now();
+      return {
+        ...item,
+        pinned: Boolean(pref?.pinned),
+        pinnedAt: pref?.pinnedAt || null,
+        isMuted,
+      };
+    });
+
+    const filtered = enriched.filter((item) => {
       if (activeFilter !== "all" && item.type !== activeFilter) return false;
       if (q && !String(item.title || "").toLowerCase().includes(q)) return false;
       return true;
@@ -682,15 +712,24 @@ export default function ChatsScreen({ navigation }) {
       return filtered;
     }
 
+    const pinnedList = [];
     const withActivity = [];
     const withoutActivity = [];
     for (const item of filtered) {
-      if (item.lastMessagePreview || (item.unreadCount || 0) > 0) {
+      if (item.pinned) {
+        pinnedList.push(item);
+      } else if (item.lastMessagePreview || (item.unreadCount || 0) > 0) {
         withActivity.push(item);
       } else {
         withoutActivity.push(item);
       }
     }
+
+    pinnedList.sort((a, b) => {
+      const ta = a.pinnedAt ? new Date(a.pinnedAt).getTime() : 0;
+      const tb = b.pinnedAt ? new Date(b.pinnedAt).getTime() : 0;
+      return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+    });
 
     withActivity.sort((a, b) => {
       const rawA = a.lastMessageAt ? new Date(a.lastMessageAt).getTime() : 0;
@@ -704,16 +743,18 @@ export default function ChatsScreen({ navigation }) {
       String(a.title || "").localeCompare(String(b.title || ""))
     );
 
+    const topSection = [...pinnedList, ...withActivity];
+
     if (withoutActivity.length === 0) {
-      return withActivity;
+      return topSection;
     }
 
     return [
-      ...withActivity,
+      ...topSection,
       { key: "__people_header__", isSectionHeader: true, title: "PEOPLE" },
       ...withoutActivity,
     ];
-  }, [conversations, activeFilter, search]);
+  }, [conversations, activeFilter, search, chatPrefs]);
 
   const toggleSelectItem = useCallback((item) => {
     if (!item?.key) return;
@@ -801,6 +842,86 @@ export default function ChatsScreen({ navigation }) {
     [clearing, cacheKey, exitSelection, showAlert]
   );
 
+  const selectedItems = useMemo(
+    () => listData.filter((c) => !c.isSectionHeader && selectedKeys.has(c.key)),
+    [listData, selectedKeys]
+  );
+  const singleSelectedChat = selectedItems.length === 1 ? selectedItems[0] : null;
+
+  const handleTogglePinSelected = useCallback(async () => {
+    if (!singleSelectedChat) return;
+    const nextPinned = !singleSelectedChat.pinned;
+    exitSelection();
+    try {
+      await saveConversationPreference({
+        conversationType: singleSelectedChat.type,
+        conversationId: singleSelectedChat.conversationId,
+        pinned: nextPinned,
+      });
+    } catch (err) {
+      showAlert({
+        type: "warning",
+        title: "Pin failed",
+        message: getFriendlyError(err),
+      });
+    }
+  }, [singleSelectedChat, exitSelection, showAlert]);
+
+  const handleMuteSelected = useCallback(() => {
+    if (!singleSelectedChat) return;
+    const target = singleSelectedChat;
+    exitSelection();
+    if (target.isMuted) {
+      saveConversationPreference({
+        conversationType: target.type,
+        conversationId: target.conversationId,
+        muteDuration: "off",
+      }).catch((err) => {
+        showAlert({
+          type: "danger",
+          title: "Unmute failed",
+          message: getFriendlyError(err),
+        });
+      });
+      return;
+    }
+    showAlert({
+      type: "info",
+      title: `Mute ${target.title || "chat"}`,
+      message: "Choose how long to mute notifications for this conversation.",
+      buttons: [
+        {
+          text: "8 hours",
+          onPress: () =>
+            saveConversationPreference({
+              conversationType: target.type,
+              conversationId: target.conversationId,
+              muteDuration: "8h",
+            }).catch(() => {}),
+        },
+        {
+          text: "1 week",
+          onPress: () =>
+            saveConversationPreference({
+              conversationType: target.type,
+              conversationId: target.conversationId,
+              muteDuration: "1w",
+            }).catch(() => {}),
+        },
+        {
+          text: "Always",
+          onPress: () =>
+            saveConversationPreference({
+              conversationType: target.type,
+              conversationId: target.conversationId,
+              muteDuration: "always",
+            }).catch(() => {}),
+        },
+        { text: "Cancel", style: "cancel" },
+      ],
+    });
+  }, [singleSelectedChat, exitSelection, showAlert]);
+
   const handleClearSelected = useCallback(async () => {
     const targets = conversations.filter((c) => selectedKeys.has(c.key));
     if (targets.length === 0) return;
@@ -875,21 +996,51 @@ export default function ChatsScreen({ navigation }) {
           {clearing ? (
             <ActivityIndicator size="small" color={theme.headerText} />
           ) : selectedKeys.size > 0 ? (
-            <Pressable
-              onPress={handleClearSelected}
-              hitSlop={8}
-              style={styles.selClearBtn}
-              accessibilityLabel="Clear selected chats"
-            >
-              <Ionicons
-                name="trash-outline"
-                size={20}
-                color={theme.headerText}
-              />
-              <Text style={[styles.selClearText, { color: theme.headerText }]}>
-                Clear
-              </Text>
-            </Pressable>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              {singleSelectedChat ? (
+                <>
+                  <Pressable
+                    onPress={handleTogglePinSelected}
+                    hitSlop={8}
+                    style={styles.selIconBtn}
+                    accessibilityLabel={singleSelectedChat.pinned ? "Unpin chat" : "Pin chat"}
+                  >
+                    <Ionicons
+                      name={singleSelectedChat.pinned ? "pin-outline" : "pin"}
+                      size={20}
+                      color={theme.headerText}
+                    />
+                  </Pressable>
+                  <Pressable
+                    onPress={handleMuteSelected}
+                    hitSlop={8}
+                    style={styles.selIconBtn}
+                    accessibilityLabel={singleSelectedChat.isMuted ? "Unmute chat" : "Mute chat"}
+                  >
+                    <Ionicons
+                      name={singleSelectedChat.isMuted ? "volume-high-outline" : "volume-mute-outline"}
+                      size={20}
+                      color={theme.headerText}
+                    />
+                  </Pressable>
+                </>
+              ) : null}
+              <Pressable
+                onPress={handleClearSelected}
+                hitSlop={8}
+                style={styles.selClearBtn}
+                accessibilityLabel="Clear selected chats"
+              >
+                <Ionicons
+                  name="trash-outline"
+                  size={20}
+                  color={theme.headerText}
+                />
+                <Text style={[styles.selClearText, { color: theme.headerText }]}>
+                  Clear
+                </Text>
+              </Pressable>
+            </View>
           ) : null}
         </View>
       ) : (

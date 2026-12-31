@@ -5,6 +5,7 @@ const { getMessaging } = require("firebase-admin/messaging");
 const Notification = require("../models/notificationModel");
 const PushSubscription = require("../models/pushSubscriptionModel");
 const DeviceToken = require("../models/DeviceTokenModel");
+const ConversationPreference = require("../models/ConversationPreferenceModel");
 const { findHrmsUsersByIds } = require("./hrmsIdentityResolver");
 
 let fcmMessaging = null;
@@ -510,11 +511,23 @@ async function sendFcmMessageNotifications({
 
   try {
     const recipientIds = createdDocs.map((d) => String(d.recipientId));
-    const deviceDocs = await DeviceToken.find({
-      userId: { $in: expandUserIdsForQuery(recipientIds) },
-    })
-      .select("userId token deviceId prefs capabilities")
-      .lean();
+    const convTypeKey = ["group", "channel"].includes(String(type)) ? String(type) : "dm";
+    const [deviceDocs, mutedDocs] = await Promise.all([
+      DeviceToken.find({
+        userId: { $in: expandUserIdsForQuery(recipientIds) },
+      })
+        .select("userId token deviceId prefs capabilities")
+        .lean(),
+      ConversationPreference.find({
+        userId: { $in: recipientIds },
+        conversationType: convTypeKey,
+        conversationId: String(conversationId),
+        mutedUntil: { $gt: new Date() },
+      })
+        .select("userId")
+        .lean(),
+    ]);
+    const mutedUserIds = new Set(mutedDocs.map((m) => String(m.userId || "")));
 
     const usersWithAnyToken = new Set(deviceDocs.map((d) => String(d.userId || "")));
     const recipientsWithTokens = recipientIds.filter((id) => usersWithAnyToken.has(id)).length;
@@ -542,6 +555,10 @@ async function sendFcmMessageNotifications({
     let skippedPrefs = 0;
 
     for (const dt of deviceDocs) {
+      if (mutedUserIds.has(String(dt.userId || ""))) {
+        skippedPrefs += 1;
+        continue;
+      }
       if (dt.prefs?.messages === false) {
         skippedPrefs += 1;
         continue;
@@ -894,10 +911,13 @@ async function sendFcmCallCancelled({
       ? `call-${String(callerId)}`
       : String(callId || callMessageId || "call");
     const data = {
-      type: "call-cancelled",
+      type: "call_cancel",
       callerId: String(callerId || ""),
+      callerName: String(callerName || ""),
+      callType: String(callType || "voice"),
+      conversationId: String(callerId || ""),
+      reason: String(reason || "cancelled"),
       ts,
-      ...(reason === "handled-elsewhere" ? { reason: "handled-elsewhere" } : {}),
       ...(callId || callMessageId ? { callId: String(callId || callMessageId) } : {}),
     };
 
@@ -1112,6 +1132,17 @@ async function createAndDispatchNotifications({
       ? `${type}:${String(conversationId)}:${String(messageId)}`
       : String(first._id);
 
+    const fcmPromise =
+      type === "voice_call" || type === "video_call"
+        ? Promise.resolve()
+        : sendFcmMessageNotifications({
+            createdDocs,
+            type,
+            conversationId,
+            senderId,
+            title,
+          });
+
     await Promise.allSettled([
       ...createdDocs.map((notifDoc) => {
         const params = new URLSearchParams({
@@ -1140,13 +1171,7 @@ async function createAndDispatchNotifications({
           },
         });
       }),
-      sendFcmMessageNotifications({
-        createdDocs,
-        type,
-        conversationId,
-        senderId,
-        title,
-      }),
+      fcmPromise,
     ]).catch(() => {});
 
     return createdDocs;

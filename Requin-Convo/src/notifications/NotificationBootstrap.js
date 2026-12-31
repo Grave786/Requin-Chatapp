@@ -14,6 +14,7 @@ import { getCache } from "../utils/cache";
 import { toId } from "../utils/format";
 import { getNotifications, PUSH_ENABLED } from "../config/features";
 import { isCallTerminated, markCallTerminated } from "../calls/constants";
+import { appendDiagLog } from "./diagnosticsLog";
 import {
   cancelIncomingCallNotification,
   getActiveCallNotification,
@@ -94,6 +95,17 @@ export default function NotificationBootstrap({ navigationRef }) {
           });
           return;
         }
+        if (callState?.state && callState.state !== "idle") {
+          appendDiagLog({
+            source: "notifBootstrap",
+            event: "call-action-skipped",
+            type: "call",
+            testId: callId,
+            ok: true,
+            detail: `state=${callState.state}`,
+          });
+          return;
+        }
         const ringDeadline = Number(data.ringDeadline || 0);
         if (
           isCallTerminated(callId) ||
@@ -111,6 +123,13 @@ export default function NotificationBootstrap({ navigationRef }) {
           });
           return;
         }
+        appendDiagLog({
+          source: "notifBootstrap",
+          event: "call-action-wait",
+          type: "call",
+          testId: callId,
+          ok: true,
+        });
         const remainingWait =
           ringDeadline > 0
             ? Math.min(8000, Math.max(1500, ringDeadline - Date.now()))

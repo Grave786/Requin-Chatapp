@@ -279,3 +279,28 @@ export async function clearMultipleConversations(items = [], concurrency = 3) {
   await Promise.all(workers);
   return { succeededKeys, failures };
 }
+
+export async function fetchConversationPreferencesApi() {
+  const res = await apiClient.get("/api/chat/preferences");
+  return Array.isArray(res.data?.data) ? res.data.data : [];
+}
+
+export async function updateConversationPreferenceApi({
+  conversationType,
+  conversationId,
+  pinned,
+  muteDuration,
+  mutedUntil,
+  theme,
+} = {}) {
+  const type = String(conversationType || "dm").trim().toLowerCase();
+  const cid = toId(conversationId);
+  if (!cid) throw new Error("Missing conversationId");
+  const body = {};
+  if (pinned !== undefined) body.pinned = Boolean(pinned);
+  if (muteDuration !== undefined) body.muteDuration = muteDuration;
+  if (mutedUntil !== undefined) body.mutedUntil = mutedUntil;
+  if (theme !== undefined) body.theme = theme;
+  const res = await apiClient.put(`/api/chat/preferences/${type}/${cid}`, body);
+  return res.data?.data || null;
+}

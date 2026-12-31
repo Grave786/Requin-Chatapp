@@ -6,13 +6,26 @@ import { PUSH_ENABLED } from "../config/features";
 import { getStoredUserProfile, getToken } from "../storage/secureStore";
 import { appendDiagLog } from "../notifications/diagnosticsLog";
 
-export const INCOMING_CALL_CHANNEL_ID = "incoming_calls_v2";
+export const INCOMING_CALL_CHANNEL_ID = "incoming_calls_v4";
 const PENDING_CALL_ACTION_KEY = "@requin:pendingCallAction";
 const PENDING_ACTION_TTL_MS = 60000;
 
 let cachedNotifee = undefined;
 let channelCreated = false;
 let pendingCallActionMem = null;
+const handledAcceptKeys = new Set();
+
+function markAcceptHandledOnce(key) {
+  const clean = String(key || "").trim();
+  if (!clean) return true;
+  if (handledAcceptKeys.has(clean)) return false;
+  if (handledAcceptKeys.size >= 50) {
+    const oldest = handledAcceptKeys.values().next().value;
+    if (oldest) handledAcceptKeys.delete(oldest);
+  }
+  handledAcceptKeys.add(clean);
+  return true;
+}
 
 function logCallPush(msg) {
   if (typeof __DEV__ !== "undefined" && __DEV__) {
@@ -56,11 +69,13 @@ export async function ensureIncomingCallChannel() {
   const notifee = mod.default;
   const { AndroidImportance, AndroidVisibility } = mod;
   try {
+    await notifee.deleteChannel?.("incoming_calls_v2")?.catch?.(() => {});
+    await notifee.deleteChannel?.("incoming_calls_v3")?.catch?.(() => {});
     await notifee.createChannel({
       id: INCOMING_CALL_CHANNEL_ID,
       name: "Incoming Calls",
       importance: AndroidImportance.HIGH,
-      sound: "default",
+      sound: "ringtone",
       vibration: true,
       vibrationPattern: [300, 800, 600, 800],
       visibility: AndroidVisibility.PUBLIC,
@@ -127,10 +142,11 @@ export async function displayIncomingCallNotification(payload = {}) {
         channelId: INCOMING_CALL_CHANNEL_ID,
         category: AndroidCategory.CALL,
         importance: AndroidImportance.HIGH,
+        sound: "ringtone",
         loopSound: true,
         ongoing: true,
         autoCancel: false,
-        timeoutAfter: safeTtlMs,
+        timeoutAfter: Math.min(40000, safeTtlMs),
         color: "#00A884",
         fullScreenAction: { id: "default", launchActivity: "default" },
         pressAction: { id: "default", launchActivity: "default" },
@@ -169,11 +185,12 @@ export async function displayIncomingCallNotification(payload = {}) {
   }
 }
 
-export async function cancelIncomingCallNotification(callerId = "") {
+export async function cancelIncomingCallNotification(callerId = "", payload = null) {
   const mod = getNotifee();
   if (!mod) return;
   const notifee = mod.default;
   const cleanCallerId = String(callerId || "").trim();
+  let hadRingingNotification = false;
   try {
     if (cleanCallerId) {
       await notifee.cancelNotification(getCallNotificationId(cleanCallerId));
@@ -182,10 +199,43 @@ export async function cancelIncomingCallNotification(callerId = "") {
     for (const item of displayed || []) {
       const d = item?.notification?.data;
       if (d?.type === "call" && (!cleanCallerId || String(d?.callerId || "") === cleanCallerId)) {
+        hadRingingNotification = true;
         if (item?.id) {
           await notifee.cancelNotification(item.id);
         }
       }
+    }
+    const reason = String(payload?.reason || "").trim().toLowerCase();
+    const shouldShowMissed =
+      Boolean(payload) &&
+      reason !== "handled-elsewhere" &&
+      reason !== "accepted" &&
+      reason !== "declined" &&
+      (hadRingingNotification || reason === "cancelled" || reason === "timeout");
+
+    if (shouldShowMissed) {
+      const callType = payload?.callType === "video" ? "video" : "voice";
+      const callerName = String(payload?.callerName || "Missed call").trim();
+      const convId = String(payload?.conversationId || cleanCallerId || "").trim();
+      await notifee.displayNotification({
+        id: `missed-${convId || Date.now()}`,
+        title: callerName,
+        body: callType === "video" ? "Missed video call" : "Missed voice call",
+        data: {
+          type: "message",
+          conversationId: convId,
+          conversationType: "dm",
+          conversationName: callerName,
+        },
+        android: {
+          channelId: "messages_v3",
+          importance: mod.AndroidImportance.HIGH,
+          sound: "default",
+          autoCancel: true,
+          color: "#00A884",
+          pressAction: { id: "open", launchActivity: "default" },
+        },
+      });
     }
     logCallPush("cancelled");
   } catch {
@@ -332,7 +382,27 @@ export async function handleNotifeeEvent({ type, detail }) {
   }
 
   if (type === EventType.ACTION_PRESS && pressId === "accept") {
+    const acceptKey = String(
+      notifData.callId || notifData.callMessageId || notifData.callerId || ""
+    ).trim();
+    if (!markAcceptHandledOnce(acceptKey)) {
+      appendDiagLog({
+        source: "callNotif",
+        event: "accept-deduped",
+        type: "call",
+        testId: acceptKey,
+        ok: true,
+      });
+      return;
+    }
     logCallUi("press id=accept");
+    appendDiagLog({
+      source: "callNotif",
+      event: "accept-pressed",
+      type: "call",
+      testId: acceptKey,
+      ok: true,
+    });
     await setPendingCallAction({
       action: "accept",
       callerId: notifData.callerId,

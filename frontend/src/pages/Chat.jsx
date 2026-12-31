@@ -59,6 +59,8 @@ import {
   host,
   notificationsRoute,
   clearChatRoute,
+  chatPreferencesRoute,
+  updateChatPreferenceRoute,
   voiceCallRoute,
   videoCallRoute,
   markDeliveredRoute,
@@ -206,6 +208,9 @@ export default function Chat() {
   const [groupCameraOff, setGroupCameraOff] = useState(false);
   const [incomingGroupCall, setIncomingGroupCall] = useState(null);
   const [activeGroupCallStatus, setActiveGroupCallStatus] = useState(null);
+  const [convPrefs, setConvPrefs] = useState({});
+  const convPrefsRef = useRef({});
+  convPrefsRef.current = convPrefs;
   const groupCallRef = useRef(null);
   const groupParticipantsRef = useRef([]);
   const groupLocalStreamRef = useRef(null);
@@ -271,6 +276,49 @@ export default function Chat() {
     initCallAudioUnlock();
     return initNotificationAudioUnlock();
   }, []);
+
+  useEffect(() => {
+    if (!currentUser) return;
+    axios
+      .get(chatPreferencesRoute)
+      .then((res) => {
+        const list = Array.isArray(res.data?.data) ? res.data.data : [];
+        const map = {};
+        for (const p of list) {
+          if (p?.conversationType && p?.conversationId) {
+            map[`${p.conversationType}:${p.conversationId}`] = p;
+          }
+        }
+        setConvPrefs(map);
+      })
+      .catch(() => {});
+  }, [currentUser]);
+
+  const handleUpdateConvPref = useCallback(
+    async ({ conversationType, conversationId, pinned, muteDuration, theme: nextTheme }) => {
+      if (!conversationType || !conversationId) return;
+      try {
+        const body = {};
+        if (pinned !== undefined) body.pinned = Boolean(pinned);
+        if (muteDuration !== undefined) body.muteDuration = muteDuration;
+        if (nextTheme !== undefined) body.theme = nextTheme;
+        const res = await axios.put(
+          updateChatPreferenceRoute(conversationType, conversationId),
+          body
+        );
+        const updated = res.data?.data;
+        if (updated) {
+          setConvPrefs((prev) => ({
+            ...prev,
+            [`${updated.conversationType}:${updated.conversationId}`]: updated,
+          }));
+        }
+      } catch (err) {
+        toast.error(err?.response?.data?.msg || "Could not update chat preference");
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     if (!currentUser) return;
@@ -923,6 +971,15 @@ export default function Chat() {
       }
     };
 
+    const onPrefsUpdated = (pref) => {
+      if (!pref?.conversationType || !pref?.conversationId) return;
+      setConvPrefs((prev) => ({
+        ...prev,
+        [`${pref.conversationType}:${pref.conversationId}`]: pref,
+      }));
+    };
+
+    sock.on("conversation:prefs-updated", onPrefsUpdated);
     sock.on("connect", handleConnect);
     sock.on("disconnect", handleDisconnect);
     sock.io.on("reconnect_attempt", handleReconnectAttempt);
@@ -960,6 +1017,7 @@ export default function Chat() {
     }
 
     return () => {
+      sock.off("conversation:prefs-updated", onPrefsUpdated);
       sock.off("connect", handleConnect);
       sock.off("disconnect", handleDisconnect);
       sock.io.off("reconnect_attempt", handleReconnectAttempt);
@@ -1909,6 +1967,49 @@ export default function Chat() {
 
   useEffect(() => {
     if (!currentUser) return;
+    axios
+      .get(chatPreferencesRoute)
+      .then((res) => {
+        const list = Array.isArray(res.data?.data) ? res.data.data : [];
+        const map = {};
+        for (const p of list) {
+          if (p?.conversationType && p?.conversationId) {
+            map[`${p.conversationType}:${p.conversationId}`] = p;
+          }
+        }
+        setConvPrefs(map);
+      })
+      .catch(() => {});
+  }, [currentUser]);
+
+  const handleUpdateConvPref = useCallback(
+    async ({ conversationType, conversationId, pinned, muteDuration, theme: nextTheme }) => {
+      if (!conversationType || !conversationId) return;
+      try {
+        const body = {};
+        if (pinned !== undefined) body.pinned = Boolean(pinned);
+        if (muteDuration !== undefined) body.muteDuration = muteDuration;
+        if (nextTheme !== undefined) body.theme = nextTheme;
+        const res = await axios.put(
+          updateChatPreferenceRoute(conversationType, conversationId),
+          body
+        );
+        const updated = res.data?.data;
+        if (updated) {
+          setConvPrefs((prev) => ({
+            ...prev,
+            [`${updated.conversationType}:${updated.conversationId}`]: updated,
+          }));
+        }
+      } catch (err) {
+        toast.error(err?.response?.data?.msg || "Could not update chat preference");
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!currentUser) return;
     writeSidebarCache(
       {
         groups: groupChats,
@@ -2352,7 +2453,21 @@ export default function Chat() {
           notif.type === "group_voice_call" ||
           notif.type === "group_video_call";
 
-        if (!isCallNotif) {
+        const convTypeKey =
+          notif.type === "group"
+            ? "group"
+            : notif.type === "channel"
+            ? "channel"
+            : "dm";
+        const prefEntry =
+          convPrefsRef.current[`${convTypeKey}:${String(notif.conversationId || "")}`];
+        const mutedUntilTs = prefEntry?.mutedUntil
+          ? new Date(prefEntry.mutedUntil).getTime()
+          : 0;
+        const isMutedChat =
+          !isCallNotif && Number.isFinite(mutedUntilTs) && mutedUntilTs > Date.now();
+
+        if (!isCallNotif && !isMutedChat) {
           const now = Date.now();
           if (now - lastNotifSoundRef.current >= 1500) {
             lastNotifSoundRef.current = now;
@@ -2369,22 +2484,24 @@ export default function Chat() {
             ? `${notif.senderName} in #${notif.conversationName || "channel"}`
             : notif.senderName;
 
-        showForegroundSystemNotification({
-          title,
-          body: notif.preview || "New message",
-          icon: notif.senderAvatar || "/favicon.ico",
-          tag: `${notif.type}:${notif.conversationId}`,
-          data: {
-            notificationId: String(notif._id),
-            messageId: notif.messageId ? String(notif.messageId) : "",
-            type: notif.type,
-            conversationId: String(notif.conversationId),
-            conversationName: notif.conversationName || "",
-            senderId: String(notif.senderId || ""),
-            senderName: notif.senderName || "",
-          },
-          onClick: () => openNotificationTarget(notif),
-        });
+        if (!isMutedChat) {
+          showForegroundSystemNotification({
+            title,
+            body: notif.preview || "New message",
+            icon: notif.senderAvatar || "/favicon.ico",
+            tag: `${notif.type}:${notif.conversationId}`,
+            data: {
+              notificationId: String(notif._id),
+              messageId: notif.messageId ? String(notif.messageId) : "",
+              type: notif.type,
+              conversationId: String(notif.conversationId),
+              conversationName: notif.conversationName || "",
+              senderId: String(notif.senderId || ""),
+              senderName: notif.senderName || "",
+            },
+            onClick: () => openNotificationTarget(notif),
+          });
+        }
       }
     };
 
@@ -3178,6 +3295,8 @@ export default function Chat() {
             onLoadMoreContacts={loadMoreContacts}
             refreshKey={refreshKey}
             onGroupsLoaded={setGroupChats}
+            convPrefs={convPrefs}
+            onUpdateConvPref={handleUpdateConvPref}
             onClearChatRequest={(type, item) =>
               setClearTarget({
                 conversationType: type,
@@ -3320,6 +3439,8 @@ export default function Chat() {
               jumpToMessageId={jumpToMessageId}
               onClearJumpToMessage={handleClearJumpToMessage}
               onChatCleared={handleConversationCleared}
+              convPrefs={convPrefs}
+              onUpdateConvPref={handleUpdateConvPref}
             />
           </Suspense>
         )}

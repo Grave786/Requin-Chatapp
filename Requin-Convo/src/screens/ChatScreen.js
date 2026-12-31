@@ -49,6 +49,13 @@ import {
 } from "../utils/messageCache";
 import ChatHeader from "../components/ChatHeader";
 import ChatMenu from "../components/ChatMenu";
+import ChatThemeModal from "../components/ChatThemeModal";
+import {
+  getConversationPref,
+  saveConversationPreference,
+  subscribeConversationPrefs,
+} from "../state/chatPrefsStore";
+import { resolveChatTheme } from "../theme/chatThemes";
 import ChatSearchBar from "../components/ChatSearchBar";
 import ChatSkeleton from "../components/ChatSkeleton";
 import SelectionBar from "../components/SelectionBar";
@@ -211,6 +218,8 @@ export default function ChatScreen({ route, navigation }) {
   const [scrolledUnreadCount, setScrolledUnreadCount] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuAnchor, setMenuAnchor] = useState(null);
+  const [themeModalOpen, setThemeModalOpen] = useState(false);
+  const [convPref, setConvPref] = useState(() => getConversationPref(type, cid));
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState([]);
@@ -1912,6 +1921,23 @@ export default function ChatScreen({ route, navigation }) {
     setScrolledUnreadCount(0);
   }, [hasMoreNewer, loadInitial]);
 
+  useEffect(() => {
+    setConvPref(getConversationPref(type, cid));
+    return subscribeConversationPrefs(() => {
+      setConvPref(getConversationPref(type, cid));
+    });
+  }, [type, cid]);
+
+  const resolvedChatTheme = useMemo(
+    () =>
+      resolveChatTheme({
+        colorId: convPref?.theme?.colorId || "default",
+        wallpaperId: convPref?.theme?.wallpaperId || "none",
+        baseTheme: theme,
+      }),
+    [convPref?.theme?.colorId, convPref?.theme?.wallpaperId, theme]
+  );
+
   const typingText =
     typingUsers.length > 0
       ? isDm
@@ -1928,7 +1954,7 @@ export default function ChatScreen({ route, navigation }) {
     <View
       style={[
         styles.container,
-        { backgroundColor: theme.chatBg },
+        { backgroundColor: resolvedChatTheme.chatBg },
       ]}
     >
       <StatusBar
@@ -2366,7 +2392,28 @@ export default function ChatScreen({ route, navigation }) {
         onClose={() => setMenuOpen(false)}
         onSearch={() => setSearchOpen(true)}
         onChatInfo={handleOpenChatInfo}
+        onChatTheme={() => setThemeModalOpen(true)}
         onClearChat={handleClearChat}
+      />
+
+      <ChatThemeModal
+        visible={themeModalOpen}
+        initialColorId={convPref?.theme?.colorId || "default"}
+        initialWallpaperId={convPref?.theme?.wallpaperId || "none"}
+        onClose={() => setThemeModalOpen(false)}
+        onSave={({ colorId, wallpaperId }) =>
+          saveConversationPreference({
+            conversationType: type,
+            conversationId: cid,
+            theme: { colorId, wallpaperId },
+          }).catch((err) => {
+            showAlert({
+              type: "danger",
+              title: "Could not save theme",
+              message: getFriendlyError(err),
+            });
+          })
+        }
       />
 
       <MessageInfoSheet

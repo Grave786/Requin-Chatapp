@@ -15,6 +15,7 @@ import { useTheme } from "../theme/theme";
 import { getDevicePrefsApi } from "../api/devices";
 import { getDeviceId } from "../notifications/pushClient";
 import { subscribeInAppBanner } from "../state/unreadStore";
+import { isConversationMuted } from "../state/chatPrefsStore";
 import { stripRichText } from "../utils/richText";
 import { toId } from "../utils/format";
 import Avatar from "./Avatar";
@@ -89,6 +90,7 @@ export default function InAppBanner({ navigationRef, callActive = false }) {
       if (AppState.currentState !== "active") return;
       if (callActiveRef.current) return;
       if (prefsRef.current?.messages === false) return;
+      if (isConversationMuted(payload.type || "dm", payload.conversationId)) return;
 
       try {
         const route = navigationRef?.current?.getCurrentRoute?.() || navigationRef?.getCurrentRoute?.();

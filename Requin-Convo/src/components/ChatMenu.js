@@ -22,6 +22,7 @@ export default function ChatMenu({
   onClose,
   onSearch,
   onChatInfo,
+  onChatTheme,
   onClearChat,
 }) {
   const insets = useSafeAreaInsets();
@@ -54,6 +55,13 @@ export default function ChatMenu({
       label: "Chat info",
       icon: "information-circle-outline",
       onPress: onChatInfo,
+      danger: false,
+    },
+    {
+      key: "theme",
+      label: "Chat theme",
+      icon: "color-palette-outline",
+      onPress: onChatTheme,
       danger: false,
     },
     {
