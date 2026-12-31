@@ -9,6 +9,7 @@ import {
   getNotifee,
 } from "../calls/callNotifications";
 import { showMessageNotification } from "./messageNotifications";
+import { appendDiagLog } from "./diagnosticsLog";
 
 export const CALL_PUSH_TASK = "REQUIN-CALL-PUSH-TASK";
 
@@ -87,11 +88,25 @@ export function registerBackgroundNotificationTask() {
           }
           const payload = parseTaskDataPayload(data);
           const msgType = String(payload?.type || "").trim();
+          const testId = String(payload?.testId || payload?.callId || payload?.messageId || "").trim();
           if (!msgType) {
             console.warn("[push] bg task skipped: missing payload type");
+            appendDiagLog({
+              source: "bgTask",
+              event: "push-received",
+              ok: false,
+              detail: "missing payload type",
+            });
             return;
           }
           logBgPush(`data type=${msgType}`);
+          appendDiagLog({
+            source: "bgTask",
+            event: "push-received",
+            type: msgType,
+            testId,
+            ok: true,
+          });
 
           if (msgType === "call") {
             await displayIncomingCallNotification(payload);
@@ -105,6 +120,12 @@ export function registerBackgroundNotificationTask() {
           }
         } catch (err) {
           console.warn("[push] bg task failed:", err?.name, err?.message);
+          appendDiagLog({
+            source: "bgTask",
+            event: "bg-task-error",
+            ok: false,
+            detail: `${err?.name || "Error"}: ${err?.message || "unknown"}`,
+          });
         }
       });
     }

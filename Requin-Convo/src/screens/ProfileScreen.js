@@ -28,6 +28,7 @@ import { formatBytes } from "../utils/format";
 import ScreenHeader from "../components/ScreenHeader";
 import Avatar from "../components/Avatar";
 import { SettingsRow, SettingsSection } from "../components/SettingsRow";
+import { hasDiagnosticsPermission } from "./DiagnosticsScreen";
 
 const MAX_AVATAR_BYTES = 5 * 1024 * 1024; // 5 MB (matches web)
 
@@ -365,8 +366,19 @@ export default function ProfileScreen({ navigation }) {
             title="Notifications"
             showChevron
             onPress={() => navigation?.navigate("NotificationSettings")}
-            isLast
+            isLast={!hasDiagnosticsPermission(user)}
           />
+          {hasDiagnosticsPermission(user) ? (
+            <SettingsRow
+              icon="pulse"
+              iconBg="#0284C7"
+              title="Diagnostics"
+              subtitle="Push & call health"
+              showChevron
+              onPress={() => navigation?.navigate("Diagnostics")}
+              isLast
+            />
+          ) : null}
         </SettingsSection>
 
         {isSuperAdmin ? (

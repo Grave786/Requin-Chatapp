@@ -3,6 +3,9 @@ const mongoose = require("mongoose");
 const DeviceToken = require("../models/DeviceTokenModel");
 const {
   ensureFcmDiagnostics,
+  getLastPushAttempt,
+  hasUserForegroundDevice,
+  isDeviceForeground,
   sendFcmTestPush,
 } = require("../utils/notificationService");
 const {
@@ -259,6 +262,10 @@ const getDeviceStatus = async (req, res) => {
       : null;
 
     const fcmDiag = await ensureFcmDiagnostics();
+    const targetDevice = matched || docs[0] || null;
+    const foreground = deviceId
+      ? isDeviceForeground(deviceId)
+      : hasUserForegroundDevice(userId);
 
     return res.status(200).json({
       fcmConfigured: fcmDiag.fcmConfigured,
@@ -268,6 +275,9 @@ const getDeviceStatus = async (req, res) => {
       fcmApiCode: fcmDiag.fcmApiCode,
       tokenCount: docs.length,
       thisDeviceRegistered: Boolean(matched),
+      lastRegistrationAt: targetDevice?.lastSeenAt || null,
+      dataMessages: Boolean(targetDevice?.capabilities?.dataMessages),
+      foreground: Boolean(foreground),
       devices: docs.map((d) => ({
         deviceId: String(d.deviceId || ""),
         platform: String(d.platform || "android"),
@@ -277,7 +287,8 @@ const getDeviceStatus = async (req, res) => {
           callUi: Boolean(d.capabilities?.callUi),
         },
       })),
-      prefs: matched?.prefs || docs[0]?.prefs || DEFAULT_PREFS,
+      prefs: targetDevice?.prefs || DEFAULT_PREFS,
+      lastPushAttempt: getLastPushAttempt(userId),
       lastTest: lastTestByUser.get(userId) || null,
     });
   } catch (err) {
@@ -305,6 +316,11 @@ const sendTestPush = async (req, res) => {
     }
 
     const deviceId = cleanStr(req.body?.deviceId, 128);
+    const pushType =
+      cleanStr(req.body?.type || "message", 20).toLowerCase() === "call"
+        ? "call"
+        : "message";
+    const testId = cleanStr(req.body?.testId, 64) || `test-${Date.now()}`;
     const rawDelay = Number(req.body?.delaySec);
     const delaySec = Number.isFinite(rawDelay)
       ? Math.max(0, Math.min(10, Math.round(rawDelay)))
@@ -316,11 +332,20 @@ const sendTestPush = async (req, res) => {
     }
 
     const runSend = async () => {
-      const docs = await DeviceToken.find(query).select("token -_id").lean();
-      const tokens = docs.map((d) => d.token).filter(Boolean);
-      const result = await sendFcmTestPush({ tokens });
+      const docs = await DeviceToken.find(query)
+        .select("token capabilities -_id")
+        .lean();
+      const result = await sendFcmTestPush({
+        userId,
+        docs,
+        type: pushType,
+        testId,
+        callerName: req.identity?.name || "Test Caller",
+      });
       const record = {
         at: new Date().toISOString(),
+        type: result.type,
+        testId: result.testId,
         sent: result.sent,
         failed: result.failed,
         errorCodes: result.errorCodes,
@@ -329,7 +354,9 @@ const sendTestPush = async (req, res) => {
       return {
         ok: result.fcmConfigured && result.sent > 0,
         fcmConfigured: result.fcmConfigured,
-        tokensFound: tokens.length,
+        type: result.type,
+        testId: result.testId,
+        tokensFound: docs.filter((d) => d?.token).length,
         sent: result.sent,
         failed: result.failed,
         errorCodes: result.errorCodes,

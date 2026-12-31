@@ -11,7 +11,7 @@ import {
   ChevronRight,
   Building2,
 } from "lucide-react";
-import { adminUsersRoute } from "../utilis/APIRoutes";
+import { adminUsersRoute, adminUserDiagnosticsRoute } from "../utilis/APIRoutes";
 import {
   Avatar,
   IconButton,
@@ -23,6 +23,31 @@ import {
 const PAGE_SIZE = 20;
 
 function UsersTableSkeleton() {
+  const handleToggleDiagnostics = async (targetUser) => {
+    const uid = String(targetUser?._id || "");
+    if (!uid || togglingDiagId === uid) return;
+    const nextEnabled = !targetUser.diagnosticsEnabled;
+    setTogglingDiagId(uid);
+    try {
+      await axios.put(adminUserDiagnosticsRoute(uid), { enabled: nextEnabled });
+      setUsers((prev) =>
+        prev.map((item) =>
+          String(item._id) === uid
+            ? { ...item, diagnosticsEnabled: nextEnabled }
+            : item
+        )
+      );
+    } catch (err) {
+      setError(
+        err?.response?.data?.msg ||
+          err?.response?.data?.message ||
+          "Failed to update diagnostics permission."
+      );
+    } finally {
+      setTogglingDiagId("");
+    }
+  };
+
   return (
     <div className="space-y-2.5 p-4" aria-label="Loading users">
       {Array.from({ length: 8 }).map((_, idx) => (
@@ -57,6 +82,7 @@ const GetAllUsers = ({ embedded = false }) => {
   const [total, setTotal] = useState(0);
   const [totalPages, setTotalPages] = useState(1);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [togglingDiagId, setTogglingDiagId] = useState("");
 
   const abortRef = useRef(null);
 
@@ -65,7 +91,32 @@ const GetAllUsers = ({ embedded = false }) => {
       setDebouncedSearch(searchInput.trim());
       setPage(1);
     }, 300);
-    return () => clearTimeout(timer);
+    const handleToggleDiagnostics = async (targetUser) => {
+    const uid = String(targetUser?._id || "");
+    if (!uid || togglingDiagId === uid) return;
+    const nextEnabled = !targetUser.diagnosticsEnabled;
+    setTogglingDiagId(uid);
+    try {
+      await axios.put(adminUserDiagnosticsRoute(uid), { enabled: nextEnabled });
+      setUsers((prev) =>
+        prev.map((item) =>
+          String(item._id) === uid
+            ? { ...item, diagnosticsEnabled: nextEnabled }
+            : item
+        )
+      );
+    } catch (err) {
+      setError(
+        err?.response?.data?.msg ||
+          err?.response?.data?.message ||
+          "Failed to update diagnostics permission."
+      );
+    } finally {
+      setTogglingDiagId("");
+    }
+  };
+
+  return () => clearTimeout(timer);
   }, [searchInput]);
 
   const fetchUsers = useCallback(async () => {
@@ -117,10 +168,60 @@ const GetAllUsers = ({ embedded = false }) => {
 
   useEffect(() => {
     fetchUsers();
-    return () => {
+    const handleToggleDiagnostics = async (targetUser) => {
+    const uid = String(targetUser?._id || "");
+    if (!uid || togglingDiagId === uid) return;
+    const nextEnabled = !targetUser.diagnosticsEnabled;
+    setTogglingDiagId(uid);
+    try {
+      await axios.put(adminUserDiagnosticsRoute(uid), { enabled: nextEnabled });
+      setUsers((prev) =>
+        prev.map((item) =>
+          String(item._id) === uid
+            ? { ...item, diagnosticsEnabled: nextEnabled }
+            : item
+        )
+      );
+    } catch (err) {
+      setError(
+        err?.response?.data?.msg ||
+          err?.response?.data?.message ||
+          "Failed to update diagnostics permission."
+      );
+    } finally {
+      setTogglingDiagId("");
+    }
+  };
+
+  return () => {
       if (abortRef.current) abortRef.current.abort();
     };
   }, [fetchUsers, reloadNonce]);
+
+  const handleToggleDiagnostics = async (targetUser) => {
+    const uid = String(targetUser?._id || "");
+    if (!uid || togglingDiagId === uid) return;
+    const nextEnabled = !targetUser.diagnosticsEnabled;
+    setTogglingDiagId(uid);
+    try {
+      await axios.put(adminUserDiagnosticsRoute(uid), { enabled: nextEnabled });
+      setUsers((prev) =>
+        prev.map((item) =>
+          String(item._id) === uid
+            ? { ...item, diagnosticsEnabled: nextEnabled }
+            : item
+        )
+      );
+    } catch (err) {
+      setError(
+        err?.response?.data?.msg ||
+          err?.response?.data?.message ||
+          "Failed to update diagnostics permission."
+      );
+    } finally {
+      setTogglingDiagId("");
+    }
+  };
 
   return (
     <div className={`flex flex-col min-h-0 flex-1 ${embedded ? "" : "rq-app h-screen"}`}>
@@ -235,6 +336,7 @@ const GetAllUsers = ({ embedded = false }) => {
                 <th className="py-3 px-4 font-semibold">Department</th>
                 <th className="py-3 px-4 font-semibold">Status</th>
                 <th className="py-3 px-4 font-semibold">Chat Access</th>
+                <th className="py-3 px-4 font-semibold">Diagnostics</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-rq-line text-sm">
@@ -242,7 +344,32 @@ const GetAllUsers = ({ embedded = false }) => {
                 const isActiveStatus =
                   String(u.status || "").toLowerCase() === "active";
                 const hasChatAccess = u.chatAccess === "active";
-                return (
+                const handleToggleDiagnostics = async (targetUser) => {
+    const uid = String(targetUser?._id || "");
+    if (!uid || togglingDiagId === uid) return;
+    const nextEnabled = !targetUser.diagnosticsEnabled;
+    setTogglingDiagId(uid);
+    try {
+      await axios.put(adminUserDiagnosticsRoute(uid), { enabled: nextEnabled });
+      setUsers((prev) =>
+        prev.map((item) =>
+          String(item._id) === uid
+            ? { ...item, diagnosticsEnabled: nextEnabled }
+            : item
+        )
+      );
+    } catch (err) {
+      setError(
+        err?.response?.data?.msg ||
+          err?.response?.data?.message ||
+          "Failed to update diagnostics permission."
+      );
+    } finally {
+      setTogglingDiagId("");
+    }
+  };
+
+  return (
                   <tr
                     key={u._id}
                     className="hover:bg-rq-hover transition-colors"
@@ -288,6 +415,32 @@ const GetAllUsers = ({ embedded = false }) => {
                       >
                         {hasChatAccess ? `${u.chatRole || "user"}` : "No access"}
                       </span>
+                    </td>
+                    <td className="py-3 px-4 whitespace-nowrap">
+                      {u.chatRole === "super_admin" ? (
+                        <span className="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium bg-rq-accent-soft text-rq-accent">
+                          Always on
+                        </span>
+                      ) : !hasChatAccess ? (
+                        <span className="text-xs text-rq-muted">—</span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={togglingDiagId === String(u._id)}
+                          onClick={() => handleToggleDiagnostics(u)}
+                          className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium transition ${
+                            u.diagnosticsEnabled
+                              ? "bg-rq-accent text-white hover:opacity-90"
+                              : "bg-rq-elevated text-rq-muted border border-rq-line hover:text-rq-text"
+                          } disabled:opacity-50`}
+                        >
+                          {togglingDiagId === String(u._id)
+                            ? "Saving..."
+                            : u.diagnosticsEnabled
+                            ? "Enabled"
+                            : "Off"}
+                        </button>
+                      )}
                     </td>
                   </tr>
                 );

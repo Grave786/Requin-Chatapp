@@ -1,6 +1,10 @@
 const express = require("express");
 const router = express.Router();
-const { verifyToken, requireChatAdmin, requireSuperAdmin } = require("../middleware/authMiddleware");
+const {
+  verifyToken,
+  requirePermission,
+  requireSuperAdmin,
+} = require("../middleware/authMiddleware");
 const { createRateLimiter } = require("../middleware/rateLimitMiddleware");
 const {
   registerDevice,
@@ -35,8 +39,8 @@ router.post("/register", registerDevice);
 router.delete("/unregister", unregisterDevice);
 router.get("/prefs", getDevicePrefs);
 router.put("/prefs", updateDevicePrefs);
-router.get("/status", requireChatAdmin, getDeviceStatus);
-router.post("/test-push", requireChatAdmin, testPushRateLimiter, sendTestPush);
+router.get("/status", requirePermission("diagnostics:view"), getDeviceStatus);
+router.post("/test-push", requirePermission("diagnostics:view"), testPushRateLimiter, sendTestPush);
 
 router.get("/admin/summary", requireSuperAdmin, adminPushSummary);
 router.get("/admin/user/:userId", requireSuperAdmin, adminPushUser);

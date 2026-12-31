@@ -4,6 +4,7 @@ import { io } from "socket.io-client";
 import { API_URL } from "../config/env";
 import { PUSH_ENABLED } from "../config/features";
 import { getStoredUserProfile, getToken } from "../storage/secureStore";
+import { appendDiagLog } from "../notifications/diagnosticsLog";
 
 export const INCOMING_CALL_CHANNEL_ID = "incoming_calls_v2";
 const PENDING_CALL_ACTION_KEY = "@requin:pendingCallAction";
@@ -140,8 +141,23 @@ export async function displayIncomingCallNotification(payload = {}) {
     });
     logCallPush("call shown");
     logCallUi("shown");
+    appendDiagLog({
+      source: "callNotif",
+      event: "displayed",
+      type: "call",
+      testId: String(payload.testId || payload.callId || payload.callMessageId || ""),
+      ok: true,
+    });
     return true;
-  } catch {
+  } catch (err) {
+    appendDiagLog({
+      source: "callNotif",
+      event: "display",
+      type: "call",
+      testId: String(payload.testId || payload.callId || payload.callMessageId || ""),
+      ok: false,
+      detail: `${err?.name || "Error"}: ${err?.message || "call display failed"}`,
+    });
     return false;
   }
 }

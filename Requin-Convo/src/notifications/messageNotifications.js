@@ -10,6 +10,7 @@ import {
   markMessagesDeliveredHeadless,
   sendTextMessage,
 } from "../api/messages";
+import { appendDiagLog } from "./diagnosticsLog";
 
 export const MESSAGE_CHANNEL_ID = "messages_v3";
 const MSG_STORAGE_PREFIX = "rq:notif:";
@@ -148,14 +149,33 @@ async function displayConversationNotification({
   conversationName = "",
   senderName = "",
   lines = [],
+  testId = "",
 }) {
   const mod = getNotifee();
   if (!mod || !conversationId || !lines.length) {
     console.warn("[push] displayConversationNotification skipped: missing mod/id/lines");
+    appendDiagLog({
+      source: "messageNotif",
+      event: "display",
+      type: "message",
+      testId,
+      ok: false,
+      detail: "missing mod/id/lines",
+    });
     return false;
   }
   const okChannel = await ensureMessageChannel();
-  if (!okChannel) return false;
+  if (!okChannel) {
+    appendDiagLog({
+      source: "messageNotif",
+      event: "display",
+      type: "message",
+      testId,
+      ok: false,
+      detail: "message channel failed",
+    });
+    return false;
+  }
 
   const notifee = mod.default;
   const { AndroidImportance, AndroidStyle } = mod;
@@ -220,6 +240,13 @@ async function displayConversationNotification({
     });
     await refreshSummaryNotification();
     logMsgNotif("shown");
+    appendDiagLog({
+      source: "messageNotif",
+      event: "displayed",
+      type: "message",
+      testId,
+      ok: true,
+    });
     return true;
   } catch (err) {
     console.warn(
@@ -227,6 +254,14 @@ async function displayConversationNotification({
       err?.name,
       err?.message
     );
+    appendDiagLog({
+      source: "messageNotif",
+      event: "display",
+      type: "message",
+      testId,
+      ok: false,
+      detail: `${err?.name || "Error"}: ${err?.message || "display failed"}`,
+    });
     return false;
   }
 }
@@ -295,6 +330,7 @@ export async function showMessageNotification(data = {}) {
     conversationName: String(data?.conversationName || ""),
     senderName,
     lines: nextLines,
+    testId: String(data?.testId || messageId || ""),
   });
 }
 

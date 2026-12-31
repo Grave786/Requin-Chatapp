@@ -5,6 +5,7 @@ import { registerDeviceApi, unregisterDeviceApi } from "../api/devices";
 import { getNotifications, PUSH_ENABLED } from "../config/features";
 import { getBackgroundCapabilities } from "./backgroundTask";
 import { ensureMessageChannel, MESSAGE_CHANNEL_ID } from "./messageNotifications";
+import { appendDiagLog } from "./diagnosticsLog";
 
 export { getNotifications, PUSH_ENABLED };
 
@@ -289,10 +290,23 @@ export async function registerDevice({
           AsyncStorage.setItem(regKey, String(Date.now())),
         ]);
         logPushDev(`register trigger=${effectiveTrigger} result=ok`);
+        appendDiagLog({
+          source: "register",
+          event: "device-registered",
+          type: effectiveTrigger,
+          ok: true,
+        });
         return true;
       } catch (err) {
         const status = err?.response?.status ?? 0;
         logPushDev(`register trigger=${effectiveTrigger} result=failed status=${status}`);
+        appendDiagLog({
+          source: "register",
+          event: "device-register-failed",
+          type: effectiveTrigger,
+          ok: false,
+          detail: `status=${status} ${err?.message || ""}`,
+        });
         if (attempt < RETRY_DELAYS_MS.length) {
           await new Promise((r) => setTimeout(r, RETRY_DELAYS_MS[attempt]));
         }

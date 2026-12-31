@@ -212,6 +212,29 @@ function getFcmProjectId() {
 
 const FOREGROUND_FRESH_MS = 45000;
 const deviceForegroundMap = new Map(); // deviceId -> { userId, foreground, socketId, updatedAt }
+const lastPushByUser = new Map(); // userId -> { at, type, sent, failed, errorCode, skipReason }
+
+function recordPushAttempt(userId, { type = "message", sent = 0, failed = 0, errorCodes = [], skipReason = null } = {}) {
+  const uid = String(userId || "").trim();
+  if (!uid) return;
+  const firstCode =
+    Array.isArray(errorCodes) && errorCodes.length > 0
+      ? String(errorCodes[0] || "").trim() || null
+      : null;
+  lastPushByUser.set(uid, {
+    at: new Date().toISOString(),
+    type: String(type || "message"),
+    sent: Number(sent || 0),
+    failed: Number(failed || 0),
+    errorCode: firstCode,
+    skipReason: skipReason ? String(skipReason) : null,
+  });
+}
+
+function getLastPushAttempt(userId) {
+  const uid = String(userId || "").trim();
+  return uid ? lastPushByUser.get(uid) || null : null;
+}
 
 function setDeviceForeground(deviceId, userId, socketId, foreground) {
   const did = String(deviceId || "").trim();
@@ -498,6 +521,9 @@ async function sendFcmMessageNotifications({
     const noTokenRecipients = recipientIds.length - recipientsWithTokens;
 
     if (!deviceDocs.length) {
+      for (const rid of recipientIds) {
+        recordPushAttempt(rid, { type: "message", skipReason: "no-token" });
+      }
       logPushDispatch({
         kind: "message",
         recipients: recipientIds.length,
@@ -612,6 +638,23 @@ async function sendFcmMessageNotifications({
     const totalSent = results.reduce((s, r) => s + (r?.sent || 0), 0);
     const totalFailed = results.reduce((s, r) => s + (r?.failed || 0), 0);
     const allCodes = results.flatMap((r) => r?.errorCodes || []);
+    const skipReason =
+      totalSent === 0 && totalFailed === 0
+        ? skippedForeground > 0
+          ? "foreground"
+          : skippedPrefs > 0
+          ? "prefs-disabled"
+          : "no-token"
+        : null;
+    for (const rid of recipientIds) {
+      recordPushAttempt(rid, {
+        type: "message",
+        sent: totalSent,
+        failed: totalFailed,
+        errorCodes: allCodes,
+        skipReason,
+      });
+    }
     logPushDispatch({
       kind: "message",
       recipients: recipientIds.length,
@@ -668,6 +711,7 @@ async function sendFcmCallInvite({
       .select("token deviceId prefs capabilities")
       .lean();
     if (!docs.length) {
+      recordPushAttempt(uid, { type: "call", skipReason: "no-token" });
       logPushDispatch({
         kind: "call",
         sockets: socketCount,
@@ -702,6 +746,10 @@ async function sendFcmCallInvite({
 
     const eligibleCount = dataTokens.length + notifTokens.length;
     if (!eligibleCount) {
+      recordPushAttempt(uid, {
+        type: "call",
+        skipReason: skippedForeground > 0 ? "foreground" : skippedPrefs > 0 ? "prefs-disabled" : "no-token",
+      });
       logPushDispatch({
         kind: "call",
         sockets: socketCount,
@@ -775,6 +823,13 @@ async function sendFcmCallInvite({
     const totalSent = results.reduce((s, r) => s + (r?.sent || 0), 0);
     const totalFailed = results.reduce((s, r) => s + (r?.failed || 0), 0);
     const allCodes = results.flatMap((r) => r?.errorCodes || []);
+    recordPushAttempt(uid, {
+      type: "call",
+      sent: totalSent,
+      failed: totalFailed,
+      errorCodes: allCodes,
+      skipReason: null,
+    });
     logPushDispatch({
       kind: "call",
       sockets: socketCount,
@@ -882,6 +937,13 @@ async function sendFcmCallCancelled({
     const totalSent = results.reduce((s, r) => s + (r?.sent || 0), 0);
     const totalFailed = results.reduce((s, r) => s + (r?.failed || 0), 0);
     const allCodes = results.flatMap((r) => r?.errorCodes || []);
+    recordPushAttempt(uid, {
+      type: "call",
+      sent: totalSent,
+      failed: totalFailed,
+      errorCodes: allCodes,
+      skipReason: null,
+    });
     logPushDispatch({
       kind: "call-cancel",
       devices: docs.length,
@@ -1117,44 +1179,163 @@ async function ensureFcmDiagnostics() {
   return getFcmDiagnostics();
 }
 
-async function sendFcmTestPush({ tokens = [] }) {
+async function sendFcmTestPush({
+  userId = "",
+  tokens = [],
+  docs = [],
+  type = "message",
+  testId = "",
+  callerName = "Test Caller",
+}) {
   const messaging = getFcmMessaging();
+  const normalizedType = String(type || "message").toLowerCase() === "call" ? "call" : "message";
+  const resolvedTestId = String(testId || "").trim() || `test-${Date.now()}`;
+  const attemptType = `test:${normalizedType}`;
+
   if (!messaging) {
-    return { fcmConfigured: false, sent: 0, failed: 0, errorCodes: [] };
+    recordPushAttempt(userId, { type: attemptType, skipReason: "fcm-disabled" });
+    return { fcmConfigured: false, type: normalizedType, testId: resolvedTestId, sent: 0, failed: 0, errorCodes: [] };
   }
-  if (!Array.isArray(tokens) || tokens.length === 0) {
-    return { fcmConfigured: true, sent: 0, failed: 0, errorCodes: [] };
+
+  const deviceList = Array.isArray(docs) && docs.length > 0
+    ? docs.filter((d) => d?.token)
+    : (Array.isArray(tokens) ? tokens.filter(Boolean).map((token) => ({ token, capabilities: {} })) : []);
+
+  if (deviceList.length === 0) {
+    recordPushAttempt(userId, { type: attemptType, skipReason: "no-token" });
+    return { fcmConfigured: true, type: normalizedType, testId: resolvedTestId, sent: 0, failed: 0, errorCodes: [] };
   }
-  const res = await sendFcmMulticast({
-    tokens,
-    notification: {
-      title: "Requin Chat",
-      body: "Test notification",
-    },
-    data: {
-      type: "test",
-    },
-    android: {
-      priority: "high",
-      notification: {
-        channelId: "messages_v2",
-        sound: "default",
-      },
-    },
+
+  const ts = String(Date.now());
+  const tasks = [];
+
+  if (normalizedType === "call") {
+    const safeTtlMs = 40000;
+    const dataTokens = [];
+    const notifTokens = [];
+    for (const d of deviceList) {
+      if (d.capabilities?.callUi === true) dataTokens.push(d.token);
+      else notifTokens.push(d.token);
+    }
+    const data = {
+      type: "call",
+      callType: "voice",
+      callerId: String(userId || resolvedTestId),
+      callerName: String(callerName || "Test Caller"),
+      callerUsername: String(callerName || "Test Caller"),
+      callMessageId: resolvedTestId,
+      conversationId: resolvedTestId,
+      callId: resolvedTestId,
+      testId: resolvedTestId,
+      isTest: "1",
+      ts,
+      ttlMs: String(safeTtlMs),
+      ringDeadline: String(Date.now() + safeTtlMs),
+    };
+    if (dataTokens.length > 0) {
+      tasks.push(
+        sendFcmMulticast({
+          tokens: dataTokens,
+          data,
+          android: { priority: "high", ttl: safeTtlMs },
+        })
+      );
+    }
+    if (notifTokens.length > 0) {
+      tasks.push(
+        sendFcmMulticast({
+          tokens: notifTokens,
+          notification: {
+            title: String(callerName || "Incoming call"),
+            body: "Incoming voice call",
+          },
+          data,
+          android: {
+            priority: "high",
+            ttl: safeTtlMs,
+            notification: {
+              channelId: "calls_v2",
+              sound: "default",
+              visibility: "public",
+              tag: `call-${resolvedTestId}`,
+            },
+          },
+        })
+      );
+    }
+  } else {
+    const dataTokens = [];
+    const notifTokens = [];
+    for (const d of deviceList) {
+      if (d.capabilities?.dataMessages === true) dataTokens.push(d.token);
+      else notifTokens.push(d.token);
+    }
+    const baseData = {
+      type: "message",
+      conversationId: resolvedTestId,
+      conversationType: "dm",
+      conversationName: "Test notification",
+      messageId: resolvedTestId,
+      senderId: String(userId || "test"),
+      senderName: "Requin Chat",
+      messageType: "dm",
+      testId: resolvedTestId,
+      ts,
+    };
+    if (dataTokens.length > 0) {
+      tasks.push(
+        sendFcmMulticast({
+          tokens: dataTokens,
+          data: { ...baseData, text: "Test notification" },
+          android: { priority: "high", ttl: 86400 * 1000 },
+        })
+      );
+    }
+    if (notifTokens.length > 0) {
+      tasks.push(
+        sendFcmMulticast({
+          tokens: notifTokens,
+          notification: { title: "Requin Chat", body: "Test notification" },
+          data: baseData,
+          android: {
+            priority: "high",
+            notification: {
+              channelId: "messages_v3",
+              sound: "default",
+              tag: resolvedTestId,
+            },
+          },
+        })
+      );
+    }
+  }
+
+  const results = await Promise.all(tasks);
+  const sent = results.reduce((s, r) => s + (r?.sent || 0), 0);
+  const failed = results.reduce((s, r) => s + (r?.failed || 0), 0);
+  const errorCodes = results.flatMap((r) => r?.errorCodes || []);
+  recordPushAttempt(userId, {
+    type: attemptType,
+    sent,
+    failed,
+    errorCodes,
+    skipReason: null,
   });
   logPushDispatch({
-    kind: "test",
+    kind: attemptType,
     recipients: 1,
-    tokens: tokens.length,
-    sent: res.sent,
-    failed: res.failed,
-    errorCodes: res.errorCodes,
+    devices: deviceList.length,
+    sent,
+    failed,
+    errorCodes,
   });
   return {
     fcmConfigured: true,
-    sent: res.sent,
-    failed: res.failed,
-    errorCodes: res.errorCodes,
+    type: normalizedType,
+    testId: resolvedTestId,
+    sent,
+    failed,
+    errorCodes,
   };
 }
 
@@ -1170,6 +1351,9 @@ module.exports = {
   createAndDispatchNotifications,
   setDeviceForeground,
   clearSocketForeground,
+  isDeviceForeground,
+  hasUserForegroundDevice,
+  getLastPushAttempt,
   hasUserCallTokens,
   sendFcmCallInvite,
   sendFcmCallCancelled,

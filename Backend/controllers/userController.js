@@ -3,6 +3,8 @@ const AWS = require("aws-sdk");
 const { getChatDB, getHrmsDB } = require("../config/db");
 const {
   authService,
+  adminService,
+  chatRolePolicy,
   getHrmsEmployeeModel,
   getHrmsSuperAdminModel,
   getHrmsRoleModel,
@@ -465,7 +467,7 @@ const getAdminUsers = async (req, res) => {
       isGlobalSuper ? SuperAdmin.find({}, allowlist).lean() : Promise.resolve([]),
       UserApplicationAccess.find(
         { appCode: "CHAT" },
-        { subjectId: 1, status: 1, roleCode: 1 }
+        { subjectId: 1, status: 1, roleCode: 1, permissions: 1, blockedPermissions: 1 }
       ).lean(),
       hrmsDB
         .collection("departments")
@@ -506,6 +508,15 @@ const getAdminUsers = async (req, res) => {
         subjectType === "SuperAdmin"
           ? "super_admin"
           : access?.roleCode || "none";
+      const diagnosticsEnabled =
+        subjectType === "SuperAdmin"
+          ? true
+          : Boolean(
+              access?.status === "active" &&
+                Array.isArray(access?.permissions) &&
+                access.permissions.includes("diagnostics:view") &&
+                !(access.blockedPermissions || []).includes("diagnostics:view")
+            );
 
       return {
         _id: doc._id,
@@ -518,6 +529,7 @@ const getAdminUsers = async (req, res) => {
         status,
         chatAccess,
         chatRole,
+        diagnosticsEnabled,
         orgId: doc.org_id ? String(doc.org_id) : "",
       };
     };
@@ -573,6 +585,86 @@ const getAdminUsers = async (req, res) => {
   }
 };
 
+const updateUserDiagnosticsPermission = async (req, res) => {
+  try {
+    const targetId = String(req.params?.userId || "").trim();
+    if (!targetId || !mongoose.isValidObjectId(targetId)) {
+      return res.status(400).json({ status: false, msg: "Valid userId is required" });
+    }
+    const enabled = Boolean(req.body?.enabled);
+
+    const orgId = req.identity?.orgId ? String(req.identity.orgId) : "";
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+
+    const Employee = getHrmsEmployeeModel();
+    const Role = getHrmsRoleModel();
+    const UserApplicationAccess = getUserApplicationAccessModel();
+
+    const emp = await Employee.findById(targetId).lean();
+    if (!emp) {
+      return res.status(404).json({ status: false, msg: "User not found" });
+    }
+    if (!isGlobalSuper && orgId && emp.org_id && String(emp.org_id) !== orgId) {
+      return res.status(403).json({ status: false, msg: "Forbidden" });
+    }
+
+    const [access, roleDoc] = await Promise.all([
+      UserApplicationAccess.findOne({ subjectId: targetId, appCode: "CHAT" }).lean(),
+      emp.role_id ? Role.findById(emp.role_id).lean() : Promise.resolve(null),
+    ]);
+
+    if (!access || access.status !== "active") {
+      return res.status(400).json({
+        status: false,
+        msg: "User does not have active CHAT access",
+      });
+    }
+
+    const resolved = chatRolePolicy.resolveChatRolePolicy({
+      subject: emp,
+      subjectType: "Employee",
+      roleDoc,
+      access,
+    });
+
+    const nextPerms = new Set(resolved.permissions || []);
+    let nextBlocked = Array.isArray(access.blockedPermissions)
+      ? [...access.blockedPermissions]
+      : [];
+
+    if (enabled) {
+      nextPerms.add("diagnostics:view");
+      nextBlocked = nextBlocked.filter((p) => p !== "diagnostics:view");
+    } else {
+      nextPerms.delete("diagnostics:view");
+    }
+
+    await adminService.assignAppAccess({
+      targetSubjectId: targetId,
+      targetSubjectType: access.subjectType || "Employee",
+      appCode: "CHAT",
+      roleCode: access.roleCode || resolved.roleCode || "user",
+      status: access.status,
+      permissions: Array.from(nextPerms),
+      blockedPermissions: nextBlocked,
+      actorId: req.identity?.subjectId || null,
+      ip: req.ip,
+    });
+
+    return res.status(200).json({
+      status: true,
+      userId: targetId,
+      diagnosticsEnabled: enabled,
+    });
+  } catch (error) {
+    console.error("updateUserDiagnosticsPermission error:", error.message);
+    return res.status(500).json({
+      status: false,
+      msg: error.message || "Failed to update diagnostics permission",
+    });
+  }
+};
+
 module.exports = {
   register,
   login,
@@ -583,4 +675,5 @@ module.exports = {
   allUsers,
   updateUserStatus,
   getAdminUsers,
+  updateUserDiagnosticsPermission,
 };

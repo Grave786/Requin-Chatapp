@@ -41,6 +41,7 @@ import {
   onIncomingMediaCall,
 } from "./peerClient";
 import { isWebRTCAvailable } from "./webrtcPolyfill";
+import { appendDiagLog } from "../notifications/diagnosticsLog";
 import {
   startRingback,
   startRingtone,
@@ -160,9 +161,16 @@ async function requestCallPermissions(callType = "voice") {
 }
 
 function logCallFailure(stage, err) {
+  const name = String(err?.name || "Error");
+  const msg = String(err?.message || err || "").slice(0, 60);
+  appendDiagLog({
+    source: "callFlow",
+    event: `error:${stage}`,
+    type: "call",
+    ok: false,
+    detail: `${name}: ${msg}`,
+  });
   if (typeof __DEV__ !== "undefined" && __DEV__) {
-    const name = String(err?.name || "Error");
-    const msg = String(err?.message || err || "").slice(0, 60);
     console.warn(`[call] stage=${stage} err=${name} msg=${msg}`);
   }
 }
@@ -2031,6 +2039,14 @@ export function CallProvider({ navigationRef, children }) {
   const wasLockScreenEnabledRef = useRef(false);
 
   useEffect(() => {
+    if (callState.state && callState.state !== "idle") {
+      appendDiagLog({
+        source: "callFlow",
+        event: `state:${callState.state}`,
+        type: callState.type || "voice",
+        ok: callState.state !== "error",
+      });
+    }
     if (Platform.OS !== "android") return;
     const isActiveCall =
       callState.state === "incoming" ||

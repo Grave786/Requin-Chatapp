@@ -24,6 +24,7 @@ import CallInfoScreen from "../screens/CallInfoScreen";
 import NewCallScreen from "../screens/NewCallScreen";
 import UserProfileScreen from "../screens/UserProfileScreen";
 import NotificationSettingsScreen from "../screens/NotificationSettingsScreen";
+import DiagnosticsScreen from "../screens/DiagnosticsScreen";
 
 const Stack = createNativeStackNavigator();
 
@@ -182,6 +183,15 @@ function AppStack({ isSuperAdmin }) {
       <Stack.Screen
         name="NotificationSettings"
         component={NotificationSettingsScreen}
+        options={{
+          headerShown: false,
+          gestureEnabled: true,
+          animation: "slide_from_right",
+        }}
+      />
+      <Stack.Screen
+        name="Diagnostics"
+        component={DiagnosticsScreen}
         options={{
           headerShown: false,
           gestureEnabled: true,

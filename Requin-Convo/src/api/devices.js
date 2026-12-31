@@ -50,10 +50,17 @@ export async function getDeviceStatusApi(deviceId) {
   return res.data || null;
 }
 
-export async function sendTestPushApi({ deviceId, delaySec = 8 } = {}) {
+export async function sendTestPushApi({
+  deviceId,
+  delaySec = 8,
+  type = "message",
+  testId = "",
+} = {}) {
   const res = await apiClient.post("/api/devices/test-push", {
     ...(deviceId ? { deviceId } : {}),
     delaySec,
+    type,
+    ...(testId ? { testId } : {}),
   });
   return res.data || null;
 }
