@@ -74,10 +74,18 @@ function injectMainActivityLockHelper(contents) {
   if (contents.includes("applyCallLockScreenFromIntent")) return contents;
 
   let next = contents;
-  if (!next.includes("import android.content.Intent")) {
+  const requiredImports = [
+    "import android.content.Intent",
+    "import android.os.Build",
+    "import android.view.WindowManager",
+  ];
+  const missingImports = requiredImports.filter(
+    (imp) => !new RegExp(`^\\s*${imp.replace(/\./g, "\\.")}\\s*$`, "m").test(next)
+  );
+  if (missingImports.length > 0) {
     next = next.replace(
       /(package\s+[^\r\n]+\r?\n)/,
-      "$1\nimport android.content.Intent\nimport android.os.Build\nimport android.view.WindowManager\n"
+      `$1\n${missingImports.join("\n")}\n`
     );
   }
 
