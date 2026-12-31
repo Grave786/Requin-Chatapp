@@ -239,8 +239,16 @@ const onlineUserSockets = new Map(); // username -> Set<socketId>
 const pendingCallInvites = new Map(); // normalized username -> { callId, calleeId, eventName, payload, callerUsername, expiresAt }
 const activeCallSessions = new Map(); // callId -> { callId, callType, callerUsername, callerId, calleeUsername, calleeId, callMessageId, ringDeadline, state, timer }
 
+function normalizeUserKey(value) {
+  return String(value || "")
+    .normalize("NFKC")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
 function normalizeInviteKey(name) {
-  return String(name || "").trim().toLowerCase();
+  return normalizeUserKey(name);
 }
 
 function setPendingInvite(targetName, invite) {
@@ -270,10 +278,20 @@ app.set("io", io);
 setSocketContext(io, global.onlineUsers);
 
 function getTargetSocketIds(username) {
-  const key = String(username || "");
-  const set = onlineUserSockets.get(key);
-  if (set && set.size > 0) return Array.from(set);
-  const single = onlineUsers.get(key);
+  const raw = String(username || "");
+  const exactSet = onlineUserSockets.get(raw);
+  if (exactSet && exactSet.size > 0) return Array.from(exactSet);
+  const norm = normalizeUserKey(raw);
+  if (norm) {
+    const matched = new Set();
+    for (const [k, sids] of onlineUserSockets.entries()) {
+      if (normalizeUserKey(k) === norm) {
+        for (const sid of sids) matched.add(sid);
+      }
+    }
+    if (matched.size > 0) return Array.from(matched);
+  }
+  const single = onlineUsers.get(raw);
   return single ? [single] : [];
 }
 
@@ -1089,33 +1107,89 @@ io.on("connection", (socket) => {
     });
   }
 
-  async function resolveCalleeIdForInvite(targetUsername, targetSockets = [], actingSock = socket) {
-    for (const sid of targetSockets) {
+  async function resolveCalleeForInvite({
+    toUsername,
+    toUserId = "",
+    actingSock = socket,
+  }) {
+    const cleanTargetId = String(toUserId || "").trim();
+    const orgId = actingSock.identity?.orgId || "";
+    const isGlobalSuper = actingSock.identity?.globalRole === "super_admin";
+
+    if (cleanTargetId) {
+      try {
+        const orgUsers = await listAuthorizedChatUsers({
+          excludeId: null,
+          orgId,
+          isGlobalSuper,
+        });
+        const found = (orgUsers || []).find(
+          (u) => String(u?._id || "") === cleanTargetId
+        );
+        if (found) {
+          const resolvedName = String(found.username || toUsername || "").trim();
+          const roomSids = io.sockets?.adapter?.rooms?.get(`user:${cleanTargetId}`);
+          const roomSockets = roomSids
+            ? Array.from(roomSids).filter(
+                (sid) => sid !== actingSock.id && isSameOrgTarget(actingSock, sid)
+              )
+            : [];
+          const nameSockets = getTargetSocketIds(resolvedName).filter(
+            (sid) => sid !== actingSock.id && isSameOrgTarget(actingSock, sid)
+          );
+          const mergedSockets = Array.from(new Set([...roomSockets, ...nameSockets]));
+          return {
+            calleeId: cleanTargetId,
+            calleeUsername: resolvedName,
+            targetSockets: mergedSockets,
+          };
+        }
+      } catch {
+        // fall through to username lookup
+      }
+    }
+
+    const nameSockets = getTargetSocketIds(toUsername).filter(
+      (sid) => sid !== actingSock.id && isSameOrgTarget(actingSock, sid)
+    );
+    for (const sid of nameSockets) {
       const targetSock = io.sockets.sockets.get(sid);
       if (targetSock?.identity?.subjectId) {
-        return String(targetSock.identity.subjectId);
+        return {
+          calleeId: String(targetSock.identity.subjectId),
+          calleeUsername: String(targetSock.identity.username || toUsername || ""),
+          targetSockets: nameSockets,
+        };
       }
     }
     try {
       const orgUsers = await listAuthorizedChatUsers({
         excludeId: null,
-        orgId: actingSock.identity?.orgId || "",
-        isGlobalSuper: actingSock.identity?.globalRole === "super_admin",
+        orgId,
+        isGlobalSuper,
       });
-      const targetLower = String(targetUsername || "").trim().toLowerCase();
+      const targetKey = normalizeUserKey(toUsername);
       const callee = (orgUsers || []).find(
-        (u) => String(u?.username || "").trim().toLowerCase() === targetLower
+        (u) => normalizeUserKey(u?.username) === targetKey
       );
-      return callee?._id ? String(callee._id) : "";
+      return {
+        calleeId: callee?._id ? String(callee._id) : "",
+        calleeUsername: callee?.username ? String(callee.username) : String(toUsername || ""),
+        targetSockets: nameSockets,
+      };
     } catch {
-      return "";
+      return {
+        calleeId: "",
+        calleeUsername: String(toUsername || ""),
+        targetSockets: nameSockets,
+      };
     }
   }
 
   socket.on("outgoing-voice-call", async (data = {}, ack) => {
     const verifiedFrom = socket.identity?.username;
     const callerId = String(socket.identity?.subjectId || "");
-    if (!verifiedFrom || !data.to) {
+    if (!verifiedFrom || (!data.to && !data.toUserId)) {
       if (typeof ack === "function") ack({ ok: false, offline: true, delivered: false, pushed: 0 });
       return;
     }
@@ -1123,13 +1197,20 @@ io.on("connection", (socket) => {
       data.callId || data.callMessageId || `${callerId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`
     ).trim();
     const ringDeadline = Date.now() + CALL_RING_TIMEOUT_MS;
-    const targetSockets = getTargetSocketIds(data.to).filter((sid) =>
-      isSameOrgTarget(socket, sid)
-    );
+
+    const resolved = await resolveCalleeForInvite({
+      toUsername: data.to,
+      toUserId: data.toUserId,
+      actingSock: socket,
+    });
+    const targetSockets = resolved.targetSockets || [];
+    const calleeId = resolved.calleeId || "";
+    const calleeUsername = resolved.calleeUsername || String(data.to || "");
+
     const invitePayload = {
       from: verifiedFrom,
       callerId,
-      to: data.to,
+      to: calleeUsername,
       message: data.message,
       profilePicture: data.profilePicture,
       callMessageId: data.callMessageId || null,
@@ -1141,10 +1222,8 @@ io.on("connection", (socket) => {
       socket.to(sid).emit("incoming-voice-call", invitePayload);
     }
 
-    let calleeId = "";
     let pushedCount = 0;
     try {
-      calleeId = await resolveCalleeIdForInvite(data.to, targetSockets, socket);
       if (calleeId) {
         const pushRes = await sendFcmCallInvite({
           calleeId,
@@ -1178,13 +1257,13 @@ io.on("connection", (socket) => {
       callerUsername: verifiedFrom,
       callerId,
       orgId: socket.identity?.orgId || "",
-      calleeUsername: data.to,
+      calleeUsername,
       calleeId,
       callMessageId: data.callMessageId || "",
       ringDeadline,
     });
     if (pushedCount > 0 || targetSockets.length === 0) {
-      setPendingInvite(data.to, {
+      setPendingInvite(calleeUsername, {
         callId,
         calleeId,
         eventName: "incoming-voice-call",
@@ -1496,7 +1575,7 @@ io.on("connection", (socket) => {
   socket.on("outgoing-video-call", async (data = {}, ack) => {
     const verifiedFrom = socket.identity?.username;
     const callerId = String(socket.identity?.subjectId || "");
-    if (!verifiedFrom || !data.to) {
+    if (!verifiedFrom || (!data.to && !data.toUserId)) {
       if (typeof ack === "function") ack({ ok: false, offline: true, delivered: false, pushed: 0 });
       return;
     }
@@ -1504,13 +1583,20 @@ io.on("connection", (socket) => {
       data.callId || data.callMessageId || `${callerId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`
     ).trim();
     const ringDeadline = Date.now() + CALL_RING_TIMEOUT_MS;
-    const targetSockets = getTargetSocketIds(data.to).filter((sid) =>
-      isSameOrgTarget(socket, sid)
-    );
+
+    const resolved = await resolveCalleeForInvite({
+      toUsername: data.to,
+      toUserId: data.toUserId,
+      actingSock: socket,
+    });
+    const targetSockets = resolved.targetSockets || [];
+    const calleeId = resolved.calleeId || "";
+    const calleeUsername = resolved.calleeUsername || String(data.to || "");
+
     const invitePayload = {
       from: verifiedFrom,
       callerId,
-      to: data.to,
+      to: calleeUsername,
       message: data.message,
       profilePicture: data.profilePicture,
       callMessageId: data.callMessageId || null,
@@ -1522,10 +1608,8 @@ io.on("connection", (socket) => {
       socket.to(sid).emit("incoming-video-call", invitePayload);
     }
 
-    let calleeId = "";
     let pushedCount = 0;
     try {
-      calleeId = await resolveCalleeIdForInvite(data.to, targetSockets, socket);
       if (calleeId) {
         const pushRes = await sendFcmCallInvite({
           calleeId,
@@ -1559,13 +1643,13 @@ io.on("connection", (socket) => {
       callerUsername: verifiedFrom,
       callerId,
       orgId: socket.identity?.orgId || "",
-      calleeUsername: data.to,
+      calleeUsername,
       calleeId,
       callMessageId: data.callMessageId || "",
       ringDeadline,
     });
     if (pushedCount > 0 || targetSockets.length === 0) {
-      setPendingInvite(data.to, {
+      setPendingInvite(calleeUsername, {
         callId,
         calleeId,
         eventName: "incoming-video-call",

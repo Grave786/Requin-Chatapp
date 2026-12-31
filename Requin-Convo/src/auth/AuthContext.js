@@ -42,7 +42,7 @@ import {
   ensureSocketConnected,
 } from "../socket/socket";
 import { PUSH_ENABLED } from "../config/features";
-import { unregisterDevice } from "../notifications/pushClient";
+import { clearRegistrationState, unregisterDevice } from "../notifications/pushClient";
 import { clearAllMessageNotifications } from "../notifications/messageNotifications";
 
 const AuthContext = createContext({
@@ -122,7 +122,9 @@ export function AuthProvider({ children }) {
     const rememberPref = await getRememberPref();
     try {
       if (PUSH_ENABLED) {
-        await unregisterDevice().catch(() => {});
+        await unregisterDevice(uid).catch(() => {});
+      } else {
+        await clearRegistrationState(uid).catch(() => {});
       }
       if (uid) {
         await apiClient.get(`/api/auth/logoutRoute/${uid}`).catch(() => {});

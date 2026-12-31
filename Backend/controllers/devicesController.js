@@ -1,8 +1,37 @@
+const crypto = require("crypto");
+const mongoose = require("mongoose");
 const DeviceToken = require("../models/DeviceTokenModel");
 const {
   ensureFcmDiagnostics,
   sendFcmTestPush,
 } = require("../utils/notificationService");
+const {
+  listAuthorizedChatUsers,
+  UNKNOWN_MEMBER_LABEL,
+} = require("../utils/hrmsIdentityResolver");
+
+function hashUserId(uid) {
+  return crypto
+    .createHash("sha256")
+    .update(String(uid || ""))
+    .digest("hex")
+    .slice(0, 6);
+}
+
+function expandUserIds(ids) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of ids || []) {
+    const s = String(raw || "").trim();
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+    if (mongoose.isValidObjectId(s)) {
+      out.push(new mongoose.Types.ObjectId(s));
+    }
+  }
+  return out;
+}
 
 const lastTestByUser = new Map(); // userId -> { at, sent, failed, errorCodes }
 
@@ -81,6 +110,13 @@ const registerDevice = async (req, res) => {
       setOnInsertFields["capabilities.callUi"] = DEFAULT_CAPABILITIES.callUi;
     }
 
+    await DeviceToken.deleteMany({
+      $or: [
+        { token, userId: { $ne: userId } },
+        { deviceId, userId: { $ne: userId } },
+      ],
+    });
+
     const doc = await DeviceToken.findOneAndUpdate(
       { token },
       {
@@ -89,6 +125,8 @@ const registerDevice = async (req, res) => {
       },
       { upsert: true, new: true }
     ).lean();
+
+    console.log(`[push] register user=${hashUserId(userId)} ok`);
 
     return res.status(200).json({
       status: true,
@@ -313,6 +351,155 @@ const sendTestPush = async (req, res) => {
   }
 };
 
+function formatAdminDevice(d) {
+  return {
+    deviceId: String(d.deviceId || ""),
+    platform: String(d.platform || "android"),
+    appVersion: String(d.appVersion || ""),
+    lastSeenAt: d.lastSeenAt || null,
+    capabilities: {
+      dataMessages: Boolean(d.capabilities?.dataMessages),
+      callUi: Boolean(d.capabilities?.callUi),
+    },
+    prefs: d.prefs || DEFAULT_PREFS,
+  };
+}
+
+const adminPushSummary = async (req, res) => {
+  try {
+    const orgId = String(req.identity?.orgId || "");
+    const rawLimit = parseInt(req.query?.limit, 10);
+    const limit = Math.max(1, Math.min(100, Number.isFinite(rawLimit) ? rawLimit : 50));
+    const offset = Math.max(0, parseInt(req.query?.cursor, 10) || 0);
+
+    const orgUsers = await listAuthorizedChatUsers({
+      excludeId: null,
+      orgId,
+      isGlobalSuper: !orgId,
+    });
+
+    const allUserIds = (orgUsers || []).map((u) => String(u._id)).filter(Boolean);
+    const tokenDocs = allUserIds.length
+      ? await DeviceToken.find({ userId: { $in: expandUserIds(allUserIds) } })
+          .select("userId deviceId platform appVersion lastSeenAt capabilities prefs -_id")
+          .sort({ lastSeenAt: -1 })
+          .lean()
+      : [];
+
+    const byUser = new Map();
+    for (const d of tokenDocs) {
+      const uid = String(d.userId || "");
+      if (!byUser.has(uid)) byUser.set(uid, []);
+      byUser.get(uid).push(formatAdminDevice(d));
+    }
+
+    let usersWithDevice = 0;
+    for (const uid of allUserIds) {
+      if ((byUser.get(uid) || []).length > 0) usersWithDevice += 1;
+    }
+
+    const pageUsers = (orgUsers || []).slice(offset, offset + limit).map((u) => {
+      const uid = String(u._id);
+      const devices = byUser.get(uid) || [];
+      return {
+        userId: uid,
+        name: u.username || UNKNOWN_MEMBER_LABEL,
+        deviceCount: devices.length,
+        devices,
+      };
+    });
+
+    const nextCursor =
+      offset + pageUsers.length < allUserIds.length
+        ? String(offset + pageUsers.length)
+        : null;
+
+    return res.status(200).json({
+      users: pageUsers,
+      totals: {
+        users: allUserIds.length,
+        usersWithDevice,
+        usersWithoutDevice: allUserIds.length - usersWithDevice,
+      },
+      nextCursor,
+    });
+  } catch (err) {
+    console.error("adminPushSummary error:", err.message);
+    return res.status(500).json({ status: false, msg: "Failed to load push summary" });
+  }
+};
+
+const adminPushUser = async (req, res) => {
+  try {
+    const orgId = String(req.identity?.orgId || "");
+    const targetUserId = String(req.params?.userId || "").trim();
+    if (!targetUserId || !mongoose.isValidObjectId(targetUserId)) {
+      return res.status(400).json({ status: false, msg: "Valid userId is required" });
+    }
+
+    const orgUsers = await listAuthorizedChatUsers({
+      excludeId: null,
+      orgId,
+      isGlobalSuper: !orgId,
+    });
+    const target = (orgUsers || []).find((u) => String(u._id) === targetUserId);
+    if (!target) {
+      return res.status(404).json({ status: false, msg: "User not found in organization" });
+    }
+
+    const docs = await DeviceToken.find({ userId: { $in: expandUserIds([targetUserId]) } })
+      .select("deviceId platform appVersion lastSeenAt capabilities prefs -_id")
+      .sort({ lastSeenAt: -1 })
+      .lean();
+
+    const devices = docs.map(formatAdminDevice);
+    return res.status(200).json({
+      userId: targetUserId,
+      name: target.username || UNKNOWN_MEMBER_LABEL,
+      deviceCount: devices.length,
+      devices,
+    });
+  } catch (err) {
+    console.error("adminPushUser error:", err.message);
+    return res.status(500).json({ status: false, msg: "Failed to load user devices" });
+  }
+};
+
+const adminTestPush = async (req, res) => {
+  try {
+    const orgId = String(req.identity?.orgId || "");
+    const targetUserId = String(req.body?.userId || "").trim();
+    if (!targetUserId || !mongoose.isValidObjectId(targetUserId)) {
+      return res.status(400).json({ status: false, msg: "Valid userId is required" });
+    }
+
+    const orgUsers = await listAuthorizedChatUsers({
+      excludeId: null,
+      orgId,
+      isGlobalSuper: !orgId,
+    });
+    const target = (orgUsers || []).find((u) => String(u._id) === targetUserId);
+    if (!target) {
+      return res.status(404).json({ status: false, msg: "User not found in organization" });
+    }
+
+    const docs = await DeviceToken.find({ userId: { $in: expandUserIds([targetUserId]) } })
+      .select("token -_id")
+      .lean();
+    const tokens = docs.map((d) => d.token).filter(Boolean);
+    const result = await sendFcmTestPush({ tokens });
+    return res.status(200).json({
+      tokensFound: tokens.length,
+      sent: result.sent,
+      failed: result.failed,
+      errorCodes: result.errorCodes,
+    });
+  } catch (err) {
+    console.error("adminTestPush error:", err.message);
+    return res.status(500).json({ status: false, msg: "Failed to send test push" });
+  }
+};
+
 module.exports = {
   registerDevice,
   unregisterDevice,
@@ -320,4 +507,7 @@ module.exports = {
   updateDevicePrefs,
   getDeviceStatus,
   sendTestPush,
+  adminPushSummary,
+  adminPushUser,
+  adminTestPush,
 };

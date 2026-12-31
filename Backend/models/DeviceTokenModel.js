@@ -49,6 +49,7 @@ const DeviceTokenSchema = new mongoose.Schema(
 );
 
 DeviceTokenSchema.index({ userId: 1, deviceId: 1 });
+DeviceTokenSchema.index({ deviceId: 1 });
 
 const chatDB = getChatDB();
 module.exports = chatDB.model("DeviceToken", DeviceTokenSchema);

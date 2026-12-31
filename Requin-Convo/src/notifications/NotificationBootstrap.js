@@ -15,7 +15,10 @@ import { getNotifications, PUSH_ENABLED } from "../config/features";
 import { isCallTerminated, markCallTerminated } from "../calls/constants";
 import {
   cancelIncomingCallNotification,
+  getActiveCallNotification,
+  getIncomingCallChannelStatus,
   getNotifee,
+  openIncomingCallChannelSettings,
   registerForegroundNotifeeHandler,
 } from "../calls/callNotifications";
 import { consumePendingMessageNav } from "./messageNotifications";
@@ -38,7 +41,9 @@ export default function NotificationBootstrap({ navigationRef }) {
   const [connectingCall, setConnectingCall] = useState(false);
   const callWaitTimerRef = useRef(null);
   const pendingActionRef = useRef(null);
-  const promptedUserRef = useRef(false);
+  const promptedUserRef = useRef("");
+  const lastRegisteredUidRef = useRef("");
+  const channelCheckedRef = useRef(false);
 
   const resolveConversationTitle = useCallback(
     (cid, convType) => {
@@ -81,6 +86,13 @@ export default function NotificationBootstrap({ navigationRef }) {
       if (!navigationRef?.isReady?.()) return;
 
       if (type === "call") {
+        if (String(data.isTest || "") === "1") {
+          DeviceEventEmitter.emit("rq-callui-press", {
+            action: "open",
+            ...data,
+          });
+          return;
+        }
         const ringDeadline = Number(data.ringDeadline || 0);
         if (
           isCallTerminated(callId) ||
@@ -151,6 +163,14 @@ export default function NotificationBootstrap({ navigationRef }) {
         .getInitialNotification()
         .then((initial) => {
           const data = initial?.notification?.data;
+          if (data?.type === "call") {
+            if (user?._id && token && !loading) {
+              executeNotificationAction(data);
+            } else {
+              pendingActionRef.current = data;
+            }
+            return;
+          }
           if (data?.type === "message" && data?.conversationId) {
             const payload = {
               type: "message",
@@ -181,9 +201,14 @@ export default function NotificationBootstrap({ navigationRef }) {
         pendingActionRef.current = payload;
       }
     });
+    const callPressSub = DeviceEventEmitter.addListener("rq-callui-press", (data) => {
+      if (!data || String(data.isTest || "") === "1") return;
+      executeNotificationAction({ ...data, type: "call" });
+    });
     const unsubNotifee = registerForegroundNotifeeHandler();
     return () => {
       openSub?.remove?.();
+      callPressSub?.remove?.();
       unsubNotifee?.();
     };
   }, [user?._id, token, loading, executeNotificationAction]);
@@ -293,20 +318,50 @@ export default function NotificationBootstrap({ navigationRef }) {
       .catch(() => {});
   }, [user?._id, token, loading, executeNotificationAction]);
 
-  // First-time permission prompt + registration
+  // Always register device on login/restore/userChanged (never gated on permission prompt)
   useEffect(() => {
     if (!PUSH_ENABLED || !getNotifications()) return;
-    if (!user?._id || !token || loading || promptedUserRef.current) return;
-    promptedUserRef.current = true;
+    if (!user?._id || !token || loading) return;
+
+    const uid = String(user._id);
+    const trigger =
+      lastRegisteredUidRef.current && lastRegisteredUidRef.current !== uid
+        ? "userChanged"
+        : lastRegisteredUidRef.current === uid
+        ? "login"
+        : "restore";
+    lastRegisteredUidRef.current = uid;
+
+    registerDevice({ userId: uid, trigger }).catch(() => {});
+
+    if (!channelCheckedRef.current) {
+      channelCheckedRef.current = true;
+      getIncomingCallChannelStatus()
+        .then(async (status) => {
+          if (status && (status.blocked || status.importance < 4)) {
+            const open = await confirm({
+              title: "Incoming call alerts disabled",
+              message:
+                "Allow notifications and sound for Incoming Calls so calls ring when the app is closed.",
+              confirmText: "Open settings",
+              cancelText: "Later",
+            });
+            if (open) {
+              await openIncomingCallChannelSettings();
+            }
+          }
+        })
+        .catch(() => {});
+    }
+
+    if (promptedUserRef.current === uid) return;
+    promptedUserRef.current = uid;
 
     (async () => {
       try {
         await setupNotificationChannels();
         const cur = await getNotificationPermissionStatus();
-        if (cur.granted) {
-          await registerDevice({ force: true, retries: 3 });
-          return;
-        }
+        if (cur.granted) return;
         const alreadyAsked = await hasAskedNotificationPermission();
         if (alreadyAsked) return;
 
@@ -321,7 +376,7 @@ export default function NotificationBootstrap({ navigationRef }) {
         if (allow) {
           const res = await ensurePermission();
           if (res.granted) {
-            await registerDevice({ force: true, retries: 3 });
+            await registerDevice({ userId: uid, trigger: "login", force: true });
           }
         }
       } catch {
@@ -333,6 +388,7 @@ export default function NotificationBootstrap({ navigationRef }) {
   // Push token rotation & foreground 24h refresh + app-state heartbeat
   useEffect(() => {
     if (!user?._id || !token) return undefined;
+    const uid = String(user._id);
 
     let tokenSub = null;
     if (PUSH_ENABLED) {
@@ -342,7 +398,12 @@ export default function NotificationBootstrap({ navigationRef }) {
           tokenSub = Notifications.addPushTokenListener((pushToken) => {
             const raw = typeof pushToken?.data === "string" ? pushToken.data : "";
             if (raw) {
-              registerDevice({ force: true, explicitToken: raw });
+              registerDevice({
+                userId: uid,
+                trigger: "tokenRefresh",
+                force: true,
+                explicitToken: raw,
+              });
             }
           });
         }
@@ -352,6 +413,7 @@ export default function NotificationBootstrap({ navigationRef }) {
     }
 
     let heartbeatTimer = null;
+    let activeCallCheckTimer = null;
     const stopHeartbeat = () => {
       if (heartbeatTimer) {
         clearInterval(heartbeatTimer);
@@ -378,7 +440,29 @@ export default function NotificationBootstrap({ navigationRef }) {
         emitAppState(true);
         startHeartbeat();
         if (PUSH_ENABLED) {
-          registerDevice();
+          registerDevice({ userId: uid, trigger: "foreground" });
+          getActiveCallNotification()
+            .then((activeData) => {
+              if (!activeData || String(activeData.isTest || "") === "1") return;
+              if (callState?.state && callState.state !== "idle") return;
+              if (activeCallCheckTimer) clearTimeout(activeCallCheckTimer);
+              activeCallCheckTimer = setTimeout(() => {
+                activeCallCheckTimer = null;
+                getActiveCallNotification()
+                  .then((stillActive) => {
+                    if (stillActive && (!callState?.state || callState.state === "idle")) {
+                      cancelIncomingCallNotification(stillActive.callerId || "").catch(() => {});
+                      showAlert({
+                        type: "info",
+                        title: "Missed call",
+                        message: "The call has ended or was missed",
+                      });
+                    }
+                  })
+                  .catch(() => {});
+              }, 6000);
+            })
+            .catch(() => {});
         }
       } else {
         emitAppState(false);
@@ -388,6 +472,7 @@ export default function NotificationBootstrap({ navigationRef }) {
 
     return () => {
       stopHeartbeat();
+      if (activeCallCheckTimer) clearTimeout(activeCallCheckTimer);
       try {
         tokenSub?.remove?.();
       } catch {

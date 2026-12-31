@@ -1,3 +1,4 @@
+const mongoose = require("mongoose");
 const webPush = require("web-push");
 const { initializeApp, cert, getApps, getApp } = require("firebase-admin/app");
 const { getMessaging } = require("firebase-admin/messaging");
@@ -432,13 +433,33 @@ async function sendFcmMulticast({ tokens = [], notification, data = {}, android 
   }
 }
 
+function expandUserIdsForQuery(ids) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of ids || []) {
+    const s = String(raw || "").trim();
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+    if (mongoose.isValidObjectId(s)) {
+      out.push(new mongoose.Types.ObjectId(s));
+    }
+  }
+  return out;
+}
+
 function logPushDispatch({
   kind,
   sockets = 0,
+  recipients = 0,
+  recipientsWithTokens = 0,
+  noTokenRecipients = 0,
+  skippedSender = 0,
+  skippedPrefs = 0,
+  skippedForeground = 0,
   devices = 0,
   dataMode = 0,
   notifMode = 0,
-  skippedForeground = 0,
   sent = 0,
   failed = 0,
   errorCodes = [],
@@ -448,7 +469,7 @@ function logPushDispatch({
       ? Array.from(new Set(errorCodes)).join(",")
       : "none";
   console.log(
-    `[push] kind=${kind} sockets=${sockets} devices=${devices} dataMode=${dataMode} notifMode=${notifMode} skippedForeground=${skippedForeground} sent=${sent} failed=${failed} codes=${codesStr}`
+    `[push] kind=${kind} sockets=${sockets} recipients=${recipients} recipientsWithTokens=${recipientsWithTokens} noTokenRecipients=${noTokenRecipients} skippedSender=${skippedSender} skippedPrefs=${skippedPrefs} skippedForeground=${skippedForeground} devices=${devices} dataMode=${dataMode} notifMode=${notifMode} sent=${sent} failed=${failed} codes=${codesStr}`
   );
 }
 
@@ -459,6 +480,7 @@ async function sendFcmMessageNotifications({
   conversationName = "",
   senderId,
   title,
+  skippedSenderCount = 0,
 }) {
   const messaging = getFcmMessaging();
   if (!messaging || !Array.isArray(createdDocs) || createdDocs.length === 0) return;
@@ -466,14 +488,23 @@ async function sendFcmMessageNotifications({
   try {
     const recipientIds = createdDocs.map((d) => String(d.recipientId));
     const deviceDocs = await DeviceToken.find({
-      userId: { $in: recipientIds },
-      "prefs.messages": { $ne: false },
+      userId: { $in: expandUserIdsForQuery(recipientIds) },
     })
       .select("userId token deviceId prefs capabilities")
       .lean();
 
+    const usersWithAnyToken = new Set(deviceDocs.map((d) => String(d.userId || "")));
+    const recipientsWithTokens = recipientIds.filter((id) => usersWithAnyToken.has(id)).length;
+    const noTokenRecipients = recipientIds.length - recipientsWithTokens;
+
     if (!deviceDocs.length) {
-      logPushDispatch({ kind: "message", devices: 0 });
+      logPushDispatch({
+        kind: "message",
+        recipients: recipientIds.length,
+        recipientsWithTokens: 0,
+        noTokenRecipients: recipientIds.length,
+        skippedSender: skippedSenderCount,
+      });
       return;
     }
 
@@ -482,8 +513,13 @@ async function sendFcmMessageNotifications({
     const previewDataTokens = [];
     const hiddenDataTokens = [];
     let skippedForeground = 0;
+    let skippedPrefs = 0;
 
     for (const dt of deviceDocs) {
+      if (dt.prefs?.messages === false) {
+        skippedPrefs += 1;
+        continue;
+      }
       if (isDeviceForeground(dt.deviceId)) {
         skippedForeground += 1;
         continue;
@@ -578,10 +614,15 @@ async function sendFcmMessageNotifications({
     const allCodes = results.flatMap((r) => r?.errorCodes || []);
     logPushDispatch({
       kind: "message",
+      recipients: recipientIds.length,
+      recipientsWithTokens,
+      noTokenRecipients,
+      skippedSender: skippedSenderCount,
+      skippedPrefs,
+      skippedForeground,
       devices: deviceDocs.length,
       dataMode: previewDataTokens.length + hiddenDataTokens.length,
       notifMode: previewNotifTokens.length + hiddenNotifTokens.length,
-      skippedForeground,
       sent: totalSent,
       failed: totalFailed,
       errorCodes: allCodes,
@@ -596,7 +637,7 @@ async function hasUserCallTokens(calleeId) {
   if (!uid || !getFcmMessaging()) return false;
   try {
     const count = await DeviceToken.countDocuments({
-      userId: uid,
+      userId: { $in: expandUserIdsForQuery([uid]) },
       "prefs.calls": { $ne: false },
     });
     return count > 0;
@@ -622,20 +663,31 @@ async function sendFcmCallInvite({
   if (!uid || !getFcmMessaging()) return { pushed: 0, sent: 0 };
   try {
     const docs = await DeviceToken.find({
-      userId: uid,
-      "prefs.calls": { $ne: false },
+      userId: { $in: expandUserIdsForQuery([uid]) },
     })
-      .select("token deviceId capabilities")
+      .select("token deviceId prefs capabilities")
       .lean();
     if (!docs.length) {
-      logPushDispatch({ kind: "call", sockets: socketCount, devices: 0 });
+      logPushDispatch({
+        kind: "call",
+        sockets: socketCount,
+        recipients: 1,
+        recipientsWithTokens: 0,
+        noTokenRecipients: 1,
+        devices: 0,
+      });
       return { pushed: 0, sent: 0 };
     }
 
     let skippedForeground = 0;
+    let skippedPrefs = 0;
     const dataTokens = [];
     const notifTokens = [];
     for (const d of docs) {
+      if (d.prefs?.calls === false) {
+        skippedPrefs += 1;
+        continue;
+      }
       if (isDeviceForeground(d.deviceId)) {
         skippedForeground += 1;
         continue;
@@ -653,8 +705,12 @@ async function sendFcmCallInvite({
       logPushDispatch({
         kind: "call",
         sockets: socketCount,
-        devices: docs.length,
+        recipients: 1,
+        recipientsWithTokens: 1,
+        noTokenRecipients: 0,
+        skippedPrefs,
         skippedForeground,
+        devices: docs.length,
       });
       return { pushed: 0, sent: 0 };
     }
@@ -722,10 +778,14 @@ async function sendFcmCallInvite({
     logPushDispatch({
       kind: "call",
       sockets: socketCount,
+      recipients: 1,
+      recipientsWithTokens: 1,
+      noTokenRecipients: 0,
+      skippedPrefs,
+      skippedForeground,
       devices: docs.length,
       dataMode: dataTokens.length,
       notifMode: notifTokens.length,
-      skippedForeground,
       sent: totalSent,
       failed: totalFailed,
       errorCodes: allCodes,
@@ -749,7 +809,7 @@ async function sendFcmCallCancelled({
   if (!uid || !getFcmMessaging()) return;
   try {
     const docs = await DeviceToken.find({
-      userId: uid,
+      userId: { $in: expandUserIdsForQuery([uid]) },
       "prefs.calls": { $ne: false },
     })
       .select("token deviceId capabilities")

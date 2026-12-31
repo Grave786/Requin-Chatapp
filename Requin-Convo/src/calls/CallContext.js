@@ -371,6 +371,7 @@ export function CallProvider({ navigationRef, children }) {
   const startInFlightRef = useRef(false);
   const acceptInFlightRef = useRef(false);
   const acceptCallRef = useRef(null);
+  const testCallActiveRef = useRef(false);
   const durationTimerRef = useRef(null);
   const [socketRev, setSocketRev] = useState(0);
 
@@ -470,7 +471,9 @@ export function CallProvider({ navigationRef, children }) {
       callSessionRef.current += 1;
       startInFlightRef.current = false;
       acceptInFlightRef.current = false;
+      testCallActiveRef.current = false;
       pendingAcceptRef.current = false;
+      cancelIncomingCallNotification(callStateRef.current?.peerUser?.id || "").catch(() => {});
       activeCallMessageIdRef.current = null;
       activeCallIdRef.current = "";
       pendingFinalStatusRef.current = null;
@@ -993,6 +996,7 @@ export function CallProvider({ navigationRef, children }) {
       }
       if (typeof __DEV__ !== "undefined" && __DEV__) {
         console.log("[call] state=incoming");
+        console.log("[callui] modal shown");
       }
       cancelIncomingCallNotification(payload?.callerId || "").catch(() => {});
       consumePendingCallAction(payload?.callerId || "")
@@ -1110,6 +1114,7 @@ export function CallProvider({ navigationRef, children }) {
       ) {
         return;
       }
+      cancelIncomingCallNotification(cur.peerUser?.id || "").catch(() => {});
       cleanupCall();
       showAlert({
         type: "info",
@@ -1165,6 +1170,7 @@ export function CallProvider({ navigationRef, children }) {
       if (payload?.callId) {
         markCallTerminated(payload.callId);
       }
+      cancelIncomingCallNotification(cur.peerUser?.id || "").catch(() => {});
       if (
         payload?.callId &&
         activeCallIdRef.current &&
@@ -1264,9 +1270,35 @@ export function CallProvider({ navigationRef, children }) {
     }
     markCallListenersReady();
 
+    const onTestOrUiPress = DeviceEventEmitter.addListener(
+      "rq-callui-press",
+      (data = {}) => {
+        if (String(data?.isTest || "") !== "1") return;
+        if (callStateRef.current.state !== "idle") return;
+        testCallActiveRef.current = true;
+        cancelIncomingCallNotification("test-caller").catch(() => {});
+        setCallState({
+          ...INITIAL_CALL_STATE,
+          state: "incoming",
+          type: data?.callType === "video" ? "video" : "voice",
+          ringTimeoutMs: 40000,
+          peerUser: {
+            id: "test-caller",
+            name: String(data?.callerName || "Test caller"),
+            avatar: "",
+          },
+        });
+        if (typeof __DEV__ !== "undefined" && __DEV__) {
+          console.log("[callui] modal shown");
+        }
+        startRingtone();
+      }
+    );
+
     return () => {
       unsubMedia();
       onPushCancelled?.remove?.();
+      onTestOrUiPress?.remove?.();
       sock.off("connect", onReconnectFlush);
       sock.off("incoming-voice-call", onVoiceInvite);
       sock.off("incoming-video-call", onVideoInvite);
@@ -1436,6 +1468,7 @@ export function CallProvider({ navigationRef, children }) {
         const invitePayload = {
           from: curUser.username,
           to: peerUser.name,
+          toUserId: String(peerUser.id),
           profilePicture: curUser.profilePicture || "",
           callId: clientCallId,
         };
@@ -1655,6 +1688,17 @@ export function CallProvider({ navigationRef, children }) {
   const acceptCall = useCallback(async () => {
     const cur = callStateRef.current;
     const curUser = userRef.current;
+    if (testCallActiveRef.current && cur.state === "incoming") {
+      testCallActiveRef.current = false;
+      cancelIncomingCallNotification("test-caller").catch(() => {});
+      cleanupCall();
+      showAlert({
+        type: "success",
+        title: "Test call accepted",
+        message: "Full-screen call UI flow verified.",
+      });
+      return;
+    }
     if (acceptInFlightRef.current || cur.state !== "incoming" || !curUser?._id) return;
     acceptInFlightRef.current = true;
 

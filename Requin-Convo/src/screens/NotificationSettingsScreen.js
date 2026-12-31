@@ -18,8 +18,10 @@ import { useTheme } from "../theme/theme";
 import { useAlert } from "../components/AppAlert";
 import { getFriendlyError } from "../api/client";
 import {
+  getAdminPushSummaryApi,
   getDevicePrefsApi,
   getDeviceStatusApi,
+  sendAdminTestPushApi,
   sendTestPushApi,
   updateDevicePrefsApi,
 } from "../api/devices";
@@ -27,6 +29,7 @@ import { PUSH_ENABLED } from "../config/features";
 import {
   ensurePermission,
   getDeviceId,
+  getLastRegistrationAt,
   getNotificationPermissionStatus,
   hasLocalPushToken,
   isPushNotificationsAvailable,
@@ -49,6 +52,8 @@ export default function NotificationSettingsScreen({ navigation }) {
   const { theme } = useTheme();
   const { showAlert } = useAlert();
   const insets = useSafeAreaInsets();
+  const isSuperAdmin =
+    String(user?.globalRole || user?.role || "").toLowerCase().trim() === "super_admin";
   const isAdmin = ["admin", "super_admin", "superadmin"].includes(
     String(user?.role || user?.globalRole || "").toLowerCase().trim()
   );
@@ -61,6 +66,7 @@ export default function NotificationSettingsScreen({ navigation }) {
   });
   const [loading, setLoading] = useState(true);
   const [deviceId, setDeviceId] = useState("");
+  const [lastRegAt, setLastRegAt] = useState(0);
   const [diag, setDiag] = useState({
     runtimeSupported: isPushNotificationsAvailable(),
     hasToken: false,
@@ -69,13 +75,24 @@ export default function NotificationSettingsScreen({ navigation }) {
   const [fixing, setFixing] = useState(false);
   const [testing, setTesting] = useState(false);
   const [fullScreenStatus, setFullScreenStatus] = useState(null);
+  const [teamSummary, setTeamSummary] = useState(null);
+  const [teamTestUid, setTeamTestUid] = useState("");
+  const autoFixAttemptedRef = React.useRef(false);
 
   const loadState = useCallback(async () => {
     setLoading(true);
     try {
       const did = await getDeviceId();
       setDeviceId(did);
-      const [pStatus, tokenOk, serverPrefs, serverStatus, fsiStatus] = await Promise.all([
+      const [
+        pStatus,
+        tokenOk,
+        serverPrefs,
+        serverStatus,
+        fsiStatus,
+        regTs,
+        summaryRes,
+      ] = await Promise.all([
         PUSH_ENABLED
           ? getNotificationPermissionStatus()
           : Promise.resolve({ granted: false, canAskAgain: false }),
@@ -83,21 +100,49 @@ export default function NotificationSettingsScreen({ navigation }) {
         PUSH_ENABLED ? getDevicePrefsApi(did).catch(() => null) : Promise.resolve(null),
         isAdmin ? getDeviceStatusApi(did).catch(() => null) : Promise.resolve(null),
         getFullScreenIntentStatus().catch(() => null),
+        user?._id ? getLastRegistrationAt(user._id) : Promise.resolve(0),
+        isSuperAdmin ? getAdminPushSummaryApi({ limit: 50 }).catch(() => null) : Promise.resolve(null),
       ]);
       setPerm(pStatus);
       if (serverPrefs) setPrefs(serverPrefs);
+      setLastRegAt(Number(regTs || 0));
+      setTeamSummary(summaryRes);
       setDiag({
         runtimeSupported: isPushNotificationsAvailable(),
         hasToken: Boolean(tokenOk),
         serverStatus,
       });
       setFullScreenStatus(fsiStatus);
+
+      if (
+        isAdmin &&
+        PUSH_ENABLED &&
+        user?._id &&
+        serverStatus &&
+        !serverStatus.thisDeviceRegistered &&
+        !autoFixAttemptedRef.current
+      ) {
+        autoFixAttemptedRef.current = true;
+        const ok = await registerDevice({
+          userId: user._id,
+          trigger: "manual",
+          force: true,
+        }).catch(() => false);
+        if (ok) {
+          const [refreshedStatus, refreshedTs] = await Promise.all([
+            getDeviceStatusApi(did).catch(() => serverStatus),
+            getLastRegistrationAt(user._id),
+          ]);
+          setDiag((prev) => ({ ...prev, serverStatus: refreshedStatus }));
+          setLastRegAt(Number(refreshedTs || 0));
+        }
+      }
     } catch {
       // keep defaults
     } finally {
       setLoading(false);
     }
-  }, [isAdmin]);
+  }, [isAdmin, isSuperAdmin, user?._id]);
 
   useEffect(() => {
     loadState();
@@ -110,8 +155,8 @@ export default function NotificationSettingsScreen({ navigation }) {
     }
     const res = await ensurePermission();
     setPerm(res);
-    if (res.granted) {
-      await registerDevice({ force: true, retries: 3 });
+    if (res.granted && user?._id) {
+      await registerDevice({ userId: user._id, trigger: "manual", force: true });
       await loadState();
     }
   };
@@ -127,8 +172,8 @@ export default function NotificationSettingsScreen({ navigation }) {
       await setupNotificationChannels();
       const res = await ensurePermission();
       setPerm(res);
-      if (res.granted) {
-        await registerDevice({ force: true, retries: 3 });
+      if (user?._id) {
+        await registerDevice({ userId: user._id, trigger: "manual", force: true });
       }
       await loadState();
     } catch (err) {
@@ -267,6 +312,27 @@ export default function NotificationSettingsScreen({ navigation }) {
         title: "Test failed",
         message: getFriendlyError(err),
       });
+    }
+  };
+
+  const handleAdminTestUser = async (targetUserId) => {
+    if (!targetUserId || teamTestUid) return;
+    setTeamTestUid(targetUserId);
+    try {
+      const res = await sendAdminTestPushApi({ userId: targetUserId });
+      showAlert({
+        type: res?.sent > 0 ? "success" : "info",
+        title: "Team test push",
+        message: `Tokens: ${res?.tokensFound ?? 0}, sent: ${res?.sent ?? 0}, failed: ${res?.failed ?? 0}`,
+      });
+    } catch (err) {
+      showAlert({
+        type: "danger",
+        title: "Test push failed",
+        message: getFriendlyError(err),
+      });
+    } finally {
+      setTeamTestUid("");
     }
   };
 
@@ -612,6 +678,20 @@ export default function NotificationSettingsScreen({ navigation }) {
               Push diagnostics
             </Text>
 
+            <Text style={[styles.diagHint, { color: theme.textSecondary }]}>
+              {`Logged in as ${user?.username || "Unknown"}`}
+            </Text>
+            <Text style={[styles.diagHint, { color: theme.textSecondary }]}>
+              {`Last registration: ${
+                lastRegAt ? formatMessageTime(new Date(lastRegAt).toISOString()) : "Never"
+              }`}
+            </Text>
+            {serverStatus && !serverStatus.thisDeviceRegistered ? (
+              <Text style={[styles.diagHint, { color: theme.danger }]}>
+                Not registered for this user — tap Fix registration
+              </Text>
+            ) : null}
+
             {diagRows.map((d) => (
               <View key={d.key} style={styles.diagRow}>
                 <Ionicons
@@ -714,6 +794,88 @@ export default function NotificationSettingsScreen({ navigation }) {
             <Text style={[styles.bgNote, { color: theme.textSecondary }]}>
               Test with the app in the background
             </Text>
+          </View>
+        ) : null}
+
+        {isSuperAdmin && teamSummary ? (
+          <View
+            style={[
+              styles.diagCard,
+              { backgroundColor: theme.surface, borderColor: theme.border },
+            ]}
+          >
+            <Text style={[styles.diagTitle, { color: theme.text }]}>
+              Team push status
+            </Text>
+            <Text style={[styles.diagHint, { color: theme.textSecondary }]}>
+              {`Users: ${teamSummary?.totals?.users ?? 0} · With device: ${
+                teamSummary?.totals?.usersWithDevice ?? 0
+              } · Without device: ${teamSummary?.totals?.usersWithoutDevice ?? 0}`}
+            </Text>
+            {(teamSummary?.users || []).map((member) => {
+              const hasDev = Number(member?.deviceCount || 0) > 0;
+              const latest = member?.devices?.[0] || null;
+              return (
+                <View
+                  key={member.userId}
+                  style={[
+                    styles.row,
+                    {
+                      paddingHorizontal: 0,
+                      paddingVertical: 10,
+                      borderBottomWidth: StyleSheet.hairlineWidth,
+                      borderBottomColor: theme.border,
+                    },
+                  ]}
+                >
+                  <View
+                    style={{
+                      width: 10,
+                      height: 10,
+                      borderRadius: 5,
+                      backgroundColor: hasDev ? theme.success : theme.danger,
+                      marginRight: 8,
+                    }}
+                  />
+                  <View style={styles.rowBody}>
+                    <Text style={[styles.rowTitle, { color: theme.text }]}>
+                      {member.name}
+                    </Text>
+                    <Text style={[styles.rowSub, { color: theme.textSecondary }]}>
+                      {`Devices: ${member.deviceCount}${
+                        latest?.lastSeenAt
+                          ? ` · Seen ${formatMessageTime(latest.lastSeenAt)}`
+                          : ""
+                      }${
+                        latest?.capabilities
+                          ? ` · callUi=${Boolean(latest.capabilities.callUi)}`
+                          : ""
+                      }`}
+                    </Text>
+                  </View>
+                  {hasDev ? (
+                    <Pressable
+                      onPress={() => handleAdminTestUser(member.userId)}
+                      disabled={Boolean(teamTestUid)}
+                      style={[
+                        styles.permBtn,
+                        {
+                          marginTop: 0,
+                          paddingHorizontal: 10,
+                          paddingVertical: 6,
+                          backgroundColor: theme.primary,
+                          opacity: teamTestUid === member.userId ? 0.6 : 1,
+                        },
+                      ]}
+                    >
+                      <Text style={[styles.permBtnText, { fontSize: 12 }]}>
+                        {teamTestUid === member.userId ? "..." : "Send test"}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              );
+            })}
           </View>
         ) : null}
       </ScrollView>

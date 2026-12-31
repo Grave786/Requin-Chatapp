@@ -57,3 +57,17 @@ export async function sendTestPushApi({ deviceId, delaySec = 8 } = {}) {
   });
   return res.data || null;
 }
+
+export async function getAdminPushSummaryApi({ limit = 50, cursor = "" } = {}) {
+  const res = await apiClient.get("/api/devices/admin/summary", {
+    params: { limit, ...(cursor ? { cursor } : {}) },
+  });
+  return res.data || null;
+}
+
+export async function sendAdminTestPushApi({ userId } = {}) {
+  const res = await apiClient.post("/api/devices/admin/test-push", {
+    userId,
+  });
+  return res.data || null;
+}

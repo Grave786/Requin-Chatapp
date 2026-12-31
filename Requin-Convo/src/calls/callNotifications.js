@@ -1,11 +1,11 @@
-import { AppState, NativeModules, Platform } from "react-native";
+import { AppState, DeviceEventEmitter, NativeModules, Platform } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { io } from "socket.io-client";
 import { API_URL } from "../config/env";
 import { PUSH_ENABLED } from "../config/features";
 import { getStoredUserProfile, getToken } from "../storage/secureStore";
 
-export const INCOMING_CALL_CHANNEL_ID = "incoming_calls";
+export const INCOMING_CALL_CHANNEL_ID = "incoming_calls_v2";
 const PENDING_CALL_ACTION_KEY = "@requin:pendingCallAction";
 const PENDING_ACTION_TTL_MS = 60000;
 
@@ -16,6 +16,12 @@ let pendingCallActionMem = null;
 function logCallPush(msg) {
   if (typeof __DEV__ !== "undefined" && __DEV__) {
     console.log(`[bgpush] ${msg}`);
+  }
+}
+
+function logCallUi(msg) {
+  if (typeof __DEV__ !== "undefined" && __DEV__) {
+    console.log(`[callui] ${msg}`);
   }
 }
 
@@ -105,6 +111,7 @@ export async function displayIncomingCallNotification(payload = {}) {
         callId: String(payload.callId || payload.callMessageId || ""),
         ts: String(tsNum || Date.now()),
         ttlMs: String(safeTtlMs),
+        ...(payload.isTest ? { isTest: "1" } : {}),
       },
       android: {
         channelId: INCOMING_CALL_CHANNEL_ID,
@@ -115,7 +122,7 @@ export async function displayIncomingCallNotification(payload = {}) {
         autoCancel: false,
         timeoutAfter: safeTtlMs,
         color: "#00A884",
-        fullScreenAction: { id: "default" },
+        fullScreenAction: { id: "default", launchActivity: "default" },
         pressAction: { id: "default", launchActivity: "default" },
         actions: [
           {
@@ -130,6 +137,7 @@ export async function displayIncomingCallNotification(payload = {}) {
       },
     });
     logCallPush("call shown");
+    logCallUi("shown");
     return true;
   } catch {
     return false;
@@ -293,11 +301,13 @@ export async function handleNotifeeEvent({ type, detail }) {
 
   const pressId = detail?.pressAction?.id;
   if (type === EventType.ACTION_PRESS && pressId === "decline") {
+    logCallUi("press id=decline");
     await handleDeclineFromNotification(notifData);
     return;
   }
 
   if (type === EventType.ACTION_PRESS && pressId === "accept") {
+    logCallUi("press id=accept");
     await setPendingCallAction({
       action: "accept",
       callerId: notifData.callerId,
@@ -305,15 +315,27 @@ export async function handleNotifeeEvent({ type, detail }) {
       ts: Date.now(),
     });
     await cancelIncomingCallNotification(notifData.callerId);
+    DeviceEventEmitter.emit("rq-callui-press", {
+      action: "accept",
+      ...notifData,
+    });
     return;
   }
 
-  if (type === EventType.PRESS) {
+  if (
+    type === EventType.PRESS ||
+    (type === EventType.ACTION_PRESS && pressId === "default")
+  ) {
+    logCallUi(`press id=${pressId || "body"}`);
     await setPendingCallAction({
       action: "open",
       callerId: notifData.callerId,
       callMessageId: notifData.callMessageId,
       ts: Date.now(),
+    });
+    DeviceEventEmitter.emit("rq-callui-press", {
+      action: "open",
+      ...notifData,
     });
   }
 }
@@ -343,6 +365,46 @@ export async function getFullScreenIntentStatus() {
   }
 }
 
+export async function getIncomingCallChannelStatus() {
+  const mod = getNotifee();
+  if (!mod) return null;
+  try {
+    await ensureIncomingCallChannel();
+    const ch = await mod.default.getChannel(INCOMING_CALL_CHANNEL_ID);
+    const blocked = Boolean(ch?.blocked);
+    const importance = Number(ch?.importance ?? 4);
+    logCallUi(`channel blocked=${blocked} importance=${importance}`);
+    return { blocked, importance };
+  } catch {
+    return null;
+  }
+}
+
+export async function openIncomingCallChannelSettings() {
+  const mod = getNotifee();
+  if (!mod?.default?.openNotificationSettings) return false;
+  try {
+    await mod.default.openNotificationSettings(INCOMING_CALL_CHANNEL_ID);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function getActiveCallNotification() {
+  const mod = getNotifee();
+  if (!mod) return null;
+  try {
+    const displayed = await mod.default.getDisplayedNotifications();
+    const match = (displayed || []).find(
+      (item) => item?.notification?.data?.type === "call"
+    );
+    return match?.notification?.data || null;
+  } catch {
+    return null;
+  }
+}
+
 export async function triggerTestIncomingCallNotification() {
   const mod = getNotifee();
   if (!mod) return false;
@@ -356,6 +418,7 @@ export async function triggerTestIncomingCallNotification() {
       callerUsername: "Test caller",
       ts: String(Date.now()),
       ttlMs: "40000",
+      isTest: "1",
     }).catch(() => {});
     setTimeout(() => {
       cancelIncomingCallNotification("test-caller").catch(() => {});

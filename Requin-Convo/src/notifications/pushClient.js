@@ -9,9 +9,17 @@ export { getNotifications, PUSH_ENABLED };
 
 const DEVICE_ID_KEY = "requin:push:deviceId";
 const LAST_TOKEN_KEY = "requin:push:lastToken";
-const LAST_REG_AT_KEY = "requin:push:lastRegAt";
+const LAST_REG_USER_KEY = "requin:push:lastRegisteredUserId";
+const REG_AT_PREFIX = "requin:push:regAt:";
 const ASKED_PERM_KEY = "requin:push:askedPerm";
-const REG_TTL_MS = 24 * 60 * 60 * 1000;
+const REG_TTL_MS = 6 * 60 * 60 * 1000;
+const RETRY_DELAYS_MS = [2000, 6000, 15000];
+
+let pendingRetryForUser = "";
+
+function getRegAtKey(userId, deviceId) {
+  return `${REG_AT_PREFIX}${String(userId || "").trim()}:${String(deviceId || "").trim()}`;
+}
 
 export function isExpoGo() {
   return (
@@ -170,37 +178,96 @@ export async function markNotificationPermissionAsked() {
   }
 }
 
+export function hasPendingRegistrationRetry(userId) {
+  const uid = String(userId || "").trim();
+  return Boolean(uid && pendingRetryForUser === uid);
+}
+
+export async function getLastRegistrationAt(userId) {
+  try {
+    const uid = String(userId || "").trim();
+    if (!uid) return 0;
+    const deviceId = await getDeviceId();
+    const raw = await AsyncStorage.getItem(getRegAtKey(uid, deviceId));
+    const ts = Number(raw || 0);
+    return Number.isFinite(ts) ? ts : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export async function clearRegistrationState(userId = "") {
+  pendingRetryForUser = "";
+  try {
+    const uid = String(userId || "").trim();
+    const keys = [LAST_REG_USER_KEY];
+    if (uid) {
+      const deviceId = await getDeviceId();
+      keys.push(getRegAtKey(uid, deviceId));
+    } else {
+      const allKeys = await AsyncStorage.getAllKeys();
+      for (const k of allKeys || []) {
+        if (String(k).startsWith(REG_AT_PREFIX)) keys.push(k);
+      }
+    }
+    await AsyncStorage.multiRemove(keys);
+  } catch {
+    // ignore
+  }
+}
+
 export async function registerDevice({
+  userId = "",
+  trigger = "manual",
   force = false,
   explicitToken = "",
-  retries = 3,
 } = {}) {
   const Notifications = getNotifications();
-  if (!Notifications || Platform.OS !== "android") return false;
+  if (!Notifications || Platform.OS !== "android") {
+    logPushDev("register skipped reason=unsupported");
+    return false;
+  }
+  const uid = String(userId || "").trim();
+  if (!uid) {
+    logPushDev("register skipped reason=no-session");
+    return false;
+  }
   try {
     await setupNotificationChannels();
     const perm = await Notifications.getPermissionsAsync();
     logPushDev(`permission=${perm?.status || (perm?.granted ? "granted" : "undetermined")}`);
-    if (!perm.granted) return false;
 
-    const [deviceId, lastToken, lastRegRaw] = await Promise.all([
+    const [deviceId, lastRegUser, lastToken] = await Promise.all([
       getDeviceId(),
+      AsyncStorage.getItem(LAST_REG_USER_KEY),
       AsyncStorage.getItem(LAST_TOKEN_KEY),
-      AsyncStorage.getItem(LAST_REG_AT_KEY),
     ]);
+    const regKey = getRegAtKey(uid, deviceId);
+    const lastRegRaw = await AsyncStorage.getItem(regKey);
 
     const tokenRes = explicitToken
       ? { data: explicitToken }
       : await Notifications.getDevicePushTokenAsync();
     const fcmToken =
       typeof tokenRes?.data === "string" ? tokenRes.data.trim() : "";
-    if (!fcmToken) return false;
+    if (!fcmToken) {
+      pendingRetryForUser = uid;
+      logPushDev(`register trigger=${trigger} result=failed status=0`);
+      return false;
+    }
     logPushDev("token obtained");
 
+    const userChanged = Boolean(uid && lastRegUser !== uid);
+    if (userChanged) {
+      logPushDev("register forced user-changed");
+    }
+    const effectiveTrigger = userChanged ? "userChanged" : trigger;
     const lastRegAt = Number(lastRegRaw || 0);
-    const within24h =
+    const within6h =
       lastRegAt > 0 && Date.now() - lastRegAt < REG_TTL_MS && lastToken === fcmToken;
-    if (!force && within24h) {
+
+    if (!force && !userChanged && !explicitToken && pendingRetryForUser !== uid && within6h) {
+      logPushDev("register skipped reason=throttled");
       return true;
     }
 
@@ -214,8 +281,7 @@ export async function registerDevice({
       );
     }
 
-    const maxAttempts = Math.max(1, Number(retries) || 1);
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
       try {
         await registerDeviceApi({
           token: fcmToken,
@@ -224,35 +290,45 @@ export async function registerDevice({
           appVersion,
           capabilities,
         });
+        pendingRetryForUser = "";
         await Promise.all([
           AsyncStorage.setItem(LAST_TOKEN_KEY, fcmToken),
-          AsyncStorage.setItem(LAST_REG_AT_KEY, String(Date.now())),
+          AsyncStorage.setItem(LAST_REG_USER_KEY, uid),
+          AsyncStorage.setItem(regKey, String(Date.now())),
         ]);
-        logPushDev("register ok");
+        logPushDev(`register trigger=${effectiveTrigger} result=ok`);
         return true;
       } catch (err) {
         const status = err?.response?.status ?? 0;
-        logPushDev(`register failed status=${status}`);
-        if (attempt < maxAttempts - 1) {
-          const delayMs = 2000 * Math.pow(2, attempt);
-          await new Promise((r) => setTimeout(r, delayMs));
+        logPushDev(`register trigger=${effectiveTrigger} result=failed status=${status}`);
+        if (attempt < RETRY_DELAYS_MS.length) {
+          await new Promise((r) => setTimeout(r, RETRY_DELAYS_MS[attempt]));
         }
       }
     }
+    pendingRetryForUser = uid;
     return false;
   } catch {
+    pendingRetryForUser = uid;
     return false;
   }
 }
 
-export async function unregisterDevice() {
+export async function unregisterDevice(userId = "") {
   try {
     const lastToken = await AsyncStorage.getItem(LAST_TOKEN_KEY);
-    if (!lastToken) return;
-    await unregisterDeviceApi({ token: lastToken });
-    await AsyncStorage.multiRemove([LAST_TOKEN_KEY, LAST_REG_AT_KEY]);
+    if (lastToken) {
+      await unregisterDeviceApi({ token: lastToken });
+    }
   } catch {
     // best effort
+  } finally {
+    await clearRegistrationState(userId);
+    try {
+      await AsyncStorage.removeItem(LAST_TOKEN_KEY);
+    } catch {
+      // ignore
+    }
   }
 }
 

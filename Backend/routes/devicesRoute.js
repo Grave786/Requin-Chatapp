@@ -1,6 +1,6 @@
 const express = require("express");
 const router = express.Router();
-const { verifyToken, requireChatAdmin } = require("../middleware/authMiddleware");
+const { verifyToken, requireChatAdmin, requireSuperAdmin } = require("../middleware/authMiddleware");
 const { createRateLimiter } = require("../middleware/rateLimitMiddleware");
 const {
   registerDevice,
@@ -9,6 +9,9 @@ const {
   updateDevicePrefs,
   getDeviceStatus,
   sendTestPush,
+  adminPushSummary,
+  adminPushUser,
+  adminTestPush,
 } = require("../controllers/devicesController");
 
 const testPushRateLimiter = createRateLimiter({
@@ -34,5 +37,9 @@ router.get("/prefs", getDevicePrefs);
 router.put("/prefs", updateDevicePrefs);
 router.get("/status", requireChatAdmin, getDeviceStatus);
 router.post("/test-push", requireChatAdmin, testPushRateLimiter, sendTestPush);
+
+router.get("/admin/summary", requireSuperAdmin, adminPushSummary);
+router.get("/admin/user/:userId", requireSuperAdmin, adminPushUser);
+router.post("/admin/test-push", requireSuperAdmin, testPushRateLimiter, adminTestPush);
 
 module.exports = router;
