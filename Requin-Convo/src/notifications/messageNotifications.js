@@ -76,7 +76,7 @@ export async function ensureMessageChannel() {
       importance: AndroidImportance.HIGH,
       sound: "default",
       vibration: true,
-      vibrationPattern: [0, 250, 250, 250],
+      vibrationPattern: [200, 250, 250, 250],
       visibility: AndroidVisibility.PRIVATE,
       bypassDnd: false,
     });
@@ -84,6 +84,13 @@ export async function ensureMessageChannel() {
     return true;
   } catch (err) {
     console.warn("[push] message channel failed:", err?.name, err?.message);
+    appendDiagLog({
+      source: "messageNotif",
+      event: "channel-error",
+      type: "message",
+      ok: false,
+      detail: `${err?.name || "Error"}: ${err?.message || "message channel failed"}`,
+    });
     return false;
   }
 }

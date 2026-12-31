@@ -5,6 +5,7 @@ import { registerDeviceApi, unregisterDeviceApi } from "../api/devices";
 import { getNotifications, PUSH_ENABLED } from "../config/features";
 import { getBackgroundCapabilities } from "./backgroundTask";
 import { ensureMessageChannel, MESSAGE_CHANNEL_ID } from "./messageNotifications";
+import { ensureIncomingCallChannel } from "../calls/callNotifications";
 import { appendDiagLog } from "./diagnosticsLog";
 
 export { getNotifications, PUSH_ENABLED };
@@ -48,6 +49,7 @@ export async function setupNotificationChannels() {
   if (!Notifications) return;
   try {
     await ensureMessageChannel();
+    await ensureIncomingCallChannel();
 
     await Notifications.setNotificationChannelAsync("calls_v2", {
       name: "Calls",
@@ -253,6 +255,10 @@ export async function registerDevice({
     const userChanged = Boolean(uid && lastRegUser !== uid);
     if (userChanged) {
       logPushDev("register forced user-changed");
+    }
+    if (trigger === "tokenRefresh" && !userChanged && lastToken && lastToken === fcmToken) {
+      logPushDev("register skipped reason=token-unchanged");
+      return true;
     }
     const effectiveTrigger = userChanged ? "userChanged" : trigger;
     const lastRegAt = Number(lastRegRaw || 0);

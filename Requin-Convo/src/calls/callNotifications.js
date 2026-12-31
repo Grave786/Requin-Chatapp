@@ -62,7 +62,7 @@ export async function ensureIncomingCallChannel() {
       importance: AndroidImportance.HIGH,
       sound: "default",
       vibration: true,
-      vibrationPattern: [0, 800, 600, 800],
+      vibrationPattern: [300, 800, 600, 800],
       visibility: AndroidVisibility.PUBLIC,
       bypassDnd: false,
     });
@@ -70,6 +70,13 @@ export async function ensureIncomingCallChannel() {
     return true;
   } catch (err) {
     console.warn("[push] call channel failed:", err?.name, err?.message);
+    appendDiagLog({
+      source: "callNotif",
+      event: "channel-error",
+      type: "call",
+      ok: false,
+      detail: `${err?.name || "Error"}: ${err?.message || "call channel failed"}`,
+    });
     return false;
   }
 }

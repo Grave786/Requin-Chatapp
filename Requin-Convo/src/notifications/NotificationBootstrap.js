@@ -402,7 +402,6 @@ export default function NotificationBootstrap({ navigationRef }) {
               registerDevice({
                 userId: uid,
                 trigger: "tokenRefresh",
-                force: true,
                 explicitToken: raw,
               });
             }
