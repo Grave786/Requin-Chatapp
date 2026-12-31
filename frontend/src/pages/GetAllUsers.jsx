@@ -23,31 +23,6 @@ import {
 const PAGE_SIZE = 20;
 
 function UsersTableSkeleton() {
-  const handleToggleDiagnostics = async (targetUser) => {
-    const uid = String(targetUser?._id || "");
-    if (!uid || togglingDiagId === uid) return;
-    const nextEnabled = !targetUser.diagnosticsEnabled;
-    setTogglingDiagId(uid);
-    try {
-      await axios.put(adminUserDiagnosticsRoute(uid), { enabled: nextEnabled });
-      setUsers((prev) =>
-        prev.map((item) =>
-          String(item._id) === uid
-            ? { ...item, diagnosticsEnabled: nextEnabled }
-            : item
-        )
-      );
-    } catch (err) {
-      setError(
-        err?.response?.data?.msg ||
-          err?.response?.data?.message ||
-          "Failed to update diagnostics permission."
-      );
-    } finally {
-      setTogglingDiagId("");
-    }
-  };
-
   return (
     <div className="space-y-2.5 p-4" aria-label="Loading users">
       {Array.from({ length: 8 }).map((_, idx) => (
@@ -91,32 +66,7 @@ const GetAllUsers = ({ embedded = false }) => {
       setDebouncedSearch(searchInput.trim());
       setPage(1);
     }, 300);
-    const handleToggleDiagnostics = async (targetUser) => {
-    const uid = String(targetUser?._id || "");
-    if (!uid || togglingDiagId === uid) return;
-    const nextEnabled = !targetUser.diagnosticsEnabled;
-    setTogglingDiagId(uid);
-    try {
-      await axios.put(adminUserDiagnosticsRoute(uid), { enabled: nextEnabled });
-      setUsers((prev) =>
-        prev.map((item) =>
-          String(item._id) === uid
-            ? { ...item, diagnosticsEnabled: nextEnabled }
-            : item
-        )
-      );
-    } catch (err) {
-      setError(
-        err?.response?.data?.msg ||
-          err?.response?.data?.message ||
-          "Failed to update diagnostics permission."
-      );
-    } finally {
-      setTogglingDiagId("");
-    }
-  };
-
-  return () => clearTimeout(timer);
+    return () => clearTimeout(timer);
   }, [searchInput]);
 
   const fetchUsers = useCallback(async () => {
@@ -168,32 +118,7 @@ const GetAllUsers = ({ embedded = false }) => {
 
   useEffect(() => {
     fetchUsers();
-    const handleToggleDiagnostics = async (targetUser) => {
-    const uid = String(targetUser?._id || "");
-    if (!uid || togglingDiagId === uid) return;
-    const nextEnabled = !targetUser.diagnosticsEnabled;
-    setTogglingDiagId(uid);
-    try {
-      await axios.put(adminUserDiagnosticsRoute(uid), { enabled: nextEnabled });
-      setUsers((prev) =>
-        prev.map((item) =>
-          String(item._id) === uid
-            ? { ...item, diagnosticsEnabled: nextEnabled }
-            : item
-        )
-      );
-    } catch (err) {
-      setError(
-        err?.response?.data?.msg ||
-          err?.response?.data?.message ||
-          "Failed to update diagnostics permission."
-      );
-    } finally {
-      setTogglingDiagId("");
-    }
-  };
-
-  return () => {
+    return () => {
       if (abortRef.current) abortRef.current.abort();
     };
   }, [fetchUsers, reloadNonce]);
