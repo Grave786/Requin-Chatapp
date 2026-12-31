@@ -183,6 +183,21 @@ const Contacts = ({
     });
   }, [groupChats, convPrefs]);
 
+  const canCreateGroup = useMemo(() => {
+    if (!userDetails || typeof userDetails !== "object") return false;
+    if (
+      userDetails.globalRole === "super_admin" ||
+      userDetails.appRole === "super_admin" ||
+      userDetails.appRole === "admin"
+    ) {
+      return true;
+    }
+    const perms = Array.isArray(userDetails.permissions)
+      ? userDetails.permissions
+      : [];
+    return perms.includes("*") || perms.includes("chat:group:create");
+  }, [userDetails]);
+
   const openItemContextMenu = (e, type, item) => {
     e.preventDefault();
     e.stopPropagation();
@@ -198,17 +213,23 @@ const Contacts = ({
         title="Groups"
         count={groupChats?.length || 0}
       >
-        <div className="px-2 pb-1 flex items-center justify-between text-xs text-rq-muted">
-          <span>New group</span>
-          <GroupChatModal userDetails={userDetails} />
-        </div>
+        {canCreateGroup && (
+          <div className="px-2 pb-1 flex items-center justify-between text-xs text-rq-muted">
+            <span>New group</span>
+            <GroupChatModal userDetails={userDetails} />
+          </div>
+        )}
         {loadingGroups && groupChats.length === 0 ? (
           <SidebarListSkeleton count={4} avatarShape="square" />
         ) : groupChats?.length === 0 ? (
           <EmptyState
             icon={Users}
             title="No groups yet"
-            hint="Create a group using the button above"
+            hint={
+              canCreateGroup
+                ? "Create a group using the button above"
+                : "You are not in any groups yet"
+            }
           />
         ) : (
           <>

@@ -304,3 +304,41 @@ export async function updateConversationPreferenceApi({
   const res = await apiClient.put(`/api/chat/preferences/${type}/${cid}`, body);
   return res.data?.data || null;
 }
+
+export async function uploadConversationWallpaperApi({
+  conversationType,
+  conversationId,
+  file,
+} = {}) {
+  const type = String(conversationType || "dm").trim().toLowerCase();
+  const cid = toId(conversationId);
+  if (!cid || !file?.uri) throw new Error("Missing wallpaper file");
+  const form = new FormData();
+  form.append("wallpaper", {
+    uri: file.uri,
+    name: file.name || "wallpaper.jpg",
+    type: file.type || "image/jpeg",
+  });
+  const res = await apiClient.post(
+    `/api/chat/preferences/${type}/${cid}/wallpaper`,
+    form,
+    {
+      headers: { "Content-Type": "multipart/form-data" },
+      timeout: 30000,
+    }
+  );
+  return res.data?.data || null;
+}
+
+export async function removeConversationWallpaperApi({
+  conversationType,
+  conversationId,
+} = {}) {
+  const type = String(conversationType || "dm").trim().toLowerCase();
+  const cid = toId(conversationId);
+  if (!cid) throw new Error("Missing conversationId");
+  const res = await apiClient.delete(
+    `/api/chat/preferences/${type}/${cid}/wallpaper`
+  );
+  return res.data?.data || null;
+}

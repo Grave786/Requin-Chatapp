@@ -1,9 +1,16 @@
+const crypto = require("crypto");
+const path = require("path");
 const mongoose = require("mongoose");
 const Chat = require("../models/chatModel");
 const Channel = require("../models/ChannelModel");
 const DeletedChats = require("../models/DeleteChats");
 const Notification = require("../models/notificationModel");
 const ConversationPreference = require("../models/ConversationPreferenceModel");
+const {
+  buildSpacesObjectUrl,
+  signSpacesUrl,
+  uploadPrivateObject,
+} = require("../utils/fileUploadGuard");
 const {
   findHrmsUserById,
   findHrmsUsersByIds,
@@ -20,6 +27,21 @@ const s3 = new AWS.S3({
 });
 const createGroup = async (req, res) => {
   try {
+    const isGlobalSuper = req.identity?.globalRole === "super_admin";
+    const perms = Array.isArray(req.identity?.permissions)
+      ? req.identity.permissions
+      : [];
+    const canCreate =
+      isGlobalSuper ||
+      perms.includes("*") ||
+      perms.includes("chat:group:create");
+    if (!canCreate) {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden: Only admin, lead, or manager roles can create groups.",
+      });
+    }
+
     const { chatName, users, groupAdmin } = req.body;
 
     if (!chatName || !users || users.length < 3 || !groupAdmin) {
@@ -37,7 +59,6 @@ const createGroup = async (req, res) => {
         message: "A group chat with this name already exists.",
       });
     }
-    const isGlobalSuper = req.identity?.globalRole === "super_admin";
     const orgCheck = await assertUsersInOrg(
       users,
       req.identity?.orgId || "",
@@ -652,16 +673,67 @@ const VALID_COLOR_IDS = new Set([
 const VALID_WALLPAPER_IDS = new Set([
   "",
   "none",
+  "custom",
   "wallpaper_1",
   "wallpaper_2",
   "wallpaper_3",
   "wallpaper_4",
   "wallpaper_5",
 ]);
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const MAX_WALLPAPER_BYTES = 5 * 1024 * 1024;
 
-function formatPreference(doc) {
+function detectWallpaperImageType(file) {
+  const buf = file?.data;
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
+  const mime = String(file?.mimetype || "").toLowerCase().trim();
+  const ext = path.extname(String(file?.name || "")).toLowerCase();
+  if (
+    buf[0] === 0xff &&
+    buf[1] === 0xd8 &&
+    buf[2] === 0xff &&
+    (!mime || mime === "image/jpeg" || mime === "image/jpg") &&
+    (!ext || ext === ".jpg" || ext === ".jpeg")
+  ) {
+    return { ext: ".jpg", mime: "image/jpeg" };
+  }
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    (!mime || mime === "image/png") &&
+    (!ext || ext === ".png")
+  ) {
+    return { ext: ".png", mime: "image/png" };
+  }
+  if (
+    buf.slice(0, 4).toString("ascii") === "RIFF" &&
+    buf.slice(8, 12).toString("ascii") === "WEBP" &&
+    (!mime || mime === "image/webp") &&
+    (!ext || ext === ".webp")
+  ) {
+    return { ext: ".webp", mime: "image/webp" };
+  }
+  return null;
+}
+
+async function deleteWallpaperObject(key) {
+  const cleanKey = String(key || "").trim();
+  if (!cleanKey || !process.env.AWS_BUCKETNAME) return;
+  await s3
+    .deleteObject({ Bucket: process.env.AWS_BUCKETNAME, Key: cleanKey })
+    .promise()
+    .catch(() => {});
+}
+
+async function formatPreference(doc) {
   if (!doc) return null;
   const rawWallpaper = String(doc.theme?.wallpaperId || "");
+  const customKey = String(doc.theme?.customWallpaper || "").trim();
+  const customWallpaperUrl = customKey
+    ? await signSpacesUrl(buildSpacesObjectUrl(customKey))
+    : "";
   return {
     conversationType: doc.conversationType,
     conversationId: doc.conversationId,
@@ -671,6 +743,14 @@ function formatPreference(doc) {
     theme: {
       colorId: String(doc.theme?.colorId || ""),
       wallpaperId: VALID_WALLPAPER_IDS.has(rawWallpaper) ? rawWallpaper : "none",
+      customWallpaper: customKey,
+      customWallpaperUrl,
+      customColor: String(doc.theme?.customColor || ""),
+      dimStrength:
+        typeof doc.theme?.dimStrength === "number" &&
+        Number.isFinite(doc.theme.dimStrength)
+          ? doc.theme.dimStrength
+          : null,
     },
   };
 }
@@ -684,9 +764,10 @@ const getConversationPreferences = async (req, res) => {
     const docs = await ConversationPreference.find({ userId })
       .sort({ pinned: -1, pinnedAt: -1, updatedAt: -1 })
       .lean();
+    const formatted = await Promise.all(docs.map(formatPreference));
     return res.status(200).json({
       status: true,
-      data: docs.map(formatPreference),
+      data: formatted,
     });
   } catch (error) {
     console.error("getConversationPreferences error:", error.message);
@@ -777,6 +858,36 @@ const updateConversationPreference = async (req, res) => {
         }
         update["theme.wallpaperId"] = wid;
       }
+      if (body.theme.customColor !== undefined) {
+        const hex = String(body.theme.customColor || "").trim();
+        if (hex && !HEX_COLOR_RE.test(hex)) {
+          return res.status(400).json({
+            status: false,
+            msg: "customColor must be a #RRGGBB hex color",
+          });
+        }
+        update["theme.customColor"] = hex;
+      }
+      if (body.theme.customWallpaper === "" || body.theme.customWallpaper === null) {
+        if (existing?.theme?.customWallpaper) {
+          deleteWallpaperObject(existing.theme.customWallpaper);
+        }
+        update["theme.customWallpaper"] = "";
+      }
+      if (body.theme.dimStrength !== undefined) {
+        if (body.theme.dimStrength === null || body.theme.dimStrength === "") {
+          update["theme.dimStrength"] = null;
+        } else {
+          const num = Number(body.theme.dimStrength);
+          if (!Number.isFinite(num) || num < 0 || num > 90) {
+            return res.status(400).json({
+              status: false,
+              msg: "dimStrength must be between 0 and 90",
+            });
+          }
+          update["theme.dimStrength"] = Math.round(num);
+        }
+      }
     }
 
     if (Object.keys(update).length === 0) {
@@ -789,7 +900,7 @@ const updateConversationPreference = async (req, res) => {
       { upsert: true, new: true }
     ).lean();
 
-    const payload = formatPreference(updated);
+    const payload = await formatPreference(updated);
     const io = req.app?.get("io");
     if (io) {
       io.to(`user:${userId}`).emit("conversation:prefs-updated", payload);
@@ -799,6 +910,136 @@ const updateConversationPreference = async (req, res) => {
   } catch (error) {
     console.error("updateConversationPreference error:", error.message);
     return res.status(500).json({ status: false, msg: "Failed to update preference" });
+  }
+};
+
+const uploadConversationWallpaper = async (req, res) => {
+  try {
+    const userId = String(req.identity?.subjectId || "");
+    if (!userId) {
+      return res.status(401).json({ status: false, msg: "Unauthorized" });
+    }
+    const conversationType = String(req.params?.type || "").trim().toLowerCase();
+    const conversationId = String(req.params?.conversationId || "").trim();
+    if (!["dm", "group", "channel"].includes(conversationType) || !conversationId) {
+      return res.status(400).json({
+        status: false,
+        msg: "Valid conversationType and conversationId are required",
+      });
+    }
+
+    const file =
+      req.files?.wallpaper || req.files?.file || req.files?.files || null;
+    if (!file || Array.isArray(file)) {
+      return res.status(400).json({ status: false, msg: "Wallpaper image file is required" });
+    }
+    const size = Number(file.size || file.data?.length || 0);
+    if (size <= 0 || size > MAX_WALLPAPER_BYTES) {
+      return res.status(400).json({
+        status: false,
+        msg: "Wallpaper must be 5 MB or smaller",
+      });
+    }
+    const detected = detectWallpaperImageType(file);
+    if (!detected) {
+      return res.status(400).json({
+        status: false,
+        msg: "Only JPG, PNG, and WEBP images are allowed",
+      });
+    }
+
+    const existing = await ConversationPreference.findOne({
+      userId,
+      conversationType,
+      conversationId,
+    }).lean();
+
+    const rand = crypto.randomBytes(6).toString("hex");
+    const key = `uploads/wallpapers/${userId}/${Date.now()}-${rand}${detected.ext}`;
+    await uploadPrivateObject({
+      buffer: file.data,
+      key,
+      contentType: detected.mime,
+      originalName: `wallpaper${detected.ext}`,
+    });
+
+    const updated = await ConversationPreference.findOneAndUpdate(
+      { userId, conversationType, conversationId },
+      {
+        $set: {
+          "theme.customWallpaper": key,
+          "theme.wallpaperId": "custom",
+        },
+      },
+      { upsert: true, new: true }
+    ).lean();
+
+    if (existing?.theme?.customWallpaper && existing.theme.customWallpaper !== key) {
+      deleteWallpaperObject(existing.theme.customWallpaper);
+    }
+
+    const payload = await formatPreference(updated);
+    const io = req.app?.get("io");
+    if (io) {
+      io.to(`user:${userId}`).emit("conversation:prefs-updated", payload);
+    }
+    return res.status(200).json({ status: true, data: payload });
+  } catch (error) {
+    console.error("uploadConversationWallpaper error:", error.message);
+    return res.status(500).json({ status: false, msg: "Failed to upload wallpaper" });
+  }
+};
+
+const removeConversationWallpaper = async (req, res) => {
+  try {
+    const userId = String(req.identity?.subjectId || "");
+    if (!userId) {
+      return res.status(401).json({ status: false, msg: "Unauthorized" });
+    }
+    const conversationType = String(req.params?.type || "").trim().toLowerCase();
+    const conversationId = String(req.params?.conversationId || "").trim();
+    if (!["dm", "group", "channel"].includes(conversationType) || !conversationId) {
+      return res.status(400).json({
+        status: false,
+        msg: "Valid conversationType and conversationId are required",
+      });
+    }
+
+    const existing = await ConversationPreference.findOne({
+      userId,
+      conversationType,
+      conversationId,
+    }).lean();
+
+    if (existing?.theme?.customWallpaper) {
+      await deleteWallpaperObject(existing.theme.customWallpaper);
+    }
+
+    const nextWallpaperId =
+      existing?.theme?.wallpaperId === "custom"
+        ? "none"
+        : existing?.theme?.wallpaperId || "none";
+
+    const updated = await ConversationPreference.findOneAndUpdate(
+      { userId, conversationType, conversationId },
+      {
+        $set: {
+          "theme.customWallpaper": "",
+          "theme.wallpaperId": nextWallpaperId,
+        },
+      },
+      { upsert: true, new: true }
+    ).lean();
+
+    const payload = await formatPreference(updated);
+    const io = req.app?.get("io");
+    if (io) {
+      io.to(`user:${userId}`).emit("conversation:prefs-updated", payload);
+    }
+    return res.status(200).json({ status: true, data: payload });
+  } catch (error) {
+    console.error("removeConversationWallpaper error:", error.message);
+    return res.status(500).json({ status: false, msg: "Failed to remove wallpaper" });
   }
 };
 
@@ -813,4 +1054,6 @@ module.exports = {
   clearChatForUser,
   getConversationPreferences,
   updateConversationPreference,
+  uploadConversationWallpaper,
+  removeConversationWallpaper,
 };

@@ -10,7 +10,6 @@ const STAFF_CHAT_PERMISSIONS = [
   "chat:read",
   "chat:send",
   "chat:group",
-  "chat:group:create",
   "chat:channel",
   "chat:channel:read",
   "chat:channel:create",
@@ -69,12 +68,13 @@ function classifyHrmsEmployeeTier(roleDoc) {
     };
   }
 
-  // Leadership / HR / Manager / TL roles identified dynamically by HRMS management capabilities
+  // Leadership / HR / Manager / TL / Admin roles identified by HRMS management capabilities or role name
   const hasLeadershipCapabilities =
     hrmsPerms.has("ManageRole") ||
     hrmsPerms.has("AddEmployee") ||
     hrmsPerms.has("ApproveOrRejectLeaveRequest") ||
-    hrmsPerms.has("GetLeaveRequestsByManager");
+    hrmsPerms.has("GetLeaveRequestsByManager") ||
+    /\b(admin|lead|manager)\b/i.test(roleName);
 
   if (hasLeadershipCapabilities) {
     return {

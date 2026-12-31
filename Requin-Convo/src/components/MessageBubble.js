@@ -59,6 +59,7 @@ export default function MessageBubble({
   onLongPress,
   onPressQuote,
   bubbleOutColor = "",
+  bubbleOutTextColor = "",
   onReact,
   onCallAgain,
   onPressInfo,
@@ -430,7 +431,7 @@ export default function MessageBubble({
                   styles.msgText,
                   {
                     color: isSelf
-                      ? theme.bubbleOutText
+                      ? bubbleOutTextColor || theme.bubbleOutText
                       : theme.bubbleInText,
                   },
                 ]}

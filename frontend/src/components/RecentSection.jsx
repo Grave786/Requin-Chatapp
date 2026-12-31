@@ -66,41 +66,129 @@ export default function RecentSection({
     [channels]
   );
 
-  const recentItems = useMemo(() => {
-    if (!recentKey) return [];
-    const stored = canonicalizeAndSaveRecent(userObj, {
-      contacts: dmList,
-      groups: grpList,
-      channels: chList,
-      orgId,
-    });
-    if (stored.length === 0) return [];
-
-    const dmById = new Map();
+  const { dmById, grpById, chById, stored } = useMemo(() => {
+    const dMap = new Map();
     for (const c of dmList) {
       if (!c) continue;
       for (const candidate of [c._id, c.id, c.hrmsId, c.employeeId, c.userId]) {
         const s = candidate !== undefined && candidate !== null ? String(candidate).trim() : "";
-        if (s && !dmById.has(s)) dmById.set(s, c);
+        if (s && !dMap.has(s)) dMap.set(s, c);
       }
       if (c.username) {
         const unameLower = String(c.username).trim().toLowerCase();
-        if (unameLower && !dmById.has(unameLower)) dmById.set(unameLower, c);
+        if (unameLower && !dMap.has(unameLower)) dMap.set(unameLower, c);
       }
     }
-    const grpById = new Map(
-      grpList
-        .filter((g) => g?._id || g?.id)
-        .map((g) => [String(g._id || g.id).trim(), g])
-    );
-    const chById = new Map();
+    const gMap = new Map();
+    for (const g of grpList) {
+      if (!g) continue;
+      for (const candidate of [g._id, g.id]) {
+        const s = candidate !== undefined && candidate !== null ? String(candidate).trim() : "";
+        if (s && !gMap.has(s)) gMap.set(s, g);
+      }
+    }
+    const cMap = new Map();
     for (const ch of chList) {
       if (!ch) continue;
       for (const candidate of [ch._id, ch.id, ch.channelId]) {
         const s = candidate !== undefined && candidate !== null ? String(candidate).trim() : "";
-        if (s && !chById.has(s)) chById.set(s, ch);
+        if (s && !cMap.has(s)) cMap.set(s, ch);
       }
     }
+    const storedEntries = recentKey
+      ? canonicalizeAndSaveRecent(userObj, {
+          contacts: dmList,
+          groups: grpList,
+          channels: chList,
+          orgId,
+        })
+      : [];
+    return { dmById: dMap, grpById: gMap, chById: cMap, stored: storedEntries };
+  }, [recentKey, userObj, orgId, dmList, grpList, chList, localTick]);
+
+  const pinnedItems = useMemo(() => {
+    const entries = Object.values(convPrefs || {}).filter((p) => p?.pinned);
+    if (entries.length === 0) return [];
+    entries.sort(
+      (a, b) => new Date(b.pinnedAt || 0).getTime() - new Date(a.pinnedAt || 0).getTime()
+    );
+    const out = [];
+    const seen = new Set();
+    for (const p of entries) {
+      const rawCid = String(p.conversationId || "").trim();
+      const t = p.conversationType;
+      if (!rawCid || !t) continue;
+      const can = resolveCanonicalId(t, rawCid, dmList, grpList, chList, "");
+      const cid = can.canonicalId || rawCid;
+      const k = `${t}:${cid}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+
+      const storedMatch = stored.find(
+        (s) => s.type === t && (String(s.id) === cid || String(s.id) === rawCid)
+      );
+      const activeMatch =
+        currentChat && String(currentChat._id || "") === cid ? currentChat : null;
+
+      if (t === "dm") {
+        const contact =
+          can.matched ||
+          dmById.get(cid) ||
+          dmById.get(rawCid) ||
+          (activeMatch && !activeMatch.isGroupChat && !activeMatch.isChannel
+            ? activeMatch
+            : null);
+        out.push({
+          key: k,
+          type: "dm",
+          item: contact || {
+            _id: cid,
+            username: storedMatch?.name || (contactsLoading ? "Loading..." : "Direct Message"),
+            profilePicture: storedMatch?.avatar || "",
+          },
+        });
+      } else if (t === "group") {
+        const group =
+          can.matched ||
+          grpById.get(cid) ||
+          grpById.get(rawCid) ||
+          (activeMatch?.isGroupChat ? activeMatch : null);
+        out.push({
+          key: k,
+          type: "group",
+          item: group || {
+            _id: cid,
+            chatName: storedMatch?.name || "Group",
+            isGroupChat: true,
+          },
+        });
+      } else if (t === "channel") {
+        const ch =
+          can.matched ||
+          chById.get(cid) ||
+          chById.get(rawCid) ||
+          (activeMatch?.isChannel ? activeMatch : null);
+        out.push({
+          key: k,
+          type: "channel",
+          item: ch || {
+            _id: cid,
+            name: storedMatch?.name || "Channel",
+            isChannel: true,
+          },
+        });
+      }
+    }
+    return out;
+  }, [convPrefs, dmList, grpList, chList, dmById, grpById, chById, stored, currentChat, contactsLoading]);
+
+  const pinnedKeySet = useMemo(
+    () => new Set(pinnedItems.map((p) => p.key)),
+    [pinnedItems]
+  );
+
+  const recentItems = useMemo(() => {
+    if (!recentKey || stored.length === 0) return [];
 
     const dedupedByCanonical = new Map();
     for (const entry of stored) {
@@ -115,7 +203,7 @@ export default function RecentSection({
       const cid = can.canonicalId || entry.id;
       const canonicalKey = `${entry.type}:${cid}`;
       if (dedupedByCanonical.has(canonicalKey)) continue;
-      if (convPrefs[canonicalKey]?.pinned) continue;
+      if (pinnedKeySet.has(canonicalKey)) continue;
 
       if (entry.type === "dm") {
         const contact =
@@ -160,32 +248,7 @@ export default function RecentSection({
     }
 
     return Array.from(dedupedByCanonical.values()).slice(0, RECENT_LIMIT);
-  }, [recentKey, userObj, orgId, dmList, grpList, chList, contactsLoading, localTick, convPrefs]);
-
-  const pinnedItems = useMemo(() => {
-    const entries = Object.values(convPrefs || {}).filter((p) => p?.pinned);
-    if (entries.length === 0) return [];
-    entries.sort(
-      (a, b) => new Date(b.pinnedAt || 0).getTime() - new Date(a.pinnedAt || 0).getTime()
-    );
-    const out = [];
-    for (const p of entries) {
-      const cid = String(p.conversationId || "").trim();
-      const t = p.conversationType;
-      if (!cid || !t) continue;
-      if (t === "dm") {
-        const contact = dmList.find((c) => String(c?._id || "") === cid);
-        if (contact) out.push({ key: `dm:${cid}`, type: "dm", item: contact });
-      } else if (t === "group") {
-        const group = grpList.find((g) => String(g?._id || "") === cid);
-        if (group) out.push({ key: `group:${cid}`, type: "group", item: group });
-      } else if (t === "channel") {
-        const ch = chList.find((c) => String(c?._id || "") === cid);
-        if (ch) out.push({ key: `channel:${cid}`, type: "channel", item: ch });
-      }
-    }
-    return out;
-  }, [convPrefs, dmList, grpList, chList]);
+  }, [recentKey, stored, dmList, grpList, chList, dmById, grpById, chById, contactsLoading, pinnedKeySet]);
 
   const openContextMenu = (e, type, item) => {
     e.preventDefault();

@@ -16,28 +16,72 @@ export const CHAT_WALLPAPERS = [
   { id: "wallpaper_5", label: "5", image: require("../../assets/wallpapers/wallpaper_5.jpg") },
 ];
 
-export function resolveChatTheme({ colorId = "default", wallpaperId = "none", baseTheme }) {
+export function getContrastTextColor(hex) {
+  const m = String(hex || "").trim().match(/^#([0-9a-fA-F]{6})$/);
+  if (!m) return "#FFFFFF";
+  const intVal = parseInt(m[1], 16);
+  const r = ((intVal >> 16) & 255) / 255;
+  const g = ((intVal >> 8) & 255) / 255;
+  const b = (intVal & 255) / 255;
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return lum > 0.6 ? "#111B21" : "#FFFFFF";
+}
+
+export function resolveChatTheme({
+  colorId = "default",
+  wallpaperId = "none",
+  customColor = "",
+  customWallpaperUrl = "",
+  dimStrength = null,
+  baseTheme,
+}) {
   const isDark = baseTheme?.mode === "dark";
   const colorObj =
     CHAT_COLOR_THEMES.find((c) => c.id === colorId) || CHAT_COLOR_THEMES[0];
   const wallObj =
     CHAT_WALLPAPERS.find((w) => w.id === wallpaperId) || CHAT_WALLPAPERS[0];
 
+  const validCustomColor = /^#[0-9a-fA-F]{6}$/.test(String(customColor || "").trim())
+    ? String(customColor).trim()
+    : "";
+
   const colorBg =
-    colorObj.id !== "default"
+    !validCustomColor && colorObj.id !== "default"
       ? isDark
         ? colorObj.darkBg
         : colorObj.lightBg
       : null;
 
-  const isCustomColor = colorObj.id !== "default";
+  const isCustomColor = Boolean(validCustomColor || colorObj.id !== "default");
+  const bubbleOut = validCustomColor
+    ? validCustomColor
+    : colorObj.id !== "default"
+    ? colorObj.swatch
+    : baseTheme?.bubbleOut;
+  const bubbleOutText = isCustomColor
+    ? getContrastTextColor(bubbleOut)
+    : baseTheme?.bubbleOutText;
+
+  const wallpaperImage =
+    wallpaperId === "custom" && customWallpaperUrl
+      ? { uri: customWallpaperUrl }
+      : wallObj.image || null;
+
+  const defaultDim = isDark ? 48 : 42;
+  const dimPct =
+    typeof dimStrength === "number" && Number.isFinite(dimStrength)
+      ? Math.max(0, Math.min(90, dimStrength))
+      : defaultDim;
+
   return {
     colorId: colorObj.id,
-    wallpaperId: wallObj.id,
+    wallpaperId: wallpaperId === "custom" && customWallpaperUrl ? "custom" : wallObj.id,
     chatBg: colorBg || baseTheme?.chatBg || "#0B141A",
-    wallpaperImage: wallObj.image || null,
-    accent: isCustomColor ? colorObj.swatch : baseTheme?.primary,
-    bubbleOut: isCustomColor ? colorObj.swatch : baseTheme?.bubbleOut,
-    bubbleOutText: isCustomColor ? "#FFFFFF" : baseTheme?.bubbleOutText,
+    wallpaperImage,
+    dimOpacity: dimPct / 100,
+    dimStrength: dimPct,
+    accent: isCustomColor ? bubbleOut : baseTheme?.primary,
+    bubbleOut,
+    bubbleOutText,
   };
 }

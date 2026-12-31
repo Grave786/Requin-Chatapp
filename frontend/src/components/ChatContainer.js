@@ -22,6 +22,7 @@ import {
   deleteMessageRoute,
   bulkDeleteMessagesRoute,
   clearChatRoute,
+  chatWallpaperRoute,
 } from "../utilis/APIRoutes";
 import { getPresenceMeta, formatCustomStatusText } from "../utilis/userStatus";
 import { toast } from "react-toastify";
@@ -30,7 +31,7 @@ import VideoCall from "./VideoCall";
 import { IoMdNotifications } from "react-icons/io";
 import { BsFillFilePdfFill } from "react-icons/bs";
 import { Users, Hash, Info, MessageSquare, Menu, RefreshCw, ArrowDown, Search, MoreVertical, Eraser, Palette, X, VolumeX, Volume2 } from "lucide-react";
-import { CHAT_COLOR_THEMES, CHAT_WALLPAPERS, resolveChatTheme } from "../utilis/chatThemes";
+import { CHAT_COLOR_THEMES, CHAT_WALLPAPERS, resolveChatTheme, resizeWallpaperImage } from "../utilis/chatThemes";
 import { Avatar, IconButton, EmptyState, Skeleton } from "./ui";
 import { MessageRow } from "./chat/MessageRow";
 import { DateDivider } from "./chat/DateDivider";
@@ -182,6 +183,11 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
   const [isThemeModalOpen, setIsThemeModalOpen] = useState(false);
   const [themeColorDraft, setThemeColorDraft] = useState("default");
   const [themeWallpaperDraft, setThemeWallpaperDraft] = useState("none");
+  const [themeCustomColorDraft, setThemeCustomColorDraft] = useState("");
+  const [themeCustomWallpaperUrl, setThemeCustomWallpaperUrl] = useState("");
+  const [themeDimDraft, setThemeDimDraft] = useState(50);
+  const [isUploadingWallpaper, setIsUploadingWallpaper] = useState(false);
+  const wallpaperInputRef = useRef(null);
   const [isClearDialogOpen, setIsClearDialogOpen] = useState(false);
   const [isClearingChat, setIsClearingChat] = useState(false);
   const lastSelectedIdRef = useRef(null);
@@ -2528,6 +2534,15 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
                         const curPref = convPrefs?.[`${convType}:${String(currentChat._id)}`];
                         setThemeColorDraft(curPref?.theme?.colorId || "default");
                         setThemeWallpaperDraft(curPref?.theme?.wallpaperId || "none");
+                        setThemeCustomColorDraft(curPref?.theme?.customColor || "");
+                        setThemeCustomWallpaperUrl(curPref?.theme?.customWallpaperUrl || "");
+                        setThemeDimDraft(
+                          typeof curPref?.theme?.dimStrength === "number"
+                            ? curPref.theme.dimStrength
+                            : document.documentElement.classList.contains("dark")
+                            ? 50
+                            : 42
+                        );
                         setIsThemeModalOpen(true);
                       }}
                       className="w-full px-3 py-2 text-left text-xs font-medium text-rq-text hover:bg-rq-hover flex items-center gap-2 transition"
@@ -2653,11 +2668,15 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
             const resolved = resolveChatTheme({
               colorId: curPref?.theme?.colorId || "default",
               wallpaperId: curPref?.theme?.wallpaperId || "none",
+              customColor: curPref?.theme?.customColor || "",
+              customWallpaperUrl: curPref?.theme?.customWallpaperUrl || "",
+              dimStrength: curPref?.theme?.dimStrength,
               isDark,
             });
-            const dimGradient = isDark
-              ? "linear-gradient(rgba(0,0,0,0.52), rgba(0,0,0,0.52))"
-              : "linear-gradient(rgba(255,255,255,0.45), rgba(255,255,255,0.45))";
+            const dimRgba = isDark
+              ? `rgba(0,0,0,${resolved.dimOpacity})`
+              : `rgba(255,255,255,${resolved.dimOpacity})`;
+            const dimGradient = `linear-gradient(${dimRgba}, ${dimRgba})`;
             const msgBgStyle = {
               ...(resolved.backgroundColor ? { backgroundColor: resolved.backgroundColor } : {}),
               ...(resolved.wallpaperUrl
@@ -3126,11 +3145,15 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
               const previewTheme = resolveChatTheme({
                 colorId: themeColorDraft,
                 wallpaperId: themeWallpaperDraft,
+                customColor: themeCustomColorDraft,
+                customWallpaperUrl: themeCustomWallpaperUrl,
+                dimStrength: themeDimDraft,
                 isDark,
               });
-              const dimGradient = isDark
-                ? "linear-gradient(rgba(0,0,0,0.48), rgba(0,0,0,0.48))"
-                : "linear-gradient(rgba(255,255,255,0.42), rgba(255,255,255,0.42))";
+              const dimRgba = isDark
+                ? `rgba(0,0,0,${previewTheme.dimOpacity})`
+                : `rgba(255,255,255,${previewTheme.dimOpacity})`;
+              const dimGradient = `linear-gradient(${dimRgba}, ${dimRgba})`;
               return (
                 <div
                   style={{
@@ -3153,7 +3176,10 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
                   <div
                     style={
                       previewTheme.bubbleOut
-                        ? { backgroundColor: previewTheme.bubbleOut, color: "#FFFFFF" }
+                        ? {
+                            backgroundColor: previewTheme.bubbleOut,
+                            color: previewTheme.bubbleOutText || "#FFFFFF",
+                          }
                         : undefined
                     }
                     className="ml-auto max-w-[80%] rounded-xl bg-rq-accent px-3 py-1.5 text-xs text-white shadow-sm"
@@ -3165,17 +3191,31 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
             })()}
 
             <div>
-              <p className="text-[11px] font-semibold uppercase tracking-wider text-rq-muted mb-2">
-                Color theme
-              </p>
+              <div className="flex items-center justify-between mb-2">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-rq-muted">
+                  Color theme
+                </p>
+                <label className="flex items-center gap-1.5 text-[11px] text-rq-muted cursor-pointer">
+                  <span>Custom</span>
+                  <input
+                    type="color"
+                    value={themeCustomColorDraft || "#00A884"}
+                    onChange={(e) => setThemeCustomColorDraft(e.target.value)}
+                    className="h-5 w-7 rounded border border-rq-line bg-transparent cursor-pointer"
+                  />
+                </label>
+              </div>
               <div className="flex flex-wrap gap-2">
                 {CHAT_COLOR_THEMES.map((c) => (
                   <button
                     key={c.id}
                     type="button"
-                    onClick={() => setThemeColorDraft(c.id)}
+                    onClick={() => {
+                      setThemeColorDraft(c.id);
+                      setThemeCustomColorDraft("");
+                    }}
                     className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs transition ${
-                      themeColorDraft === c.id
+                      !themeCustomColorDraft && themeColorDraft === c.id
                         ? "border-rq-accent bg-rq-accent-soft text-rq-text font-medium"
                         : "border-rq-line text-rq-muted hover:text-rq-text"
                     }`}
@@ -3191,9 +3231,85 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
             </div>
 
             <div>
-              <p className="text-[11px] font-semibold uppercase tracking-wider text-rq-muted mb-2">
-                Wallpaper
-              </p>
+              <div className="flex items-center justify-between mb-2">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-rq-muted">
+                  Wallpaper
+                </p>
+                <div className="flex items-center gap-2">
+                  <input
+                    ref={wallpaperInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = "";
+                      if (!file || !currentChat?._id) return;
+                      const convType = currentChat.isGroupChat
+                        ? "group"
+                        : currentChat.isChannel
+                        ? "channel"
+                        : "dm";
+                      setIsUploadingWallpaper(true);
+                      try {
+                        const resized = await resizeWallpaperImage(file, 1920);
+                        const fd = new FormData();
+                        fd.append("wallpaper", resized);
+                        const res = await axios.post(
+                          chatWallpaperRoute(convType, currentChat._id),
+                          fd
+                        );
+                        const uploadedUrl = res.data?.data?.theme?.customWallpaperUrl || "";
+                        setThemeCustomWallpaperUrl(uploadedUrl);
+                        setThemeWallpaperDraft("custom");
+                        toast.success("Wallpaper uploaded");
+                      } catch (err) {
+                        toast.error(err?.response?.data?.msg || "Failed to upload wallpaper");
+                      } finally {
+                        setIsUploadingWallpaper(false);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={isUploadingWallpaper}
+                    onClick={() => wallpaperInputRef.current?.click()}
+                    className="text-[11px] font-semibold text-rq-accent hover:underline disabled:opacity-50"
+                  >
+                    {isUploadingWallpaper ? "Uploading..." : "Upload your own"}
+                  </button>
+                  {themeCustomWallpaperUrl && (
+                    <button
+                      type="button"
+                      disabled={isUploadingWallpaper}
+                      onClick={async () => {
+                        if (!currentChat?._id) return;
+                        const convType = currentChat.isGroupChat
+                          ? "group"
+                          : currentChat.isChannel
+                          ? "channel"
+                          : "dm";
+                        setIsUploadingWallpaper(true);
+                        try {
+                          await axios.delete(chatWallpaperRoute(convType, currentChat._id));
+                          setThemeCustomWallpaperUrl("");
+                          if (themeWallpaperDraft === "custom") {
+                            setThemeWallpaperDraft("none");
+                          }
+                          toast.success("Custom wallpaper removed");
+                        } catch (err) {
+                          toast.error(err?.response?.data?.msg || "Failed to remove wallpaper");
+                        } finally {
+                          setIsUploadingWallpaper(false);
+                        }
+                      }}
+                      className="text-[11px] font-medium text-red-500 hover:underline disabled:opacity-50"
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              </div>
               <div className="grid grid-cols-4 gap-2">
                 {CHAT_WALLPAPERS.map((w) => {
                   const selected = themeWallpaperDraft === w.id;
@@ -3220,39 +3336,108 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
                     </button>
                   );
                 })}
+                {themeCustomWallpaperUrl && (
+                  <button
+                    type="button"
+                    onClick={() => setThemeWallpaperDraft("custom")}
+                    className={`relative h-14 rounded-lg border overflow-hidden flex items-center justify-center text-[11px] transition ${
+                      themeWallpaperDraft === "custom"
+                        ? "border-rq-accent ring-2 ring-rq-accent/40 text-rq-accent font-semibold"
+                        : "border-rq-line text-rq-muted hover:text-rq-text"
+                    }`}
+                  >
+                    <img
+                      src={themeCustomWallpaperUrl}
+                      alt="Custom"
+                      className="h-full w-full object-cover"
+                    />
+                  </button>
+                )}
               </div>
             </div>
 
-            <div className="flex justify-end gap-2 pt-1">
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-rq-muted">
+                  Dim strength
+                </p>
+                <span className="text-[11px] text-rq-muted">{themeDimDraft}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={85}
+                value={themeDimDraft}
+                onChange={(e) => setThemeDimDraft(Number(e.target.value))}
+                className="w-full accent-rq-accent cursor-pointer"
+              />
+            </div>
+
+            <div className="flex items-center justify-between pt-1">
               <button
                 type="button"
-                onClick={() => setIsThemeModalOpen(false)}
-                className="px-3 py-1.5 rounded-lg text-xs font-medium text-rq-muted hover:bg-rq-hover"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => {
+                onClick={async () => {
                   const convType = currentChat.isGroupChat
                     ? "group"
                     : currentChat.isChannel
                     ? "channel"
                     : "dm";
+                  if (themeCustomWallpaperUrl) {
+                    await axios
+                      .delete(chatWallpaperRoute(convType, currentChat._id))
+                      .catch(() => {});
+                    setThemeCustomWallpaperUrl("");
+                  }
                   onUpdateConvPref?.({
                     conversationType: convType,
                     conversationId: currentChat._id,
                     theme: {
-                      colorId: themeColorDraft,
-                      wallpaperId: themeWallpaperDraft,
+                      colorId: "default",
+                      wallpaperId: "none",
+                      customColor: "",
+                      customWallpaper: "",
+                      dimStrength: null,
                     },
                   });
                   setIsThemeModalOpen(false);
                 }}
-                className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-rq-accent text-white hover:opacity-90 transition"
+                className="text-xs font-medium text-rq-muted hover:text-rq-text hover:underline"
               >
-                Apply
+                Reset to default
               </button>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setIsThemeModalOpen(false)}
+                  className="px-3 py-1.5 rounded-lg text-xs font-medium text-rq-muted hover:bg-rq-hover"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const convType = currentChat.isGroupChat
+                      ? "group"
+                      : currentChat.isChannel
+                      ? "channel"
+                      : "dm";
+                    onUpdateConvPref?.({
+                      conversationType: convType,
+                      conversationId: currentChat._id,
+                      theme: {
+                        colorId: themeColorDraft,
+                        wallpaperId: themeWallpaperDraft,
+                        customColor: themeCustomColorDraft,
+                        dimStrength: themeDimDraft,
+                      },
+                    });
+                    setIsThemeModalOpen(false);
+                  }}
+                  className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-rq-accent text-white hover:opacity-90 transition"
+                >
+                  Apply
+                </button>
+              </div>
             </div>
           </div>
         </div>

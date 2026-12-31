@@ -1934,9 +1934,19 @@ export default function ChatScreen({ route, navigation }) {
       resolveChatTheme({
         colorId: convPref?.theme?.colorId || "default",
         wallpaperId: convPref?.theme?.wallpaperId || "none",
+        customColor: convPref?.theme?.customColor || "",
+        customWallpaperUrl: convPref?.theme?.customWallpaperUrl || "",
+        dimStrength: convPref?.theme?.dimStrength,
         baseTheme: theme,
       }),
-    [convPref?.theme?.colorId, convPref?.theme?.wallpaperId, theme]
+    [
+      convPref?.theme?.colorId,
+      convPref?.theme?.wallpaperId,
+      convPref?.theme?.customColor,
+      convPref?.theme?.customWallpaperUrl,
+      convPref?.theme?.dimStrength,
+      theme,
+    ]
   );
 
   const typingText =
@@ -2049,8 +2059,8 @@ export default function ChatScreen({ route, navigation }) {
                   {
                     backgroundColor:
                       theme.mode === "dark"
-                        ? "rgba(0,0,0,0.48)"
-                        : "rgba(255,255,255,0.42)",
+                        ? `rgba(0,0,0,${resolvedChatTheme.dimOpacity})`
+                        : `rgba(255,255,255,${resolvedChatTheme.dimOpacity})`,
                   },
                 ]}
               />
@@ -2296,6 +2306,7 @@ export default function ChatScreen({ route, navigation }) {
                         onCallAgain={isDm ? onStartCall : undefined}
                         onPressInfo={(m) => setInfoMessage(m)}
                         bubbleOutColor={resolvedChatTheme.bubbleOut}
+                        bubbleOutTextColor={resolvedChatTheme.bubbleOutText}
                         onPressSender={(info) =>
                           navigation.navigate("UserProfile", info)
                         }
@@ -2420,14 +2431,19 @@ export default function ChatScreen({ route, navigation }) {
 
       <ChatThemeModal
         visible={themeModalOpen}
+        conversationType={type}
+        conversationId={cid}
         initialColorId={convPref?.theme?.colorId || "default"}
         initialWallpaperId={convPref?.theme?.wallpaperId || "none"}
+        initialCustomColor={convPref?.theme?.customColor || ""}
+        initialCustomWallpaperUrl={convPref?.theme?.customWallpaperUrl || ""}
+        initialDimStrength={convPref?.theme?.dimStrength ?? null}
         onClose={() => setThemeModalOpen(false)}
-        onSave={({ colorId, wallpaperId }) =>
+        onSave={(themePayload) =>
           saveConversationPreference({
             conversationType: type,
             conversationId: cid,
-            theme: { colorId, wallpaperId },
+            theme: themePayload,
           }).catch((err) => {
             showAlert({
               type: "danger",

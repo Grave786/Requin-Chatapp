@@ -66,6 +66,7 @@ export const bulkDeleteMessagesRoute = `${host}/api/messages/bulk-delete`
 export const clearChatRoute = `${host}/api/chat/clear`
 export const chatPreferencesRoute = `${host}/api/chat/preferences`
 export const updateChatPreferenceRoute = (type, conversationId) => `${host}/api/chat/preferences/${type}/${conversationId}`
+export const chatWallpaperRoute = (type, conversationId) => `${host}/api/chat/preferences/${type}/${conversationId}/wallpaper`
 export const searchMessagesRoute = `${host}/api/messages/search`
 export const uploadsConfigRoute = `${host}/api/uploads/config`
 export const uploadsInitRoute = `${host}/api/uploads/init`

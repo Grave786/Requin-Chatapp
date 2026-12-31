@@ -16,6 +16,9 @@ const ConversationPreferenceSchema = new mongoose.Schema(
     theme: {
       colorId: { type: String, default: "" },
       wallpaperId: { type: String, default: "" },
+      customWallpaper: { type: String, default: "" },
+      customColor: { type: String, default: "" },
+      dimStrength: { type: Number, default: null },
     },
   },
   { timestamps: true }

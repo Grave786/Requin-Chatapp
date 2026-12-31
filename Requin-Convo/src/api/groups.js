@@ -17,7 +17,9 @@ export function hasChatPermission(user, requiredPerms = []) {
 }
 
 export function canCreateGroup(user) {
-  return hasChatPermission(user, ["chat:group:create", "chat:group"]);
+  if (!user || typeof user !== "object") return false;
+  if (user.appRole === "admin") return true;
+  return hasChatPermission(user, ["chat:group:create"]);
 }
 
 export function canCreateChannel(user) {
