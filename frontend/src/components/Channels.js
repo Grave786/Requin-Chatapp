@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
-import { Hash, Lock, MoreHorizontal } from "lucide-react";
+import { Hash, Lock, MoreHorizontal, Pin, VolumeX, Volume2, Eraser } from "lucide-react";
 import axios from "axios";
 import { host } from "../utilis/APIRoutes";
 import { IoMdNotifications } from "react-icons/io";
@@ -7,7 +7,8 @@ import CreateChannel from "./AddChannel";
 import { SidebarSection, SidebarItem, EmptyState, SidebarListSkeleton, ConfirmDialog } from "./ui";
 import { readSidebarCache } from "../utilis/sidebarCache";
 
-const Channels = ({ channels, currentChat, showChat, showChannel, setShowChat, setShowChannel, userDetails, changeChannel, socket, handleShowChannel, typingByConv = {}, refreshKey = 0, onChannelsLoaded, onClearChatRequest }) => {
+const Channels = ({ channels, currentChat, showChat, showChannel, setShowChat, setShowChannel, userDetails, changeChannel, socket, handleShowChannel, typingByConv = {}, refreshKey = 0, onChannelsLoaded, convPrefs = {}, onUpdateConvPref, onClearChatRequest }) => {
+  const [contextMenu, setContextMenu] = useState(null);
   const [channelChats, setChannelChats] = useState(() => {
     const cached = readSidebarCache(userDetails?.orgId, userDetails?._id);
     return Array.isArray(cached?.channels) ? cached.channels : [];
@@ -247,21 +248,52 @@ const Channels = ({ channels, currentChat, showChat, showChannel, setShowChat, s
                       </button>
                     )
                   }
+                  menuSlot={
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const x = Math.min(window.innerWidth - 200, Math.max(8, e.clientX || 120));
+                        const y = Math.min(window.innerHeight - 230, Math.max(8, e.clientY || 120));
+                        setContextMenu({ item: channel, x, y });
+                      }}
+                      title="Channel options"
+                      aria-label="Channel options"
+                      className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-rq-muted hover:text-rq-text hover:bg-rq-elevated transition"
+                    >
+                      <MoreHorizontal size={14} />
+                    </button>
+                  }
                   onContextMenu={(e) => {
-                    if (!onClearChatRequest) return;
                     e.preventDefault();
-                    onClearChatRequest("channel", channel);
+                    const x = Math.min(window.innerWidth - 200, Math.max(8, e.clientX || 120));
+                    const y = Math.min(window.innerHeight - 230, Math.max(8, e.clientY || 120));
+                    setContextMenu({ item: channel, x, y });
                   }}
                   trailing={
-                    isTyping ? (
-                      <span className="text-[11px] font-medium text-rq-accent animate-pulse truncate">
-                        typing...
-                      </span>
-                    ) : channel.status === "pending" ? (
-                      <span className="text-[10px] font-medium text-rq-faint">
-                        Pending
-                      </span>
-                    ) : null
+                    (() => {
+                      const pref = convPrefs[`channel:${String(channel._id)}`];
+                      const isPinned = Boolean(pref?.pinned);
+                      const isMuted = Boolean(
+                        pref?.mutedUntil && new Date(pref.mutedUntil).getTime() > Date.now()
+                      );
+                      return (
+                        <span className="flex items-center gap-1">
+                          {isTyping ? (
+                            <span className="text-[11px] font-medium text-rq-accent animate-pulse truncate">
+                              typing...
+                            </span>
+                          ) : channel.status === "pending" ? (
+                            <span className="text-[10px] font-medium text-rq-faint">
+                              Pending
+                            </span>
+                          ) : null}
+                          {isMuted ? <VolumeX size={12} className="text-rq-muted shrink-0" /> : null}
+                          {isPinned ? <Pin size={12} className="text-rq-muted shrink-0 rotate-45" /> : null}
+                        </span>
+                      );
+                    })()
                   }
                   onClick={() => {
                     setCurrentSelectedChannel(index);
@@ -355,6 +387,104 @@ const Channels = ({ channels, currentChat, showChat, showChannel, setShowChat, s
         }}
         onCancel={() => setPendingRejectChannel(null)}
       />
+      {contextMenu && (
+        <div
+          className="fixed inset-0 z-50"
+          onClick={() => setContextMenu(null)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setContextMenu(null);
+          }}
+        >
+          <div
+            style={{ top: contextMenu.y, left: contextMenu.x }}
+            onClick={(e) => e.stopPropagation()}
+            className="fixed w-48 rounded-xl border border-rq-line bg-rq-panel shadow-xl py-1 text-xs"
+          >
+            {(() => {
+              const cid = String(contextMenu.item?._id || "");
+              const pref = convPrefs[`channel:${cid}`];
+              const isPinned = Boolean(pref?.pinned);
+              const isMuted = Boolean(
+                pref?.mutedUntil && new Date(pref.mutedUntil).getTime() > Date.now()
+              );
+              return (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setContextMenu(null);
+                      onUpdateConvPref?.({
+                        conversationType: "channel",
+                        conversationId: cid,
+                        pinned: !isPinned,
+                      });
+                    }}
+                    className="w-full px-3 py-2 text-left text-rq-text hover:bg-rq-hover flex items-center gap-2"
+                  >
+                    <Pin size={14} />
+                    <span>{isPinned ? "Unpin channel" : "Pin channel"}</span>
+                  </button>
+                  {isMuted ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContextMenu(null);
+                        onUpdateConvPref?.({
+                          conversationType: "channel",
+                          conversationId: cid,
+                          muteDuration: "off",
+                        });
+                      }}
+                      className="w-full px-3 py-2 text-left text-rq-text hover:bg-rq-hover flex items-center gap-2"
+                    >
+                      <Volume2 size={14} />
+                      <span>Unmute notifications</span>
+                    </button>
+                  ) : (
+                    [
+                      { id: "8h", label: "Mute for 8 hours" },
+                      { id: "1w", label: "Mute for 1 week" },
+                      { id: "always", label: "Mute always" },
+                    ].map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setContextMenu(null);
+                          onUpdateConvPref?.({
+                            conversationType: "channel",
+                            conversationId: cid,
+                            muteDuration: opt.id,
+                          });
+                        }}
+                        className="w-full px-3 py-2 text-left text-rq-text hover:bg-rq-hover flex items-center gap-2"
+                      >
+                        <VolumeX size={14} />
+                        <span>{opt.label}</span>
+                      </button>
+                    ))
+                  )}
+                  {onClearChatRequest && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const it = contextMenu.item;
+                        setContextMenu(null);
+                        onClearChatRequest("channel", it);
+                      }}
+                      className="w-full px-3 py-2 text-left text-red-500 hover:bg-rq-hover flex items-center gap-2 border-t border-rq-line mt-1 pt-2"
+                    >
+                      <Eraser size={14} />
+                      <span>Clear chat</span>
+                    </button>
+                  )}
+                </>
+              );
+            })()}
+          </div>
+        </div>
+      )}
     </>
   );
 };

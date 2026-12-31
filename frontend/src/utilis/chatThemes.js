@@ -8,22 +8,23 @@ export const CHAT_COLOR_THEMES = [
 ];
 
 export const CHAT_WALLPAPERS = [
-  { id: "none", label: "None", src: "", tintDark: "", tintLight: "" },
-  { id: "midnight", label: "Midnight", src: "/wallpapers/midnight.png", tintDark: "#0B141A", tintLight: "#E5DDD5" },
-  { id: "forest", label: "Forest", src: "/wallpapers/forest.png", tintDark: "#0D1F1A", tintLight: "#E3EFE9" },
-  { id: "dusk", label: "Dusk", src: "/wallpapers/dusk.png", tintDark: "#1B1526", tintLight: "#EFEAF6" },
-  { id: "carbon", label: "Carbon", src: "/wallpapers/carbon.png", tintDark: "#12161A", tintLight: "#E9ECEF" },
+  { id: "none", label: "None", src: "" },
+  { id: "wallpaper_1", label: "Wallpaper 1", src: "/wallpapers/wallpaper_1.png" },
+  { id: "wallpaper_2", label: "Wallpaper 2", src: "/wallpapers/wallpaper_2.jpg" },
+  { id: "wallpaper_3", label: "Wallpaper 3", src: "/wallpapers/wallpaper_3.jpg" },
+  { id: "wallpaper_4", label: "Wallpaper 4", src: "/wallpapers/wallpaper_4.png" },
+  { id: "wallpaper_5", label: "Wallpaper 5", src: "/wallpapers/wallpaper_5.jpg" },
 ];
 
 export function resolveChatTheme({ colorId = "default", wallpaperId = "none", isDark = true } = {}) {
   const colorObj = CHAT_COLOR_THEMES.find((c) => c.id === colorId) || CHAT_COLOR_THEMES[0];
   const wallObj = CHAT_WALLPAPERS.find((w) => w.id === wallpaperId) || CHAT_WALLPAPERS[0];
   const colorBg = colorObj.id !== "default" ? (isDark ? colorObj.darkBg : colorObj.lightBg) : "";
-  const wallBg = wallObj.id !== "none" ? (isDark ? wallObj.tintDark : wallObj.tintLight) : "";
   return {
     colorId: colorObj.id,
     wallpaperId: wallObj.id,
-    backgroundColor: wallBg || colorBg || "",
+    backgroundColor: colorBg || "",
     wallpaperUrl: wallObj.src || "",
+    bubbleOut: colorObj.id !== "default" ? colorObj.swatch : "",
   };
 }

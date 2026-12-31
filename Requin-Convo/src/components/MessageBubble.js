@@ -58,6 +58,7 @@ export default function MessageBubble({
   onOpenMedia,
   onLongPress,
   onPressQuote,
+  bubbleOutColor = "",
   onReact,
   onCallAgain,
   onPressInfo,
@@ -326,7 +327,9 @@ export default function MessageBubble({
             bubbleRadiusStyle,
             lightElevation,
             {
-              backgroundColor: isSelf ? theme.bubbleOut : theme.bubbleIn,
+              backgroundColor: isSelf
+                ? bubbleOutColor || theme.bubbleOut
+                : theme.bubbleIn,
               opacity: pressed ? 0.9 : 1,
             },
           ]}

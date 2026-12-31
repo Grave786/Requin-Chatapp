@@ -314,7 +314,9 @@ export default function Chat() {
           }));
         }
       } catch (err) {
-        toast.error(err?.response?.data?.msg || "Could not update chat preference");
+        toast.error(err?.response?.data?.msg || "Could not update chat preference", {
+          toastId: "conv-pref-err",
+        });
       }
     },
     []
@@ -1967,49 +1969,6 @@ export default function Chat() {
 
   useEffect(() => {
     if (!currentUser) return;
-    axios
-      .get(chatPreferencesRoute)
-      .then((res) => {
-        const list = Array.isArray(res.data?.data) ? res.data.data : [];
-        const map = {};
-        for (const p of list) {
-          if (p?.conversationType && p?.conversationId) {
-            map[`${p.conversationType}:${p.conversationId}`] = p;
-          }
-        }
-        setConvPrefs(map);
-      })
-      .catch(() => {});
-  }, [currentUser]);
-
-  const handleUpdateConvPref = useCallback(
-    async ({ conversationType, conversationId, pinned, muteDuration, theme: nextTheme }) => {
-      if (!conversationType || !conversationId) return;
-      try {
-        const body = {};
-        if (pinned !== undefined) body.pinned = Boolean(pinned);
-        if (muteDuration !== undefined) body.muteDuration = muteDuration;
-        if (nextTheme !== undefined) body.theme = nextTheme;
-        const res = await axios.put(
-          updateChatPreferenceRoute(conversationType, conversationId),
-          body
-        );
-        const updated = res.data?.data;
-        if (updated) {
-          setConvPrefs((prev) => ({
-            ...prev,
-            [`${updated.conversationType}:${updated.conversationId}`]: updated,
-          }));
-        }
-      } catch (err) {
-        toast.error(err?.response?.data?.msg || "Could not update chat preference");
-      }
-    },
-    []
-  );
-
-  useEffect(() => {
-    if (!currentUser) return;
     writeSidebarCache(
       {
         groups: groupChats,
@@ -3244,6 +3203,8 @@ export default function Chat() {
             currentChat={currentChat}
             changeChat={handleChatChange}
             changeChannel={handleChangeChannel}
+            convPrefs={convPrefs}
+            onUpdateConvPref={handleUpdateConvPref}
             onClearChatRequest={(type, item) =>
               setClearTarget({
                 conversationType: type,
@@ -3266,6 +3227,8 @@ export default function Chat() {
             handleShowChannel={handleShowChannel}
             typingByConv={typingByConv}
             refreshKey={refreshKey}
+            convPrefs={convPrefs}
+            onUpdateConvPref={handleUpdateConvPref}
             onClearChatRequest={(type, item) =>
               setClearTarget({
                 conversationType: type,

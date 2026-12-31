@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from "react";
 import {
+  Image,
+  ImageBackground,
   Modal,
   Pressable,
   ScrollView,
@@ -37,6 +39,8 @@ export default function ChatThemeModal({
   }, [visible, initialColorId, initialWallpaperId]);
 
   const preview = resolveChatTheme({ colorId, wallpaperId, baseTheme: theme });
+  const dimBg =
+    theme?.mode === "dark" ? "rgba(0,0,0,0.45)" : "rgba(255,255,255,0.4)";
 
   const handleApply = async () => {
     if (saving) return;
@@ -48,6 +52,26 @@ export default function ChatThemeModal({
       setSaving(false);
     }
   };
+
+  const renderPreviewContent = () => (
+    <View style={[styles.previewInner, preview.wallpaperImage ? { backgroundColor: dimBg } : null]}>
+      <View style={[styles.previewBubbleIn, { backgroundColor: theme.bubbleIn }]}>
+        <Text style={{ color: theme.bubbleInText, fontSize: 13 }}>
+          Hey! How does this theme look?
+        </Text>
+      </View>
+      <View
+        style={[
+          styles.previewBubbleOut,
+          { backgroundColor: preview.bubbleOut },
+        ]}
+      >
+        <Text style={{ color: preview.bubbleOutText, fontSize: 13 }}>
+          Clean and easy to read!
+        </Text>
+      </View>
+    </View>
+  );
 
   return (
     <Modal
@@ -81,26 +105,17 @@ export default function ChatThemeModal({
               { backgroundColor: preview.chatBg, borderColor: theme.border },
             ]}
           >
-            <View
-              style={[
-                styles.previewBubbleIn,
-                { backgroundColor: theme.bubbleIn },
-              ]}
-            >
-              <Text style={{ color: theme.bubbleInText, fontSize: 13 }}>
-                Hey! How does this theme look?
-              </Text>
-            </View>
-            <View
-              style={[
-                styles.previewBubbleOut,
-                { backgroundColor: theme.bubbleOut },
-              ]}
-            >
-              <Text style={{ color: theme.bubbleOutText, fontSize: 13 }}>
-                Clean and easy to read!
-              </Text>
-            </View>
+            {preview.wallpaperImage ? (
+              <ImageBackground
+                source={preview.wallpaperImage}
+                resizeMode="cover"
+                style={styles.previewImg}
+              >
+                {renderPreviewContent()}
+              </ImageBackground>
+            ) : (
+              renderPreviewContent()
+            )}
           </View>
 
           <Text style={[styles.label, { color: theme.textSecondary }]}>
@@ -155,24 +170,31 @@ export default function ChatThemeModal({
                   key={w.id}
                   onPress={() => setWallpaperId(w.id)}
                   style={[
-                    styles.wallChip,
+                    styles.wallThumb,
                     {
-                      backgroundColor: selected
-                        ? theme.accentSoft || theme.surfaceAlt
-                        : theme.surfaceAlt,
+                      backgroundColor: theme.surfaceAlt,
                       borderColor: selected ? theme.primary : theme.border,
+                      borderWidth: selected ? 2 : 1,
                     },
                   ]}
                 >
-                  <Text
-                    style={{
-                      color: selected ? theme.primary : theme.text,
-                      fontSize: 12.5,
-                      fontWeight: "600",
-                    }}
-                  >
-                    {w.label}
-                  </Text>
+                  {w.image ? (
+                    <Image
+                      source={w.image}
+                      resizeMode="cover"
+                      style={styles.wallImg}
+                    />
+                  ) : (
+                    <Text
+                      style={{
+                        color: selected ? theme.primary : theme.textSecondary,
+                        fontSize: 12,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {w.label}
+                    </Text>
+                  )}
                 </Pressable>
               );
             })}
@@ -181,7 +203,10 @@ export default function ChatThemeModal({
           <Pressable
             onPress={handleApply}
             disabled={saving}
-            style={[styles.applyBtn, { backgroundColor: theme.primary }]}
+            style={[
+              styles.applyBtn,
+              { backgroundColor: preview.accent || theme.primary },
+            ]}
           >
             <Text style={styles.applyText}>
               {saving ? "Saving..." : "Apply theme"}
@@ -215,6 +240,12 @@ const styles = StyleSheet.create({
   previewBox: {
     borderRadius: 12,
     borderWidth: StyleSheet.hairlineWidth,
+    overflow: "hidden",
+  },
+  previewImg: {
+    width: "100%",
+  },
+  previewInner: {
     padding: 12,
     gap: 8,
   },
@@ -233,7 +264,7 @@ const styles = StyleSheet.create({
     maxWidth: "82%",
   },
   label: { fontSize: 11.5, fontWeight: "700", letterSpacing: 0.5, marginTop: 2 },
-  row: { flexDirection: "row", gap: 12, paddingVertical: 4 },
+  row: { flexDirection: "row", gap: 10, paddingVertical: 4 },
   swatchWrap: { alignItems: "center", gap: 4 },
   swatch: {
     width: 38,
@@ -244,11 +275,17 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   swatchLabel: { fontSize: 11.5, fontWeight: "500" },
-  wallChip: {
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 9,
-    borderWidth: 1,
+  wallThumb: {
+    width: 56,
+    height: 72,
+    borderRadius: 10,
+    overflow: "hidden",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  wallImg: {
+    width: "100%",
+    height: "100%",
   },
   applyBtn: {
     marginTop: 6,

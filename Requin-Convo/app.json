@@ -76,7 +76,8 @@
             "extraProguardRules": "-keep class androidx.work.** { *; }\n-keep class androidx.work.impl.WorkDatabase_Impl { *; }\n-keep class * extends androidx.room.RoomDatabase { <init>(...); }\n-keep class androidx.startup.** { *; }\n-keep class app.notifee.** { *; }\n-dontwarn androidx.room.paging.**"
           }
         }
-      ]
+      ],
+      "expo-image"
     ],
     "extra": {
       "eas": {

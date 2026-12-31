@@ -638,11 +638,30 @@ const clearChatForUser = async (req, res) => {
   }
 };
 
-const MAX_PINNED_CONVERSATIONS = 3;
+const MAX_PINNED_CONVERSATIONS = 5;
 const ALWAYS_MUTE_DATE = new Date("9999-12-31T23:59:59.999Z");
+const VALID_COLOR_IDS = new Set([
+  "",
+  "default",
+  "emerald",
+  "ocean",
+  "indigo",
+  "rose",
+  "amber",
+]);
+const VALID_WALLPAPER_IDS = new Set([
+  "",
+  "none",
+  "wallpaper_1",
+  "wallpaper_2",
+  "wallpaper_3",
+  "wallpaper_4",
+  "wallpaper_5",
+]);
 
 function formatPreference(doc) {
   if (!doc) return null;
+  const rawWallpaper = String(doc.theme?.wallpaperId || "");
   return {
     conversationType: doc.conversationType,
     conversationId: doc.conversationId,
@@ -651,7 +670,7 @@ function formatPreference(doc) {
     mutedUntil: doc.mutedUntil || null,
     theme: {
       colorId: String(doc.theme?.colorId || ""),
-      wallpaperId: String(doc.theme?.wallpaperId || ""),
+      wallpaperId: VALID_WALLPAPER_IDS.has(rawWallpaper) ? rawWallpaper : "none",
     },
   };
 }
@@ -745,10 +764,18 @@ const updateConversationPreference = async (req, res) => {
 
     if (body.theme !== undefined && body.theme && typeof body.theme === "object") {
       if (body.theme.colorId !== undefined) {
-        update["theme.colorId"] = String(body.theme.colorId || "").trim().slice(0, 48);
+        const cid = String(body.theme.colorId || "").trim().slice(0, 48);
+        if (!VALID_COLOR_IDS.has(cid)) {
+          return res.status(400).json({ status: false, msg: "Invalid theme colorId" });
+        }
+        update["theme.colorId"] = cid;
       }
       if (body.theme.wallpaperId !== undefined) {
-        update["theme.wallpaperId"] = String(body.theme.wallpaperId || "").trim().slice(0, 48);
+        const wid = String(body.theme.wallpaperId || "").trim().slice(0, 48);
+        if (!VALID_WALLPAPER_IDS.has(wid)) {
+          return res.status(400).json({ status: false, msg: "Invalid theme wallpaperId" });
+        }
+        update["theme.wallpaperId"] = wid;
       }
     }
 

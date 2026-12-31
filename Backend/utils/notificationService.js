@@ -497,6 +497,31 @@ function logPushDispatch({
   );
 }
 
+async function getMutedRecipientIds({ recipientIds = [], type = "dm", conversationId = "" }) {
+  const isCallType =
+    type === "voice_call" ||
+    type === "video_call" ||
+    type === "group_voice_call" ||
+    type === "group_video_call";
+  if (isCallType || !Array.isArray(recipientIds) || recipientIds.length === 0 || !conversationId) {
+    return new Set();
+  }
+  const convTypeKey = ["group", "channel"].includes(String(type)) ? String(type) : "dm";
+  try {
+    const mutedDocs = await ConversationPreference.find({
+      userId: { $in: recipientIds.map(String) },
+      conversationType: convTypeKey,
+      conversationId: String(conversationId),
+      mutedUntil: { $gt: new Date() },
+    })
+      .select("userId")
+      .lean();
+    return new Set(mutedDocs.map((m) => String(m.userId || "")));
+  } catch {
+    return new Set();
+  }
+}
+
 async function sendFcmMessageNotifications({
   createdDocs = [],
   type,
@@ -511,23 +536,14 @@ async function sendFcmMessageNotifications({
 
   try {
     const recipientIds = createdDocs.map((d) => String(d.recipientId));
-    const convTypeKey = ["group", "channel"].includes(String(type)) ? String(type) : "dm";
-    const [deviceDocs, mutedDocs] = await Promise.all([
+    const [deviceDocs, mutedUserIds] = await Promise.all([
       DeviceToken.find({
         userId: { $in: expandUserIdsForQuery(recipientIds) },
       })
         .select("userId token deviceId prefs capabilities")
         .lean(),
-      ConversationPreference.find({
-        userId: { $in: recipientIds },
-        conversationType: convTypeKey,
-        conversationId: String(conversationId),
-        mutedUntil: { $gt: new Date() },
-      })
-        .select("userId")
-        .lean(),
+      getMutedRecipientIds({ recipientIds, type, conversationId }),
     ]);
-    const mutedUserIds = new Set(mutedDocs.map((m) => String(m.userId || "")));
 
     const usersWithAnyToken = new Set(deviceDocs.map((d) => String(d.userId || "")));
     const recipientsWithTokens = recipientIds.filter((id) => usersWithAnyToken.has(id)).length;
@@ -1132,6 +1148,12 @@ async function createAndDispatchNotifications({
       ? `${type}:${String(conversationId)}:${String(messageId)}`
       : String(first._id);
 
+    const mutedWebUserIds = await getMutedRecipientIds({
+      recipientIds: createdDocs.map((d) => String(d.recipientId)),
+      type,
+      conversationId,
+    });
+
     const fcmPromise =
       type === "voice_call" || type === "video_call"
         ? Promise.resolve()
@@ -1144,33 +1166,35 @@ async function createAndDispatchNotifications({
           });
 
     await Promise.allSettled([
-      ...createdDocs.map((notifDoc) => {
-        const params = new URLSearchParams({
-          notifType: String(type),
-          notifConv: String(conversationId),
-          notifId: String(notifDoc._id),
-        });
-        if (messageId) {
-          params.set("notifMsg", String(messageId));
-        }
-        return sendWebPushToUsers([notifDoc.recipientId], {
-          title,
-          body: notifDoc.preview,
-          icon: notifDoc.senderAvatar || "/favicon.ico",
-          tag: `${type}:${conversationId}`,
-          data: {
-            notificationId: String(notifDoc._id),
-            messageId: messageId ? String(messageId) : "",
-            dedupeId,
-            type,
-            conversationId: String(conversationId),
-            conversationName: conversationName || "",
-            senderId: String(senderId),
-            senderName: notifDoc.senderName,
-            url: `/?${params.toString()}`,
-          },
-        });
-      }),
+      ...createdDocs
+        .filter((notifDoc) => !mutedWebUserIds.has(String(notifDoc.recipientId)))
+        .map((notifDoc) => {
+          const params = new URLSearchParams({
+            notifType: String(type),
+            notifConv: String(conversationId),
+            notifId: String(notifDoc._id),
+          });
+          if (messageId) {
+            params.set("notifMsg", String(messageId));
+          }
+          return sendWebPushToUsers([notifDoc.recipientId], {
+            title,
+            body: notifDoc.preview,
+            icon: notifDoc.senderAvatar || "/favicon.ico",
+            tag: `${type}:${conversationId}`,
+            data: {
+              notificationId: String(notifDoc._id),
+              messageId: messageId ? String(messageId) : "",
+              dedupeId,
+              type,
+              conversationId: String(conversationId),
+              conversationName: conversationName || "",
+              senderId: String(senderId),
+              senderName: notifDoc.senderName,
+              url: `/?${params.toString()}`,
+            },
+          });
+        }),
       fcmPromise,
     ]).catch(() => {});
 

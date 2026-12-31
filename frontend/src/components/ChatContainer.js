@@ -29,7 +29,7 @@ import VoiceCall from "./VoiceCall";
 import VideoCall from "./VideoCall";
 import { IoMdNotifications } from "react-icons/io";
 import { BsFillFilePdfFill } from "react-icons/bs";
-import { Users, Hash, Info, MessageSquare, Menu, RefreshCw, ArrowDown, Search, MoreVertical, Eraser, Palette, X } from "lucide-react";
+import { Users, Hash, Info, MessageSquare, Menu, RefreshCw, ArrowDown, Search, MoreVertical, Eraser, Palette, X, VolumeX, Volume2 } from "lucide-react";
 import { CHAT_COLOR_THEMES, CHAT_WALLPAPERS, resolveChatTheme } from "../utilis/chatThemes";
 import { Avatar, IconButton, EmptyState, Skeleton } from "./ui";
 import { MessageRow } from "./chat/MessageRow";
@@ -2535,6 +2535,58 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
                       <Palette size={14} />
                       <span>Chat theme</span>
                     </button>
+                    {(() => {
+                      const convType = currentChat.isGroupChat
+                        ? "group"
+                        : currentChat.isChannel
+                        ? "channel"
+                        : "dm";
+                      const curPref = convPrefs?.[`${convType}:${String(currentChat._id)}`];
+                      const isMuted = Boolean(
+                        curPref?.mutedUntil &&
+                          new Date(curPref.mutedUntil).getTime() > Date.now()
+                      );
+                      return isMuted ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsHeaderMenuOpen(false);
+                            onUpdateConvPref?.({
+                              conversationType: convType,
+                              conversationId: currentChat._id,
+                              muteDuration: "off",
+                            });
+                          }}
+                          className="w-full px-3 py-2 text-left text-xs font-medium text-rq-text hover:bg-rq-hover flex items-center gap-2 transition"
+                        >
+                          <Volume2 size={14} />
+                          <span>Unmute</span>
+                        </button>
+                      ) : (
+                        [
+                          { id: "8h", label: "Mute (8h)" },
+                          { id: "1w", label: "Mute (1 week)" },
+                          { id: "always", label: "Mute (Always)" },
+                        ].map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              setIsHeaderMenuOpen(false);
+                              onUpdateConvPref?.({
+                                conversationType: convType,
+                                conversationId: currentChat._id,
+                                muteDuration: opt.id,
+                              });
+                            }}
+                            className="w-full px-3 py-2 text-left text-xs font-medium text-rq-text hover:bg-rq-hover flex items-center gap-2 transition"
+                          >
+                            <VolumeX size={14} />
+                            <span>{opt.label}</span>
+                          </button>
+                        ))
+                      );
+                    })()}
                     <button
                       type="button"
                       onClick={() => {
@@ -2597,20 +2649,25 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
               ? "channel"
               : "dm";
             const curPref = convPrefs?.[`${convType}:${String(currentChat._id)}`];
+            const isDark = document.documentElement.classList.contains("dark");
             const resolved = resolveChatTheme({
               colorId: curPref?.theme?.colorId || "default",
               wallpaperId: curPref?.theme?.wallpaperId || "none",
-              isDark: document.documentElement.classList.contains("dark"),
+              isDark,
             });
+            const dimGradient = isDark
+              ? "linear-gradient(rgba(0,0,0,0.52), rgba(0,0,0,0.52))"
+              : "linear-gradient(rgba(255,255,255,0.45), rgba(255,255,255,0.45))";
             const msgBgStyle = {
               ...(resolved.backgroundColor ? { backgroundColor: resolved.backgroundColor } : {}),
               ...(resolved.wallpaperUrl
                 ? {
-                    backgroundImage: `url(${resolved.wallpaperUrl})`,
+                    backgroundImage: `${dimGradient}, url(${resolved.wallpaperUrl})`,
                     backgroundSize: "cover",
                     backgroundPosition: "center",
                   }
                 : {}),
+              ...(resolved.bubbleOut ? { "--rq-accent": resolved.bubbleOut } : {}),
             };
             return (
           <div
@@ -3065,18 +3122,24 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
             </div>
 
             {(() => {
+              const isDark = document.documentElement.classList.contains("dark");
               const previewTheme = resolveChatTheme({
                 colorId: themeColorDraft,
                 wallpaperId: themeWallpaperDraft,
-                isDark: document.documentElement.classList.contains("dark"),
+                isDark,
               });
+              const dimGradient = isDark
+                ? "linear-gradient(rgba(0,0,0,0.48), rgba(0,0,0,0.48))"
+                : "linear-gradient(rgba(255,255,255,0.42), rgba(255,255,255,0.42))";
               return (
                 <div
                   style={{
-                    ...(previewTheme.backgroundColor ? { backgroundColor: previewTheme.backgroundColor } : {}),
+                    ...(previewTheme.backgroundColor
+                      ? { backgroundColor: previewTheme.backgroundColor }
+                      : {}),
                     ...(previewTheme.wallpaperUrl
                       ? {
-                          backgroundImage: `url(${previewTheme.wallpaperUrl})`,
+                          backgroundImage: `${dimGradient}, url(${previewTheme.wallpaperUrl})`,
                           backgroundSize: "cover",
                           backgroundPosition: "center",
                         }
@@ -3087,7 +3150,14 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
                   <div className="max-w-[80%] rounded-xl bg-rq-panel px-3 py-1.5 text-xs text-rq-text shadow-sm">
                     Hey! How does this theme look?
                   </div>
-                  <div className="ml-auto max-w-[80%] rounded-xl bg-rq-accent px-3 py-1.5 text-xs text-white shadow-sm">
+                  <div
+                    style={
+                      previewTheme.bubbleOut
+                        ? { backgroundColor: previewTheme.bubbleOut, color: "#FFFFFF" }
+                        : undefined
+                    }
+                    className="ml-auto max-w-[80%] rounded-xl bg-rq-accent px-3 py-1.5 text-xs text-white shadow-sm"
+                  >
                     Clean and easy to read!
                   </div>
                 </div>
@@ -3124,21 +3194,32 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
               <p className="text-[11px] font-semibold uppercase tracking-wider text-rq-muted mb-2">
                 Wallpaper
               </p>
-              <div className="flex flex-wrap gap-2">
-                {CHAT_WALLPAPERS.map((w) => (
-                  <button
-                    key={w.id}
-                    type="button"
-                    onClick={() => setThemeWallpaperDraft(w.id)}
-                    className={`px-2.5 py-1 rounded-lg border text-xs transition ${
-                      themeWallpaperDraft === w.id
-                        ? "border-rq-accent bg-rq-accent-soft text-rq-accent font-medium"
-                        : "border-rq-line text-rq-muted hover:text-rq-text"
-                    }`}
-                  >
-                    {w.label}
-                  </button>
-                ))}
+              <div className="grid grid-cols-4 gap-2">
+                {CHAT_WALLPAPERS.map((w) => {
+                  const selected = themeWallpaperDraft === w.id;
+                  return (
+                    <button
+                      key={w.id}
+                      type="button"
+                      onClick={() => setThemeWallpaperDraft(w.id)}
+                      className={`relative h-14 rounded-lg border overflow-hidden flex items-center justify-center text-[11px] transition ${
+                        selected
+                          ? "border-rq-accent ring-2 ring-rq-accent/40 text-rq-accent font-semibold"
+                          : "border-rq-line text-rq-muted hover:text-rq-text"
+                      }`}
+                    >
+                      {w.src ? (
+                        <img
+                          src={w.src}
+                          alt={w.label}
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <span>{w.label}</span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 

@@ -6,6 +6,7 @@ import {
   BackHandler,
   DeviceEventEmitter,
   FlatList,
+  ImageBackground,
   Platform,
   Pressable,
   StyleSheet,
@@ -2035,6 +2036,26 @@ export default function ChatScreen({ route, navigation }) {
           )}
 
           <View ref={listAreaRef} collapsable={false} style={styles.listArea}>
+          {resolvedChatTheme.wallpaperImage ? (
+            <ImageBackground
+              source={resolvedChatTheme.wallpaperImage}
+              resizeMode="cover"
+              style={StyleSheet.absoluteFillObject}
+              pointerEvents="none"
+            >
+              <View
+                style={[
+                  StyleSheet.absoluteFillObject,
+                  {
+                    backgroundColor:
+                      theme.mode === "dark"
+                        ? "rgba(0,0,0,0.48)"
+                        : "rgba(255,255,255,0.42)",
+                  },
+                ]}
+              />
+            </ImageBackground>
+          ) : null}
           <GroupCallJoinBar
             visible={
               type === "group" &&
@@ -2274,6 +2295,7 @@ export default function ChatScreen({ route, navigation }) {
                         onReact={handleReact}
                         onCallAgain={isDm ? onStartCall : undefined}
                         onPressInfo={(m) => setInfoMessage(m)}
+                        bubbleOutColor={resolvedChatTheme.bubbleOut}
                         onPressSender={(info) =>
                           navigation.navigate("UserProfile", info)
                         }
