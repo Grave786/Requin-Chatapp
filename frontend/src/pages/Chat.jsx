@@ -1482,6 +1482,8 @@ export default function Chat() {
           return;
         }
 
+        const type = meta.callType === "video" ? "video" : "voice";
+
         if (callStateRef.current === "connected" && activeMediaCallRef.current) {
           try {
             incomingCall.close();
@@ -1531,21 +1533,11 @@ export default function Chat() {
         incomingMediaCallRef.current = incomingCall;
         if (callStateRef.current === "idle") {
           finalizedRef.current = false;
-      activeCallIdRef.current = String(
-        payload?.callId || payload?.callMessageId || ""
-      ).trim();
-      callerPeerIdRef.current =
-        typeof payload?.callerPeerId === "string"
-          ? payload.callerPeerId.trim()
-          : "";
-      console.log(
-        `[call] step=incoming role=callee platform=web callId=${
-          activeCallIdRef.current || "none"
-        } type=${type}`
-      );
-      setRemoteMuted(false);
-      setRemoteCameraOff(false);
-      setCallType(type);
+          activeCallIdRef.current = String(meta.callId || "").trim();
+          callerPeerIdRef.current = String(incomingCall.peer || "").trim();
+          setRemoteMuted(false);
+          setRemoteCameraOff(false);
+          setCallType(type);
           setCallPeer({
             _id: meta.callerId || "",
             username: meta.callerName || "Incoming caller",
@@ -1655,18 +1647,6 @@ export default function Chat() {
       }
 
       finalizedRef.current = false;
-      activeCallIdRef.current = String(
-        payload?.callId || payload?.callMessageId || ""
-      ).trim();
-      callerPeerIdRef.current =
-        typeof payload?.callerPeerId === "string"
-          ? payload.callerPeerId.trim()
-          : "";
-      console.log(
-        `[call] step=incoming role=callee platform=web callId=${
-          activeCallIdRef.current || "none"
-        } type=${type}`
-      );
       setRemoteMuted(false);
       setRemoteCameraOff(false);
       setCallType(type);
