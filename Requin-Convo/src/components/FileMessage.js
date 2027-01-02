@@ -18,9 +18,61 @@ import { downloadToCache, openOrShare } from "../utils/fileOpen";
 import { toId } from "../utils/format";
 
 const SCREEN_WIDTH = Dimensions.get("window").width;
-const MEDIA_WIDTH = Math.min(260, Math.round(SCREEN_WIDTH * 0.72));
+const MEDIA_WIDTH = Math.min(270, Math.round(SCREEN_WIDTH * 0.7));
 const MIN_MEDIA_HEIGHT = Math.round(MEDIA_WIDTH * 0.75);
-const MAX_MEDIA_HEIGHT = Math.round(MEDIA_WIDTH * 1.35);
+const MAX_MEDIA_HEIGHT = Math.round(MEDIA_WIDTH * 1.5);
+
+function UploadProgressRing({ progress = 0, onCancel }) {
+  const pct = Math.max(0, Math.min(100, Math.round(Number(progress) || 0)));
+  const isFinalizing = pct >= 100;
+  const rightAngle = Math.min(pct, 50) * 3.6 - 180;
+  const leftAngle = Math.max(0, pct - 50) * 3.6 - 180;
+
+  return (
+    <View style={styles.progressWrap}>
+      <Pressable
+        onPress={onCancel}
+        hitSlop={10}
+        style={styles.progressRingBox}
+        accessibilityLabel="Cancel upload"
+      >
+        {isFinalizing ? (
+          <ActivityIndicator size="large" color="#FFFFFF" />
+        ) : (
+          <>
+            <View style={styles.ringTrack} />
+            <View style={[styles.ringHalfClip, styles.ringHalfRight]}>
+              <View
+                style={[
+                  styles.ringHalfCircle,
+                  styles.ringHalfCircleRight,
+                  { transform: [{ rotate: `${rightAngle}deg` }] },
+                ]}
+              />
+            </View>
+            {pct > 50 ? (
+              <View style={[styles.ringHalfClip, styles.ringHalfLeft]}>
+                <View
+                  style={[
+                    styles.ringHalfCircle,
+                    styles.ringHalfCircleLeft,
+                    { transform: [{ rotate: `${leftAngle}deg` }] },
+                  ]}
+                />
+              </View>
+            ) : null}
+          </>
+        )}
+        <View style={styles.ringCenterBtn}>
+          <Ionicons name="close" size={20} color="#FFFFFF" />
+        </View>
+      </Pressable>
+      <Text style={styles.progressLabel}>
+        {isFinalizing ? "Finishing..." : `${pct}%`}
+      </Text>
+    </View>
+  );
+}
 
 function clampMediaHeight(aspectRatio) {
   const ratio = Number(aspectRatio);
@@ -83,6 +135,8 @@ function FileMessage({
   const [imgLoading, setImgLoading] = useState(false);
   const [imgError, setImgError] = useState(false);
   const [imgRetryTick, setImgRetryTick] = useState(0);
+  const [resignedUri, setResignedUri] = useState("");
+  const resignAttemptedRef = React.useRef(false);
   const initialWidth = Number(message?.messageDetails?.width || 0);
   const initialHeight = Number(message?.messageDetails?.height || 0);
   const [aspectRatio, setAspectRatio] = useState(
@@ -188,31 +242,42 @@ function FileMessage({
   const renderUploadOverlay = () => {
     if (!isUploading && !isFailed) return null;
     return (
-      <View style={[styles.uploadOverlay, { backgroundColor: theme.overlay }]}>
+      <View style={[styles.uploadOverlay, { backgroundColor: "rgba(0,0,0,0.32)" }]}>
         {isUploading ? (
-          <Pressable
-            onPress={() => onCancelUpload?.(message)}
-            style={styles.progressCircle}
-            hitSlop={8}
-            accessibilityLabel="Cancel upload"
-          >
-            <ActivityIndicator size="small" color="#FFFFFF" />
-            <Ionicons name="close" size={14} color="#FFFFFF" />
-            <Text style={styles.progressText}>{progress}%</Text>
-          </Pressable>
+          <UploadProgressRing
+            progress={progress}
+            onCancel={() => onCancelUpload?.(message)}
+          />
         ) : (
-          <Pressable onPress={() => onRetry?.(message)} style={styles.retryPill}>
-            <Ionicons name="refresh" size={16} color="#FFFFFF" />
-            <Text style={styles.retryPillText}>Retry</Text>
-          </Pressable>
+          <View style={styles.failedActions}>
+            <Pressable onPress={() => onRetry?.(message)} style={styles.retryPill}>
+              <Ionicons name="refresh" size={16} color="#FFFFFF" />
+              <Text style={styles.retryPillText}>Retry</Text>
+            </Pressable>
+            {onCancelUpload ? (
+              <Pressable
+                onPress={() => onCancelUpload?.(message)}
+                style={styles.removePill}
+              >
+                <Ionicons name="trash-outline" size={15} color="#FFFFFF" />
+                <Text style={styles.retryPillText}>Remove</Text>
+              </Pressable>
+            ) : null}
+          </View>
         )}
       </View>
     );
   };
 
+  const caption = String(message?.messageDetails?.caption || "").trim();
+  const captionColor = isSelf ? theme.bubbleOutText : theme.bubbleInText;
+
   if (kind === "image") {
-    const displayUri = thumbUri || uri;
-    const handleImagePress = () => {
+    const localFirst = String(message?.localUri || "").trim();
+    const displayUri =
+      resignedUri ||
+      (isUploading || isFailed ? localFirst || thumbUri || uri : thumbUri || uri || localFirst);
+    const handleImagePress = async () => {
       if (selectionMode) {
         onPressSelect?.(message);
         return;
@@ -220,6 +285,11 @@ function FileMessage({
       if (imgError) {
         setImgError(false);
         setImgLoading(true);
+        const msgId = toId(message?.id || message?.Id || message?._id);
+        if (msgId && !msgId.startsWith("temp-")) {
+          const fresh = await getSignedFileUrl(msgId, "inline").catch(() => "");
+          if (fresh) setResignedUri(fresh);
+        }
         setImgRetryTick((t) => t + 1);
         return;
       }
@@ -227,104 +297,145 @@ function FileMessage({
     };
 
     return (
-      <Pressable
-        onPress={handleImagePress}
-        onLongPress={() => onLongPress?.(message)}
-        delayLongPress={300}
-        style={styles.mediaWrap}
-      >
-        {displayUri && !imgError ? (
-          <Image
-            key={`${displayUri}:${imgRetryTick}`}
-            source={{ uri: displayUri, cache: "force-cache" }}
-            style={[
-              styles.imageThumb,
-              {
-                width: MEDIA_WIDTH,
-                height: mediaHeight,
-                backgroundColor: theme.surfaceAlt,
-              },
-            ]}
-            resizeMode="cover"
-            fadeDuration={150}
-            onLoadStart={() => {
-              setImgError(false);
-              setImgLoading(true);
-            }}
-            onLoad={(e) => {
-              setImgLoading(false);
-              const w = Number(e?.nativeEvent?.source?.width || 0);
-              const h = Number(e?.nativeEvent?.source?.height || 0);
-              if (w > 0 && h > 0) {
-                setAspectRatio(w / h);
-              }
-            }}
-            onError={() => {
-              setImgLoading(false);
-              setImgError(true);
-            }}
-          />
-        ) : (
-          <View
-            style={[
-              styles.imageThumb,
-              styles.imageFallback,
-              {
-                width: MEDIA_WIDTH,
-                height: mediaHeight,
-                backgroundColor: theme.surfaceAlt,
-              },
-            ]}
-          >
-            <Ionicons
-              name={imgError ? "refresh-circle-outline" : "image-outline"}
-              size={28}
-              color={theme.textSecondary}
+      <View style={styles.mediaOuter}>
+        <Pressable
+          onPress={handleImagePress}
+          onLongPress={() => onLongPress?.(message)}
+          delayLongPress={300}
+          style={styles.mediaWrap}
+        >
+          {displayUri && !imgError ? (
+            <Image
+              key={`${displayUri}:${imgRetryTick}`}
+              source={{ uri: displayUri, cache: "force-cache" }}
+              style={[
+                styles.imageThumb,
+                {
+                  width: MEDIA_WIDTH,
+                  height: mediaHeight,
+                  backgroundColor: theme.surfaceAlt,
+                },
+              ]}
+              resizeMode="cover"
+              fadeDuration={120}
+              onLoadStart={() => {
+                setImgError(false);
+                if (!localFirst) setImgLoading(true);
+              }}
+              onLoad={(e) => {
+                setImgLoading(false);
+                const w = Number(e?.nativeEvent?.source?.width || 0);
+                const h = Number(e?.nativeEvent?.source?.height || 0);
+                if (w > 0 && h > 0) {
+                  setAspectRatio(w / h);
+                }
+              }}
+              onError={async (e) => {
+                const errMsg = String(e?.nativeEvent?.error || "load failed").slice(0, 80);
+                console.warn(`[media] status=error error=${errMsg}`);
+                const msgId = toId(message?.id || message?.Id || message?._id);
+                if (!resignAttemptedRef.current && msgId && !msgId.startsWith("temp-")) {
+                  resignAttemptedRef.current = true;
+                  const fresh = await getSignedFileUrl(msgId, "inline").catch(() => "");
+                  if (fresh) {
+                    setResignedUri(fresh);
+                    setImgRetryTick((t) => t + 1);
+                    return;
+                  }
+                }
+                setImgLoading(false);
+                setImgError(true);
+              }}
             />
-            <Text style={[styles.imageFallbackText, { color: theme.textSecondary }]}>
-              {imgError ? "Tap to retry" : "Image unavailable"}
-            </Text>
-          </View>
-        )}
-        {imgLoading && !isUploading && !isFailed && !imgError ? (
-          <View style={styles.imageLoadingOverlay} pointerEvents="none">
-            <ActivityIndicator size="small" color="#FFFFFF" />
-          </View>
+          ) : (
+            <View
+              style={[
+                styles.imageThumb,
+                styles.imageFallback,
+                {
+                  width: MEDIA_WIDTH,
+                  height: mediaHeight,
+                  backgroundColor: theme.surfaceAlt,
+                },
+              ]}
+            >
+              <Ionicons
+                name={imgError ? "refresh-circle-outline" : "image-outline"}
+                size={28}
+                color={theme.textSecondary}
+              />
+              <Text style={[styles.imageFallbackText, { color: theme.textSecondary }]}>
+                {imgError ? "Tap to retry" : "Image unavailable"}
+              </Text>
+            </View>
+          )}
+          {imgLoading && !isUploading && !isFailed && !imgError ? (
+            <View
+              style={[
+                styles.imageLoadingOverlay,
+                { backgroundColor: theme.surfaceAlt },
+              ]}
+              pointerEvents="none"
+            >
+              <ActivityIndicator size="small" color={theme.textSecondary} />
+            </View>
+          ) : null}
+          {renderUploadOverlay()}
+        </Pressable>
+        {caption ? (
+          <Text style={[styles.mediaCaption, { color: captionColor }]}>
+            {caption}
+          </Text>
         ) : null}
-        {renderUploadOverlay()}
-      </Pressable>
+      </View>
     );
   }
 
   if (kind === "video") {
+    const videoThumb =
+      String(message?.thumbnailUri || message?.messageDetails?.thumbnailUrl || "").trim();
     return (
-      <Pressable
-        onPress={handleMediaPress}
-        onLongPress={() => onLongPress?.(message)}
-        delayLongPress={300}
-        style={[
-          styles.videoBox,
-          {
-            width: MEDIA_WIDTH,
-            height: mediaHeight,
-            backgroundColor: theme.surfaceAlt,
-            borderColor: theme.border,
-          },
-        ]}
-      >
-        <View style={styles.playCircle}>
-          <Ionicons name="play" size={24} color="#FFFFFF" style={{ marginLeft: 2 }} />
-        </View>
-        {durationSec > 0 ? (
-          <View style={styles.durationBadge}>
-            <Text style={styles.durationText}>
-              {Math.floor(durationSec / 60)}:
-              {String(durationSec % 60).padStart(2, "0")}
-            </Text>
+      <View style={styles.mediaOuter}>
+        <Pressable
+          onPress={handleMediaPress}
+          onLongPress={() => onLongPress?.(message)}
+          delayLongPress={300}
+          style={[
+            styles.videoBox,
+            {
+              width: MEDIA_WIDTH,
+              height: mediaHeight,
+              backgroundColor: theme.surfaceAlt,
+              borderColor: theme.border,
+            },
+          ]}
+        >
+          {videoThumb ? (
+            <Image
+              source={{ uri: videoThumb, cache: "force-cache" }}
+              style={StyleSheet.absoluteFillObject}
+              resizeMode="cover"
+            />
+          ) : null}
+          <View style={styles.playCircle}>
+            <Ionicons name="play" size={24} color="#FFFFFF" style={{ marginLeft: 2 }} />
           </View>
+          {durationSec > 0 ? (
+            <View style={styles.durationBadge}>
+              <Text style={styles.durationText}>
+                {Math.floor(durationSec / 60)}:
+                {String(durationSec % 60).padStart(2, "0")}
+              </Text>
+            </View>
+          ) : null}
+          {renderUploadOverlay()}
+        </Pressable>
+        {caption ? (
+          <Text style={[styles.mediaCaption, { color: captionColor }]}>
+            {caption}
+          </Text>
         ) : null}
-        {renderUploadOverlay()}
-      </Pressable>
+      </View>
     );
   }
 
@@ -391,16 +502,104 @@ function FileMessage({
 }
 
 const styles = StyleSheet.create({
+  mediaOuter: {
+    width: MEDIA_WIDTH,
+  },
   mediaWrap: {
     position: "relative",
     width: MEDIA_WIDTH,
-    borderRadius: 14,
+    borderRadius: 15,
     overflow: "hidden",
   },
   imageThumb: {
     width: MEDIA_WIDTH,
     height: MIN_MEDIA_HEIGHT,
-    borderRadius: 14,
+    borderRadius: 15,
+  },
+  mediaCaption: {
+    fontSize: 14.5,
+    lineHeight: 20,
+    paddingHorizontal: 8,
+    paddingTop: 6,
+    paddingBottom: 2,
+  },
+  progressWrap: {
+    alignItems: "center",
+    gap: 6,
+  },
+  progressRingBox: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: "rgba(0,0,0,0.52)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  ringTrack: {
+    ...StyleSheet.absoluteFillObject,
+    borderRadius: 28,
+    borderWidth: 3.5,
+    borderColor: "rgba(255,255,255,0.28)",
+  },
+  ringHalfClip: {
+    position: "absolute",
+    top: 0,
+    width: 28,
+    height: 56,
+    overflow: "hidden",
+  },
+  ringHalfRight: {
+    right: 0,
+  },
+  ringHalfLeft: {
+    left: 0,
+  },
+  ringHalfCircle: {
+    position: "absolute",
+    top: 0,
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    borderWidth: 3.5,
+    borderColor: "transparent",
+  },
+  ringHalfCircleRight: {
+    right: 0,
+    borderTopColor: "#FFFFFF",
+    borderRightColor: "#FFFFFF",
+  },
+  ringHalfCircleLeft: {
+    left: 0,
+    borderBottomColor: "#FFFFFF",
+    borderLeftColor: "#FFFFFF",
+  },
+  ringCenterBtn: {
+    position: "absolute",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  progressLabel: {
+    color: "#FFFFFF",
+    fontSize: 11.5,
+    fontWeight: "700",
+    backgroundColor: "rgba(0,0,0,0.52)",
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  failedActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  removePill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    backgroundColor: "rgba(220,38,38,0.85)",
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 999,
   },
   imageFallback: {
     alignItems: "center",

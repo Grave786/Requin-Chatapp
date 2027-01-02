@@ -1800,6 +1800,7 @@ export default function ChatScreen({ route, navigation }) {
               ? {
                   id: persistedId || tempId,
                   fromSelf: true,
+                  localUri: m.localUri || fileObj.uri,
                   message: Url,
                   messageDetails,
                   date: doc?.createdAt || nowIso,
@@ -1814,18 +1815,15 @@ export default function ChatScreen({ route, navigation }) {
           setMessages((prev) => prev.filter((m) => m.tempId !== tempId));
           return;
         }
-        if (__DEV__) {
-          const kind = fileObj?.kind === "voice" ? "voice" : "file";
-          const status = err?.response?.status ?? err?.status ?? "none";
-          const code = err?.code || "none";
-          const rawMsg =
-            err?.response?.data?.msg ||
-            err?.response?.data?.message ||
-            err?.message ||
-            "Upload failed";
-          const msg = String(rawMsg).replace(/\s+/g, " ").slice(0, 80);
-          console.log(`[upload] kind=${kind} status=${status} code=${code} msg=${msg}`);
-        }
+        const status = err?.response?.status ?? err?.status ?? "none";
+        const code = err?.code || "none";
+        const rawMsg =
+          err?.response?.data?.msg ||
+          err?.response?.data?.message ||
+          err?.message ||
+          "Upload failed";
+        const msg = String(rawMsg).replace(/\s+/g, " ").slice(0, 80);
+        console.warn(`[media] upload status=${status} code=${code} error=${msg}`);
         showAlert({
           type: "danger",
           title: fileObj?.kind === "voice" ? "Voice note failed" : "Upload failed",
@@ -2352,6 +2350,7 @@ export default function ChatScreen({ route, navigation }) {
                             kind,
                             uri,
                             title: mediaTitle,
+                            messageId: msgId,
                           })
                         }
                         onLongPress={handleEnterSelection}
@@ -2450,14 +2449,18 @@ export default function ChatScreen({ route, navigation }) {
             onTypingStop={() => emitTyping("typing:stop")}
             onPressAttach={() => setAttachmentSheetOpen(true)}
             onPressCamera={handleQuickCamera}
-            onPasteImage={(item, captionText) => {
-              if (!item) return;
-              setPreviewFiles([
-                {
-                  ...item,
-                  initialCaption: captionText || "",
-                },
-              ]);
+            onPasteImage={(itemsOrItem, captionText) => {
+              const list = Array.isArray(itemsOrItem)
+                ? itemsOrItem
+                : itemsOrItem
+                ? [itemsOrItem]
+                : [];
+              if (list.length === 0) return;
+              setPreviewFiles(
+                list.map((it, idx) =>
+                  idx === 0 ? { ...it, initialCaption: captionText || "" } : it
+                )
+              );
             }}
             focusTrigger={composerFocusTick}
           />

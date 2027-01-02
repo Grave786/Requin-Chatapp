@@ -18,6 +18,7 @@ export const MAX_UPLOAD_FILES = 10;
 const UPLOAD_TIMEOUT_MS = 120000;
 const STALL_TIMEOUT_MS = 60000;
 const PART_CONCURRENCY = 3;
+const COMPLETE_TIMEOUT_MS = 30000;
 const MAX_PART_RETRIES = 2;
 
 const SAFE_INLINE_EXTENSIONS = new Set([
@@ -455,7 +456,7 @@ export async function uploadFileToSpaces(
       const compRes = await apiClient.post(
         "/api/uploads/complete",
         { key, uploadId, parts: [] },
-        { timeout: UPLOAD_TIMEOUT_MS, signal }
+        { timeout: COMPLETE_TIMEOUT_MS, signal }
       );
       onProgress?.({ loaded: totalSize, total: totalSize, percent: 100 });
       return compRes.data?.file || { key, uploadId };
@@ -508,7 +509,7 @@ export async function uploadFileToSpaces(
     const compRes = await apiClient.post(
       "/api/uploads/complete",
       { key, uploadId, parts: completedParts },
-      { timeout: UPLOAD_TIMEOUT_MS, signal }
+      { timeout: COMPLETE_TIMEOUT_MS, signal }
     );
     onProgress?.({ loaded: totalSize, total: totalSize, percent: 100 });
     return compRes.data?.file || { key, uploadId };
@@ -537,49 +538,58 @@ export async function sendFileMessage({
   const uid = toId(userId);
   const cid = toId(conversationId);
 
-  if (type === "channel") {
+  try {
+    if (type === "channel") {
+      const res = await apiClient.post(
+        "/api/messages/get-channel-files",
+        {
+          uploadedKey,
+          uploadId,
+          sender: uid,
+          senderName: username,
+          from: username,
+          channelId: cid,
+        },
+        { timeout: COMPLETE_TIMEOUT_MS, signal }
+      );
+      return res.data?.data || null;
+    }
+
+    if (type === "group") {
+      const res = await apiClient.post(
+        "/api/messages/getFiles",
+        {
+          uploadedKey,
+          uploadId,
+          sender: uid,
+          from: username,
+          chatId: cid,
+          senderName: username,
+          chatName: title,
+        },
+        { timeout: COMPLETE_TIMEOUT_MS, signal }
+      );
+      return res.data?.data || null;
+    }
+
     const res = await apiClient.post(
-      "/api/messages/get-channel-files",
+      "/api/messages/get-files",
       {
         uploadedKey,
         uploadId,
         sender: uid,
-        senderName: username,
         from: username,
-        channelId: cid,
+        to: peerUsername,
       },
-      { timeout: UPLOAD_TIMEOUT_MS, signal }
+      { timeout: COMPLETE_TIMEOUT_MS, signal }
     );
     return res.data?.data || null;
+  } catch (err) {
+    const status = err?.response?.status ?? err?.status ?? "none";
+    const msg = String(
+      err?.response?.data?.message || err?.response?.data?.msg || err?.message || "send failed"
+    ).slice(0, 80);
+    console.warn(`[media] sendFileMessage status=${status} error=${msg}`);
+    throw err;
   }
-
-  if (type === "group") {
-    const res = await apiClient.post(
-      "/api/messages/getFiles",
-      {
-        uploadedKey,
-        uploadId,
-        sender: uid,
-        from: username,
-        chatId: cid,
-        senderName: username,
-        chatName: title,
-      },
-      { timeout: UPLOAD_TIMEOUT_MS, signal }
-    );
-    return res.data?.data || null;
-  }
-
-  const res = await apiClient.post(
-    "/api/messages/get-files",
-    {
-      uploadedKey,
-      uploadId,
-      sender: uid,
-      from: username,
-      to: peerUsername,
-    },
-    { timeout: UPLOAD_TIMEOUT_MS, signal }
-  );
-  return res.data?.data || null;
 }

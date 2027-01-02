@@ -13,9 +13,17 @@ import { useTheme } from "../theme/theme";
 import { ComposerReplyBar } from "./ReplyPreview";
 import PasteImageChip from "./PasteImageChip";
 import VoiceRecorder from "./VoiceRecorder";
-import { getClipboardImage } from "../utils/clipboardImage";
+import { getClipboardImage, preparePastedImageUris } from "../utils/clipboardImage";
 
 const CLIPBOARD_CHECK_THROTTLE_MS = 1500;
+
+let PasteInputWrapper = null;
+try {
+  const mod = require("expo-paste-input");
+  PasteInputWrapper = mod?.TextInputWrapper || mod?.TextInputWrapperView || null;
+} catch {
+  PasteInputWrapper = null;
+}
 
 function cleanMessageText(val) {
   return String(val || "").replace(
@@ -168,6 +176,24 @@ export default function Composer({
     setClipboardItem(null);
   }, []);
 
+  const handleNativePaste = useCallback(
+    async (payload) => {
+      if (!payload || payload.type !== "images" || !Array.isArray(payload.uris)) {
+        return;
+      }
+      const items = await preparePastedImageUris(payload.uris);
+      if (!items.length) return;
+      setClipboardItem(null);
+      const caption = cleanMessageText(text);
+      if (hasVisibleText(caption)) {
+        stopTypingNow();
+        setText("");
+      }
+      onPasteImage?.(items, caption);
+    },
+    [text, onPasteImage]
+  );
+
   const handleChangeText = (val) => {
     setText(val);
     if (hasVisibleText(val)) {
@@ -224,20 +250,36 @@ export default function Composer({
               },
             ]}
           >
-            <TextInput
-              ref={inputRef}
-              value={text}
-              onChangeText={handleChangeText}
-              onFocus={checkClipboard}
-              onBlur={stopTypingNow}
-              placeholder={placeholder}
-              placeholderTextColor={theme.textSecondary}
-              multiline
-              blurOnSubmit={false}
-              showSoftInputOnFocus={true}
-              editable={!disabled}
-              style={[styles.input, { color: theme.text }]}
-            />
+            {(() => {
+              const inputEl = (
+                <TextInput
+                  ref={inputRef}
+                  value={text}
+                  onChangeText={handleChangeText}
+                  onFocus={checkClipboard}
+                  onBlur={stopTypingNow}
+                  placeholder={placeholder}
+                  placeholderTextColor={theme.textSecondary}
+                  multiline
+                  blurOnSubmit={false}
+                  showSoftInputOnFocus={true}
+                  editable={!disabled}
+                  style={[styles.input, { color: theme.text }]}
+                />
+              );
+              if (PasteInputWrapper) {
+                return (
+                  <PasteInputWrapper
+                    style={{ flex: 1 }}
+                    disabled={disabled}
+                    onPaste={handleNativePaste}
+                  >
+                    {inputEl}
+                  </PasteInputWrapper>
+                );
+              }
+              return inputEl;
+            })()}
             {!disabled ? (
               <View style={styles.attachIcons}>
                 {onPressAttach ? (

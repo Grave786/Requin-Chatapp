@@ -1502,10 +1502,16 @@ const getUploadFileForGroup = async (req, res) => {
       type: "group",
     });
 
+    const signedUrl = await signSpacesUrl(uploadedFileUrl);
+    const responseData = {
+      ...data.toObject(),
+      message: { text: signedUrl },
+    };
+
     return res.status(200).json({
       status: 200,
       msg: "File uploaded to group chat",
-      data: data,
+      data: responseData,
     });
   } catch (error) {
     //console.error("Error in getUploadFileForGroup:", error);
@@ -2353,7 +2359,12 @@ const getUploadFileForChannel = async (req, res) => {
     messageId: newMessage._id,
     type: "channel",
   });
-  return res.status(200).json({ message: "File uploaded successfully.", data: newMessage });
+  const signedUrl = await signSpacesUrl(uploadedFileUrl);
+  const responseData = {
+    ...newMessage.toObject(),
+    message: { text: signedUrl },
+  };
+  return res.status(200).json({ message: "File uploaded successfully.", data: responseData });
  } catch (error) {
   console.error("Error uploading file:", error);
   return res.status(500).json({ message: "File upload failed.", error: error.message });

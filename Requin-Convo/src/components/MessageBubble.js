@@ -245,6 +245,8 @@ export default function MessageBubble({
       mimeLower.startsWith("image/") ||
       mimeLower.startsWith("video/") ||
       /\.(jpe?g|png|webp|gif|mp4|mov)(\?|$)/i.test(rawUri));
+  const hasMediaCaption =
+    isVisualMedia && Boolean(String(message?.messageDetails?.caption || "").trim());
   const isLongText =
     !isDeleted &&
     !isVoiceMessage &&
@@ -459,7 +461,11 @@ export default function MessageBubble({
           <View
             style={[
               styles.metaRow,
-              isVisualMedia ? styles.mediaMetaOverlay : null,
+              isVisualMedia && !hasMediaCaption
+                ? styles.mediaMetaOverlay
+                : hasMediaCaption
+                ? styles.mediaCaptionMeta
+                : null,
             ]}
           >
             {message?.status === "failed" ? (
@@ -472,7 +478,12 @@ export default function MessageBubble({
             <Text
               style={[
                 styles.timeText,
-                { color: isVisualMedia ? "#FFFFFF" : theme.textSecondary },
+                {
+                  color:
+                    isVisualMedia && !hasMediaCaption
+                      ? "#FFFFFF"
+                      : theme.textSecondary,
+                },
               ]}
             >
               {timeText}
@@ -636,6 +647,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 7,
     paddingVertical: 2,
     borderRadius: 10,
+    marginTop: 0,
+  },
+  mediaCaptionMeta: {
+    paddingHorizontal: 8,
+    paddingBottom: 4,
     marginTop: 0,
   },
   readMoreBtn: {

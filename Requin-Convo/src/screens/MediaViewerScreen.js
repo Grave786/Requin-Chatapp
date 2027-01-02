@@ -120,16 +120,31 @@ function VideoPlayerBox({ uri, onClose }) {
   );
 }
 
+const IMAGE_LOAD_TIMEOUT_MS = 20000;
+
 function ZoomableImageSlide({
   uri,
   thumbnailUri,
   onToggleChrome,
   onZoomChange,
   onClose,
+  onResign,
 }) {
   const [loading, setLoading] = useState(Boolean(uri));
   const [loadError, setLoadError] = useState(false);
   const [retryTick, setRetryTick] = useState(0);
+  const resignedOnceRef = useRef(false);
+
+  useEffect(() => {
+    if (!uri || !loading || loadError) return undefined;
+    const timer = setTimeout(() => {
+      console.warn("[media] status=timeout error=image load timed out (20s)");
+      setLoading(false);
+      setLoadError(true);
+      logViewerOpen("image", false);
+    }, IMAGE_LOAD_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [uri, loading, loadError, retryTick]);
 
   const baseScale = useRef(new Animated.Value(1)).current;
   const pinchScale = useRef(new Animated.Value(1)).current;
@@ -243,7 +258,19 @@ function ZoomableImageSlide({
                       logViewerOpen("image", true);
                     }}
                     onLoadEnd={() => setLoading(false)}
-                    onError={() => {
+                    onError={async (err) => {
+                      const errMsg = String(
+                        err?.error || err?.nativeEvent?.error || "load failed"
+                      ).slice(0, 80);
+                      console.warn(`[media] status=error error=${errMsg}`);
+                      if (!resignedOnceRef.current && onResign) {
+                        resignedOnceRef.current = true;
+                        const fresh = await onResign().catch(() => "");
+                        if (fresh) {
+                          setRetryTick((t) => t + 1);
+                          return;
+                        }
+                      }
                       setLoading(false);
                       setLoadError(true);
                       logViewerOpen("image", false);
@@ -265,7 +292,19 @@ function ZoomableImageSlide({
                       logViewerOpen("image", true);
                     }}
                     onLoadEnd={() => setLoading(false)}
-                    onError={() => {
+                    onError={async (err) => {
+                      const errMsg = String(
+                        err?.nativeEvent?.error || "load failed"
+                      ).slice(0, 80);
+                      console.warn(`[media] status=error error=${errMsg}`);
+                      if (!resignedOnceRef.current && onResign) {
+                        resignedOnceRef.current = true;
+                        const fresh = await onResign().catch(() => "");
+                        if (fresh) {
+                          setRetryTick((t) => t + 1);
+                          return;
+                        }
+                      }
                       setLoading(false);
                       setLoadError(true);
                       logViewerOpen("image", false);
@@ -297,6 +336,7 @@ function MediaViewerContent({ route, navigation }) {
     title = "",
     senderName = "",
     createdAt = "",
+    messageId = "",
     items: paramItems,
     initialIndex = 0,
   } = route?.params || {};
@@ -305,8 +345,18 @@ function MediaViewerContent({ route, navigation }) {
     if (Array.isArray(paramItems) && paramItems.length > 0) {
       return paramItems;
     }
-    return [{ id: "single", kind, uri, thumbnailUri, title, senderName, createdAt }];
-  }, [paramItems, kind, uri, thumbnailUri, title, senderName, createdAt]);
+    return [
+      {
+        id: messageId || "single",
+        kind,
+        uri,
+        thumbnailUri,
+        title,
+        senderName,
+        createdAt,
+      },
+    ];
+  }, [paramItems, messageId, kind, uri, thumbnailUri, title, senderName, createdAt]);
 
   const safeInitial = Math.max(
     0,
@@ -331,20 +381,31 @@ function MediaViewerContent({ route, navigation }) {
   }, [navigation]);
 
   const ensureSignedForIndex = useCallback(
-    async (idx) => {
+    async (idx, force = false) => {
       const target = slides[idx];
-      if (!target?.id || target.id === "single" || signedCache[target.id]) return;
+      if (!target?.id || target.id === "single") return "";
+      if (!force && signedCache[target.id]) return signedCache[target.id];
       try {
         const signed = await getSignedFileUrl(target.id, "inline");
         if (signed) {
           setSignedCache((prev) => ({ ...prev, [target.id]: signed }));
+          return signed;
         }
-      } catch {
-        // fallback to existing uri
+      } catch (err) {
+        const status = err?.response?.status ?? "none";
+        console.warn(`[media] resign status=${status} error=sign failed`);
       }
+      return "";
     },
     [slides, signedCache]
   );
+
+  useEffect(() => {
+    const initialSlide = slides[safeInitial];
+    if (initialSlide?.id && initialSlide.id !== "single" && !initialSlide.uri) {
+      ensureSignedForIndex(safeInitial);
+    }
+  }, [safeInitial, slides, ensureSignedForIndex]);
 
   const handleShare = async () => {
     if (!activeUri || sharing) return;
@@ -412,7 +473,7 @@ function MediaViewerContent({ route, navigation }) {
             ensureSignedForIndex(nextIdx);
           }
         }}
-        renderItem={({ item }) => {
+        renderItem={({ item, index }) => {
           const itemUri = signedCache[item.id] || item.uri || "";
           if (item.kind === "video") {
             return (
@@ -428,6 +489,11 @@ function MediaViewerContent({ route, navigation }) {
               onToggleChrome={() => setChromeVisible((v) => !v)}
               onZoomChange={setIsZoomed}
               onClose={handleClose}
+              onResign={
+                item.id && item.id !== "single"
+                  ? () => ensureSignedForIndex(index, true)
+                  : undefined
+              }
             />
           );
         }}
