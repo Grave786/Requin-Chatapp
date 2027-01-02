@@ -78,11 +78,46 @@ export function formatChatTime(dateValue) {
 }
 
 export function getPreviewMeta(rawText = "", messageDetails = null, messageType = "") {
-  if (messageType === "call") {
-    return { icon: "call-outline", text: "Call" };
-  }
   const text = String(rawText || "").trim();
   const fileName = messageDetails?.fileName || messageDetails?.files?.name || "";
+  const explicitKind = String(messageDetails?.kind || "").toLowerCase();
+  const mime = String(
+    messageDetails?.mimeType || messageDetails?.files?.type || ""
+  ).toLowerCase();
+
+  if (text === "This message was deleted" || text === "Message deleted") {
+    return { icon: null, text: "This message was deleted" };
+  }
+
+  if (messageType === "call") {
+    const isVideo = /video/i.test(text);
+    const isMissed = /missed/i.test(text);
+    return {
+      icon: isVideo ? "videocam-outline" : "call-outline",
+      text: isMissed ? "Missed call" : isVideo ? "Video call" : "Voice call",
+    };
+  }
+
+  if (messageType === "feedback" || /^Feedback:\s*/i.test(text)) {
+    const body = text.replace(/^Feedback:\s*/i, "").trim();
+    return {
+      icon: "chatbox-ellipses-outline",
+      text: body ? `Feedback: ${body}` : "Feedback",
+    };
+  }
+
+  if (explicitKind === "image" || mime.startsWith("image/")) {
+    return { icon: "image-outline", text: "Photo" };
+  }
+  if (explicitKind === "video" || mime.startsWith("video/")) {
+    return { icon: "videocam-outline", text: "Video" };
+  }
+  if (explicitKind === "voice" || explicitKind === "audio" || mime.startsWith("audio/")) {
+    return { icon: "mic-outline", text: "Voice message" };
+  }
+  if (explicitKind === "document" || explicitKind === "file") {
+    return { icon: "document-outline", text: fileName || "File" };
+  }
 
   if (/^https?:\/\//i.test(text)) {
     const path = text.split("?")[0].split("#")[0].toLowerCase();
@@ -111,6 +146,9 @@ export function getPreviewMeta(rawText = "", messageDetails = null, messageType 
   }
   if (cleaned === "File" || (fileName && cleaned === fileName)) {
     return { icon: "document-outline", text: cleaned };
+  }
+  if (!cleaned && fileName) {
+    return { icon: "document-outline", text: fileName };
   }
 
   return { icon: null, text: cleaned };

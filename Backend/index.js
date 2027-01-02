@@ -238,6 +238,83 @@ global.onlineUsers = new Map();
 const onlineUserSockets = new Map(); // username -> Set<socketId>
 const pendingCallInvites = new Map(); // normalized username -> { callId, calleeId, eventName, payload, callerUsername, expiresAt }
 const activeCallSessions = new Map(); // callId -> { callId, callType, callerUsername, callerId, calleeUsername, calleeId, callMessageId, ringDeadline, state, timer }
+const activeCalls = new Map(); // callMessageId -> { callMessageId, createdAt, acceptedAt, callerKey, calleeKey, ringTimer, callerGraceTimer, bothGoneTimer }
+
+function clearWatchdogTimers(entry) {
+  if (!entry) return;
+  if (entry.ringTimer) {
+    clearTimeout(entry.ringTimer);
+    entry.ringTimer = null;
+  }
+  if (entry.callerGraceTimer) {
+    clearTimeout(entry.callerGraceTimer);
+    entry.callerGraceTimer = null;
+  }
+  if (entry.bothGoneTimer) {
+    clearTimeout(entry.bothGoneTimer);
+    entry.bothGoneTimer = null;
+  }
+}
+
+global.onCallMessageFinalized = (callMessageId) => {
+  const key = String(callMessageId || "").trim();
+  if (!key) return;
+  const entry = activeCalls.get(key);
+  if (entry) {
+    clearWatchdogTimers(entry);
+    activeCalls.delete(key);
+  }
+};
+
+global.onCallMessageCreated = ({
+  callMessageId,
+  createdAt,
+  callerKey,
+  calleeKey,
+} = {}) => {
+  try {
+    const cid = String(callMessageId || "").trim();
+    if (!cid) return;
+    const prev = activeCalls.get(cid);
+    if (prev) clearWatchdogTimers(prev);
+
+    const createdMs = createdAt ? new Date(createdAt).getTime() : Date.now();
+    const safeCreatedAt = Number.isFinite(createdMs) ? new Date(createdMs) : new Date();
+    const ringTimeoutDelay = Math.max(
+      1000,
+      safeCreatedAt.getTime() + CALL_RING_TIMEOUT_MS + 15000 - Date.now()
+    );
+
+    const entry = {
+      callMessageId: cid,
+      createdAt: safeCreatedAt,
+      acceptedAt: null,
+      callerKey: normalizeUserKey(callerKey),
+      calleeKey: normalizeUserKey(calleeKey),
+      ringTimer: null,
+      callerGraceTimer: null,
+      bothGoneTimer: null,
+    };
+
+    entry.ringTimer = setTimeout(() => {
+      entry.ringTimer = null;
+      const current = activeCalls.get(cid);
+      if (!current || current.acceptedAt) return;
+      const { finalizeCallMessageById } = require("./controllers/messagesController");
+      finalizeCallMessageById({
+        id: cid,
+        status: "missed",
+        endedAt: new Date(),
+        io,
+      }).catch(() => {});
+    }, ringTimeoutDelay);
+    if (typeof entry.ringTimer.unref === "function") entry.ringTimer.unref();
+
+    activeCalls.set(cid, entry);
+  } catch {
+    // watchdog failure must never break a call
+  }
+};
 
 function normalizeUserKey(value) {
   return String(value || "")
@@ -428,6 +505,21 @@ io.on("connection", (socket) => {
     onlineUsers.set(verifiedUserId, socket.id);
     if (orgId) {
       socket.join(`org:${orgId}`);
+    }
+    const reconnectedKey = normalizeUserKey(verifiedUserId);
+    for (const entry of activeCalls.values()) {
+      if (!entry) continue;
+      if (entry.callerKey === reconnectedKey && entry.callerGraceTimer) {
+        clearTimeout(entry.callerGraceTimer);
+        entry.callerGraceTimer = null;
+      }
+      if (
+        (entry.callerKey === reconnectedKey || entry.calleeKey === reconnectedKey) &&
+        entry.bothGoneTimer
+      ) {
+        clearTimeout(entry.bothGoneTimer);
+        entry.bothGoneTimer = null;
+      }
     }
 
     const onlineUsersArray = Array.from(onlineUsers.entries())
@@ -695,6 +787,66 @@ io.on("connection", (socket) => {
       for (const [invKey, inv] of pendingCallInvites.entries()) {
         if (inv && normalizeInviteKey(inv.callerUsername) === disconnectedKey) {
           pendingCallInvites.delete(invKey);
+        }
+      }
+      for (const [cmid, entry] of activeCalls.entries()) {
+        if (!entry) continue;
+        if (
+          entry.callerKey === disconnectedKey &&
+          !entry.acceptedAt &&
+          !entry.callerGraceTimer
+        ) {
+          entry.callerGraceTimer = setTimeout(() => {
+            entry.callerGraceTimer = null;
+            const cur = activeCalls.get(cmid);
+            if (!cur || cur.acceptedAt) return;
+            if (getTargetSocketIds(cur.callerKey).length > 0) return;
+            const { finalizeCallMessageById } = require("./controllers/messagesController");
+            finalizeCallMessageById({
+              id: cmid,
+              status: "cancelled",
+              endedAt: new Date(),
+              io,
+            }).catch(() => {});
+          }, 10000);
+          if (typeof entry.callerGraceTimer.unref === "function") {
+            entry.callerGraceTimer.unref();
+          }
+        }
+        if (
+          entry.acceptedAt &&
+          (entry.callerKey === disconnectedKey || entry.calleeKey === disconnectedKey) &&
+          !entry.bothGoneTimer &&
+          getTargetSocketIds(entry.callerKey).length === 0 &&
+          getTargetSocketIds(entry.calleeKey).length === 0
+        ) {
+          entry.bothGoneTimer = setTimeout(() => {
+            entry.bothGoneTimer = null;
+            const cur = activeCalls.get(cmid);
+            if (!cur || !cur.acceptedAt) return;
+            if (
+              getTargetSocketIds(cur.callerKey).length > 0 ||
+              getTargetSocketIds(cur.calleeKey).length > 0
+            ) {
+              return;
+            }
+            const elapsedSec = Math.min(
+              4 * 3600,
+              Math.max(0, Math.round((Date.now() - cur.acceptedAt.getTime()) / 1000))
+            );
+            const { finalizeCallMessageById } = require("./controllers/messagesController");
+            finalizeCallMessageById({
+              id: cmid,
+              status: "failed",
+              startedAt: cur.acceptedAt,
+              endedAt: new Date(),
+              durationSec: elapsedSec,
+              io,
+            }).catch(() => {});
+          }, 30000);
+          if (typeof entry.bothGoneTimer.unref === "function") {
+            entry.bothGoneTimer.unref();
+          }
         }
       }
       const orgId = socket.identity?.orgId || "";
@@ -1185,28 +1337,40 @@ io.on("connection", (socket) => {
         };
       }
     }
-    try {
-      const orgUsers = await listAuthorizedChatUsers({
-        excludeId: null,
-        orgId,
-        isGlobalSuper,
-      });
-      const targetKey = normalizeUserKey(toUsername);
-      const callee = (orgUsers || []).find(
-        (u) => normalizeUserKey(u?.username) === targetKey
-      );
-      return {
-        calleeId: callee?._id ? String(callee._id) : "",
-        calleeUsername: callee?.username ? String(callee.username) : String(toUsername || ""),
-        targetSockets: nameSockets,
-      };
-    } catch {
-      return {
-        calleeId: "",
-        calleeUsername: String(toUsername || ""),
-        targetSockets: nameSockets,
-      };
+    if (!calleeId) {
+      try {
+        const orgUsers = await listAuthorizedChatUsers({
+          excludeId: null,
+          orgId,
+          isGlobalSuper,
+        });
+        const targetKey = normalizeUserKey(toUsername);
+        const callee = (orgUsers || []).find(
+          (u) => normalizeUserKey(u?.username) === targetKey
+        );
+        if (callee?._id) {
+          const cid = String(callee._id);
+          const roomSids = io.sockets?.adapter?.rooms?.get(`user:${cid}`);
+          const roomSockets = roomSids
+            ? Array.from(roomSids).filter(
+                (sid) => sid !== actingSock.id && isSameOrgTarget(actingSock, sid)
+              )
+            : [];
+          return {
+            calleeId: cid,
+            calleeUsername: callee?.username ? String(callee.username) : String(toUsername || ""),
+            targetSockets: Array.from(new Set([...nameSockets, ...roomSockets])),
+          };
+        }
+      } catch {
+        // fall through
+      }
     }
+    return {
+      calleeId: "",
+      calleeUsername: String(toUsername || ""),
+      targetSockets: nameSockets,
+    };
   }
 
   socket.on("outgoing-voice-call", async (data = {}, ack) => {
@@ -1230,6 +1394,9 @@ io.on("connection", (socket) => {
     const calleeId = resolved.calleeId || "";
     const calleeUsername = resolved.calleeUsername || String(data.to || "");
 
+    const callerPeerId =
+      typeof data.callerPeerId === "string" ? data.callerPeerId.trim() : "";
+
     const invitePayload = {
       from: verifiedFrom,
       callerId,
@@ -1239,11 +1406,15 @@ io.on("connection", (socket) => {
       callMessageId: data.callMessageId || null,
       callId,
       ringDeadline,
+      ...(callerPeerId ? { callerPeerId } : {}),
     };
 
     for (const sid of targetSockets) {
       socket.to(sid).emit("incoming-voice-call", invitePayload);
     }
+    console.log(
+      `[call] relay event=incoming-voice-call callId=${callId} delivered=${targetSockets.length}`
+    );
 
     let pushedCount = 0;
     try {
@@ -1484,6 +1655,20 @@ io.on("connection", (socket) => {
           clearTimeout(session.timer);
           session.timer = null;
         }
+        if (session.callMessageId) {
+          const wd = activeCalls.get(String(session.callMessageId));
+          if (wd) {
+            wd.acceptedAt = new Date();
+            if (wd.ringTimer) {
+              clearTimeout(wd.ringTimer);
+              wd.ringTimer = null;
+            }
+            if (wd.callerGraceTimer) {
+              clearTimeout(wd.callerGraceTimer);
+              wd.callerGraceTimer = null;
+            }
+          }
+        }
       }
       clearPendingInviteIfMatches(verifiedFrom, callId);
     } else if (target) {
@@ -1504,23 +1689,22 @@ io.on("connection", (socket) => {
     }
     if (!target) return;
     const peerId = typeof data.peerId === "string" ? data.peerId.trim() : undefined;
+    let deliveredCount = 0;
+    const acceptEvent =
+      data.callType === "video" ? "accept-video-call" : "voice-call-accepted";
     for (const sid of getTargetSocketIds(target)) {
       if (isSameOrgTarget(socket, sid)) {
-        if (data.callType === "video") {
-          socket.to(sid).emit("accept-video-call", {
-            from: verifiedFrom,
-            peerId,
-            ...(callId ? { callId } : {}),
-          });
-        } else {
-          socket.to(sid).emit("voice-call-accepted", {
-            from: verifiedFrom,
-            peerId,
-            ...(callId ? { callId } : {}),
-          });
-        }
+        deliveredCount += 1;
+        socket.to(sid).emit(acceptEvent, {
+          from: verifiedFrom,
+          peerId,
+          ...(callId ? { callId } : {}),
+        });
       }
     }
+    console.log(
+      `[call] relay event=${acceptEvent} callId=${callId || "none"} delivered=${deliveredCount}`
+    );
     emitCallHandledElsewhere(socket, verifiedFrom, target, "accepted");
   });
 
@@ -1618,6 +1802,9 @@ io.on("connection", (socket) => {
     const calleeId = resolved.calleeId || "";
     const calleeUsername = resolved.calleeUsername || String(data.to || "");
 
+    const callerPeerId =
+      typeof data.callerPeerId === "string" ? data.callerPeerId.trim() : "";
+
     const invitePayload = {
       from: verifiedFrom,
       callerId,
@@ -1627,11 +1814,15 @@ io.on("connection", (socket) => {
       callMessageId: data.callMessageId || null,
       callId,
       ringDeadline,
+      ...(callerPeerId ? { callerPeerId } : {}),
     };
 
     for (const sid of targetSockets) {
       socket.to(sid).emit("incoming-video-call", invitePayload);
     }
+    console.log(
+      `[call] relay event=incoming-video-call callId=${callId} delivered=${targetSockets.length}`
+    );
 
     let pushedCount = 0;
     try {

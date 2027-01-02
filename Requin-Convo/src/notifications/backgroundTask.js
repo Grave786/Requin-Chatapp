@@ -1,9 +1,11 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
   MESSAGE_DATA_ENABLED,
   PUSH_ENABLED,
   getNotifications,
 } from "../config/features";
 import {
+  LAST_CALL_PUSH_KEY,
   cancelIncomingCallNotification,
   displayIncomingCallNotification,
   getNotifee,
@@ -109,6 +111,12 @@ export function registerBackgroundNotificationTask() {
           });
 
           if (msgType === "call") {
+            if (typeof __DEV__ !== "undefined" && __DEV__) {
+              console.log("[callui] task data received");
+            }
+            AsyncStorage.setItem(LAST_CALL_PUSH_KEY, String(Date.now())).catch(
+              () => {}
+            );
             await displayIncomingCallNotification(payload);
           } else if (msgType === "call-cancelled" || msgType === "call_cancel") {
             await cancelIncomingCallNotification(payload?.callerId || "", payload);

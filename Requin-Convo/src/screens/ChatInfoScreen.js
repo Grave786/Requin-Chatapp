@@ -34,6 +34,7 @@ import {
 } from "../api/groups";
 import { invalidateConversationsCache } from "../utils/cache";
 import { formatChatTime, toId } from "../utils/format";
+import { downloadToCache, openOrShare } from "../utils/fileOpen";
 import ScreenHeader from "../components/ScreenHeader";
 import Avatar from "../components/Avatar";
 import MemberPicker from "../components/MemberPicker";
@@ -214,6 +215,17 @@ export default function ChatInfoScreen({ route, navigation }) {
       if (!url) url = item?.url || "";
       if (!url) {
         throw new Error("File link is unavailable");
+      }
+      const dl = await downloadToCache(url, item?.fileName || "file");
+      if (dl.ok && dl.uri) {
+        const shared = await openOrShare(dl.uri, item?.mimeType);
+        if (typeof __DEV__ !== "undefined" && __DEV__) {
+          console.log(`[viewer] open kind=file ${shared.ok ? "ok" : "failed"}`);
+        }
+        if (shared.ok) return;
+      }
+      if (typeof __DEV__ !== "undefined" && __DEV__) {
+        console.log("[viewer] open kind=file failed");
       }
       await Linking.openURL(url);
     } catch (err) {

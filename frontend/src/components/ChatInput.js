@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, Suspense } from "react";
 import lazyWithRetry from "../utilis/lazyWithRetry";
 import { applyFormatShortcut, stripRichText } from "../utilis/richText";
+import { getPastedFiles, hasNonEmptyPlainText } from "../utilis/clipboardFiles";
 import { Paperclip, Smile, Mic, Send, FileText, Image, X, MessageSquarePlus } from "lucide-react";
 import { IconButton, Spinner } from "./ui";
 import { FeedbackModal } from "./FeedbackModal";
@@ -308,11 +309,22 @@ const hasVisibleMessageText = (val) =>
             }
           }}
           onPaste={(e) => {
-            const pastedFiles = Array.from(e.clipboardData?.files || []);
-            if (pastedFiles.length > 0) {
-              e.preventDefault();
-              onFilesSelected?.(pastedFiles);
+            const pastedFiles = getPastedFiles(e.clipboardData);
+            if (pastedFiles.length === 0) return;
+            if (hasNonEmptyPlainText(e.clipboardData)) return;
+            e.preventDefault();
+            const initialCaption = msg;
+            if (initialCaption) {
+              stopTypingNow();
+              setMsg("");
+              setGrpMsgs("");
+              if (e.currentTarget) {
+                e.currentTarget.style.height = "auto";
+              }
             }
+            onFilesSelected?.(
+              Object.assign(pastedFiles, { initialCaption })
+            );
           }}
           onBlur={stopTypingNow}
           style={{ maxHeight: "176px" }}

@@ -21,8 +21,11 @@ import { useTheme } from "../theme/theme";
 import { useAlert } from "../components/AppAlert";
 import { getFriendlyError } from "../api/client";
 import {
+  buildLastMessageFromMessage,
   clearMultipleConversations,
   fetchConversations,
+  mergeConversationLists,
+  pickNewestLastMessage,
 } from "../api/chats";
 import { canCreateChannel, canCreateGroup } from "../api/groups";
 import { prefetchConversationMessages } from "../api/messages";
@@ -63,11 +66,15 @@ function chatsSignature(list = []) {
   return list
     .map(
       (c) =>
-        `${String(c?.key || "")}:${String(c?.lastMessageAt || "")}:${Number(
-          c?.unreadCount || 0
-        )}:${String(c?.lastMessagePreview || "")}:${String(c?.title || "")}:${String(
-          c?.avatar || ""
-        )}`
+        `${String(c?.key || "")}:${String(c?.lastMessageId || "")}:${String(
+          c?.lastMessageAt || ""
+        )}:${Number(c?.unreadCount || 0)}:${String(
+          c?.lastMessagePreview || ""
+        )}:${c?.lastMessageFromSelf ? 1 : 0}:${c?.lastMessageDelivered ? 1 : 0}:${
+          c?.lastMessageRead ? 1 : 0
+        }:${String(c?.lastMessageSenderName || "")}:${
+          c?.lastMessageDeleted ? 1 : 0
+        }:${String(c?.title || "")}:${String(c?.avatar || "")}`
     )
     .join("|");
 }
@@ -125,6 +132,7 @@ export default function ChatsScreen({ navigation }) {
   const searchInputRef = useRef(null);
   const conversationsRef = useRef(conversations);
   conversationsRef.current = conversations;
+  const sessionLastMsgRef = useRef(new Map());
   const prefetchAbortRef = useRef(null);
   const lastLoadAtRef = useRef(0);
   const hadDisconnectRef = useRef(false);
@@ -143,9 +151,16 @@ export default function ChatsScreen({ navigation }) {
           : null;
 
       if (cached) {
-        setConversations((prev) =>
-          chatsSignature(prev) === chatsSignature(cached) ? prev : cached
-        );
+        setConversations((prev) => {
+          const merged = mergeConversationLists(
+            prev,
+            cached,
+            sessionLastMsgRef.current
+          );
+          return chatsSignature(prev) === chatsSignature(merged)
+            ? prev
+            : merged;
+        });
         setLoading(false);
       } else if (isRefresh) {
         setRefreshing(true);
@@ -162,11 +177,27 @@ export default function ChatsScreen({ navigation }) {
         lastLoadAtRef.current = Date.now();
         hadDisconnectRef.current = false;
         setOfflineNotice(false);
-        setConversations((prev) =>
-          chatsSignature(prev) === chatsSignature(list) ? prev : list
-        );
-        if (cacheKey) setCache(cacheKey, list, 60000);
-        setPersistent("conversations", list, { ttlMs: TTL_CONVERSATIONS_MS });
+        let finalMerged = list;
+        setConversations((prev) => {
+          const merged = mergeConversationLists(
+            prev,
+            list,
+            sessionLastMsgRef.current
+          );
+          finalMerged = merged;
+          for (const item of merged) {
+            if (item?.key && (item.lastMessagePreview || item.lastMessageAt)) {
+              sessionLastMsgRef.current.set(item.key, item);
+            }
+          }
+          return chatsSignature(prev) === chatsSignature(merged)
+            ? prev
+            : merged;
+        });
+        if (cacheKey) setCache(cacheKey, finalMerged, 60000);
+        setPersistent("conversations", finalMerged, {
+          ttlMs: TTL_CONVERSATIONS_MS,
+        });
       } catch (err) {
         if (
           (cached || conversationsRef.current.length > 0) &&
@@ -318,10 +349,7 @@ export default function ChatsScreen({ navigation }) {
   useEffect(() => {
     const sub = AppState.addEventListener("change", (nextState) => {
       if (nextState === "active" && user?._id) {
-        const recent = Date.now() - lastLoadAtRef.current < 10000;
-        if (hadDisconnectRef.current || !recent) {
-          loadChats({ isRefresh: false });
-        }
+        loadChats({ isRefresh: false });
       }
     });
     return () => sub?.remove?.();
@@ -350,12 +378,19 @@ export default function ChatsScreen({ navigation }) {
     if (!sock) return;
 
     const bumpConversation = ({
+      id = "",
       type,
       conversationId,
       senderName,
       preview,
+      messageType = "",
+      messageDetails = null,
       date,
       fromSelf = false,
+      deliveredAt = null,
+      readAt = null,
+      isDeletedForEveryone = false,
+      forceReplace = false,
     }) => {
       const cid = toId(conversationId);
       const sNameLower = String(senderName || "").trim().toLowerCase();
@@ -390,7 +425,12 @@ export default function ChatsScreen({ navigation }) {
           invalidate(user._id, currentTarget.conversationId);
         }
 
-        if (!fromSelf && !isOpenNow && !isConversationMuted(currentTarget.type, currentTarget.conversationId)) {
+        if (
+          !fromSelf &&
+          !forceReplace &&
+          !isOpenNow &&
+          !isConversationMuted(currentTarget.type, currentTarget.conversationId)
+        ) {
           publishInAppBanner({
             conversationId: currentTarget.conversationId,
             type: currentTarget.type,
@@ -413,16 +453,38 @@ export default function ChatsScreen({ navigation }) {
           toId(activeConvRef.current.conversationId) ===
             toId(target.conversationId);
 
-        const updated = {
-          ...target,
-          lastMessagePreview: preview || target.lastMessagePreview,
-          lastMessageFromSelf: fromSelf,
-          lastMessageAt: date || new Date().toISOString(),
-          unreadCount:
-            fromSelf || isCurrentlyOpen ? 0 : (target.unreadCount || 0) + 1,
+        const candidate = {
+          lastMessageId: toId(id),
+          lastMessagePreview: isDeletedForEveryone
+            ? "This message was deleted"
+            : preview || "",
+          lastMessageType: isDeletedForEveryone ? "text" : messageType || "",
+          lastMessageDetails: isDeletedForEveryone ? null : messageDetails || null,
+          lastMessageAt: date || (forceReplace ? null : new Date().toISOString()),
+          lastMessageFromSelf: Boolean(fromSelf),
+          lastMessageSenderName:
+            !fromSelf &&
+            senderName &&
+            String(senderName).trim() !== "Unknown member"
+              ? String(senderName).trim()
+              : "",
+          lastMessageDelivered: Boolean(deliveredAt || readAt),
+          lastMessageRead: Boolean(readAt),
+          lastMessageDeleted: Boolean(isDeletedForEveryone),
         };
+
+        const merged = pickNewestLastMessage(target, candidate, { forceReplace });
+        const updated = {
+          ...merged,
+          unreadCount:
+            fromSelf || isCurrentlyOpen || forceReplace
+              ? 0
+              : (target.unreadCount || 0) + 1,
+        };
+        sessionLastMsgRef.current.set(updated.key, updated);
         const next = [updated, ...prev.slice(0, idx), ...prev.slice(idx + 1)];
         if (cacheKey) setCache(cacheKey, next, 60000);
+        setPersistent("conversations", next, { ttlMs: TTL_CONVERSATIONS_MS });
         return next;
       });
     };
@@ -434,30 +496,47 @@ export default function ChatsScreen({ navigation }) {
           fromUsername: p.sender,
         });
       }
+      const msgType = p?.messageType || (p?.call?.kind ? "call" : "");
       return bumpConversation({
+        id: p?.id || p?._id,
         type: "dm",
         senderName: p?.sender,
-        preview: formatMessagePreview(p?.message, p?.messageDetails),
+        preview: formatMessagePreview(p?.message, p?.messageDetails, msgType),
+        messageType: msgType,
+        messageDetails: p?.messageDetails || null,
         date: p?.date,
       });
     };
 
-    const onGroupMsg = (p) =>
-      bumpConversation({
+    const onGroupMsg = (p) => {
+      const msgType = p?.messageType || (p?.call?.kind ? "call" : "");
+      return bumpConversation({
+        id: p?.id || p?._id,
         type: "group",
         conversationId: p?.chatId,
-        preview: formatMessagePreview(p?.message, p?.messageDetails),
+        senderName: p?.senderName,
+        preview: formatMessagePreview(p?.message, p?.messageDetails, msgType),
+        messageType: msgType,
+        messageDetails: p?.messageDetails || null,
         date: p?.date,
         fromSelf: user?._id && toId(p?.sender) === toId(user._id),
       });
+    };
 
-    const onChannelMsg = (p) =>
-      bumpConversation({
+    const onChannelMsg = (p) => {
+      const msgType = p?.messageType || (p?.call?.kind ? "call" : "");
+      return bumpConversation({
+        id: p?.id || p?._id,
         type: "channel",
         conversationId: p?.channelId,
-        preview: formatMessagePreview(p?.message, p?.messageDetails),
+        senderName: p?.senderName,
+        preview: formatMessagePreview(p?.message, p?.messageDetails, msgType),
+        messageType: msgType,
+        messageDetails: p?.messageDetails || null,
         date: p?.date,
+        fromSelf: user?._id && toId(p?.sender) === toId(user._id),
       });
+    };
 
     const onNotif = (notif) => {
       if (!notif || (user?._id && toId(notif.senderId) === toId(user._id)))
@@ -471,11 +550,120 @@ export default function ChatsScreen({ navigation }) {
           ? "channel"
           : "dm";
       bumpConversation({
+        id: notif.messageId || notif._id,
         type: nType,
         conversationId: notif.conversationId,
         senderName: notif.senderName,
         preview: notif.preview || "New message",
+        messageType: notif.type || "",
         date: notif.createdAt,
+      });
+    };
+
+    const onLocalLastMessage = ({
+      type: convType,
+      conversationId: convId,
+      message,
+      forceReplace = true,
+    } = {}) => {
+      const cid = toId(convId);
+      if (!convType || !cid) return;
+      if (!message) {
+        setConversations((prev) => {
+          const next = prev.map((item) => {
+            if (item.type !== convType || toId(item.conversationId) !== cid) {
+              return item;
+            }
+            const cleared = {
+              ...item,
+              lastMessageId: "",
+              lastMessagePreview: "",
+              lastMessageType: "",
+              lastMessageDetails: null,
+              lastMessageFromSelf: false,
+              lastMessageSenderName: "",
+              lastMessageDelivered: false,
+              lastMessageRead: false,
+              lastMessageDeleted: false,
+            };
+            sessionLastMsgRef.current.set(cleared.key, cleared);
+            return cleared;
+          });
+          if (cacheKey) setCache(cacheKey, next, 60000);
+          setPersistent("conversations", next, { ttlMs: TTL_CONVERSATIONS_MS });
+          return next;
+        });
+        return;
+      }
+
+      const candidate = buildLastMessageFromMessage(message, user?._id);
+      if (!candidate) return;
+      setConversations((prev) => {
+        const idx = prev.findIndex(
+          (it) => it.type === convType && toId(it.conversationId) === cid
+        );
+        if (idx === -1) return prev;
+        const target = prev[idx];
+        const merged = pickNewestLastMessage(target, candidate, { forceReplace });
+        const updated = { ...merged, unreadCount: 0 };
+        sessionLastMsgRef.current.set(updated.key, updated);
+        const next = [updated, ...prev.slice(0, idx), ...prev.slice(idx + 1)];
+        if (cacheKey) setCache(cacheKey, next, 60000);
+        setPersistent("conversations", next, { ttlMs: TTL_CONVERSATIONS_MS });
+        return next;
+      });
+    };
+
+    const onStatus = ({ ids, deliveredAt, readAt } = {}) => {
+      if (!Array.isArray(ids) || ids.length === 0) return;
+      const idSet = new Set(ids.map(String));
+      setConversations((prev) => {
+        let changed = false;
+        const next = prev.map((item) => {
+          if (!item?.lastMessageId || !idSet.has(String(item.lastMessageId))) {
+            return item;
+          }
+          changed = true;
+          const updated = {
+            ...item,
+            lastMessageDelivered: Boolean(
+              item.lastMessageDelivered || deliveredAt || readAt
+            ),
+            lastMessageRead: Boolean(item.lastMessageRead || readAt),
+          };
+          sessionLastMsgRef.current.set(updated.key, updated);
+          return updated;
+        });
+        if (!changed) return prev;
+        if (cacheKey) setCache(cacheKey, next, 60000);
+        return next;
+      });
+    };
+
+    const onCallUpdated = (doc) => {
+      const docId = toId(doc?._id || doc?.id);
+      if (!docId) return;
+      const callPreview = formatMessagePreview(
+        doc?.message?.text || doc?.message || "",
+        null,
+        "call"
+      );
+      setConversations((prev) => {
+        let changed = false;
+        const next = prev.map((item) => {
+          if (String(item?.lastMessageId || "") !== docId) return item;
+          changed = true;
+          const updated = {
+            ...item,
+            lastMessagePreview: callPreview || item.lastMessagePreview,
+            lastMessageType: "call",
+          };
+          sessionLastMsgRef.current.set(updated.key, updated);
+          return updated;
+        });
+        if (!changed) return prev;
+        if (cacheKey) setCache(cacheKey, next, 60000);
+        return next;
       });
     };
 
@@ -485,12 +673,28 @@ export default function ChatsScreen({ navigation }) {
         invalidate(user._id, cid);
       }
       setConversations((prev) => {
-        const next = prev.map((item) =>
-          item.type === conversationType && toId(item.conversationId) === cid
-            ? { ...item, lastMessagePreview: "", unreadCount: 0 }
-            : item
-        );
+        const next = prev.map((item) => {
+          if (item.type !== conversationType || toId(item.conversationId) !== cid) {
+            return item;
+          }
+          const cleared = {
+            ...item,
+            lastMessageId: "",
+            lastMessagePreview: "",
+            lastMessageType: "",
+            lastMessageDetails: null,
+            lastMessageFromSelf: false,
+            lastMessageSenderName: "",
+            lastMessageDelivered: false,
+            lastMessageRead: false,
+            lastMessageDeleted: false,
+            unreadCount: 0,
+          };
+          sessionLastMsgRef.current.set(cleared.key, cleared);
+          return cleared;
+        });
         if (cacheKey) setCache(cacheKey, next, 60000);
+        setPersistent("conversations", next, { ttlMs: TTL_CONVERSATIONS_MS });
         return next;
       });
     };
@@ -498,6 +702,28 @@ export default function ChatsScreen({ navigation }) {
     const onCacheMessageDeleted = ({ messageId, scope }) => {
       const targetId = toId(messageId);
       if (!targetId) return;
+      if (scope !== "me") {
+        setConversations((prev) => {
+          let changed = false;
+          const next = prev.map((item) => {
+            if (String(item?.lastMessageId || "") !== targetId) return item;
+            changed = true;
+            const updated = {
+              ...item,
+              lastMessagePreview: "This message was deleted",
+              lastMessageType: "text",
+              lastMessageDetails: null,
+              lastMessageDeleted: true,
+            };
+            sessionLastMsgRef.current.set(updated.key, updated);
+            return updated;
+          });
+          if (!changed) return prev;
+          if (cacheKey) setCache(cacheKey, next, 60000);
+          setPersistent("conversations", next, { ttlMs: TTL_CONVERSATIONS_MS });
+          return next;
+        });
+      }
       for (const conv of conversationsRef.current || []) {
         const cid = toId(conv?.conversationId);
         if (!cid) continue;
@@ -523,6 +749,30 @@ export default function ChatsScreen({ navigation }) {
     const onCacheMessagesDeleted = ({ messageIds, scope }) => {
       if (!Array.isArray(messageIds) || messageIds.length === 0) return;
       const idSet = new Set(messageIds.map(String));
+      if (scope !== "me") {
+        setConversations((prev) => {
+          let changed = false;
+          const next = prev.map((item) => {
+            if (!item?.lastMessageId || !idSet.has(String(item.lastMessageId))) {
+              return item;
+            }
+            changed = true;
+            const updated = {
+              ...item,
+              lastMessagePreview: "This message was deleted",
+              lastMessageType: "text",
+              lastMessageDetails: null,
+              lastMessageDeleted: true,
+            };
+            sessionLastMsgRef.current.set(updated.key, updated);
+            return updated;
+          });
+          if (!changed) return prev;
+          if (cacheKey) setCache(cacheKey, next, 60000);
+          setPersistent("conversations", next, { ttlMs: TTL_CONVERSATIONS_MS });
+          return next;
+        });
+      }
       for (const conv of conversationsRef.current || []) {
         const cid = toId(conv?.conversationId);
         if (!cid) continue;
@@ -646,6 +896,8 @@ export default function ChatsScreen({ navigation }) {
     sock.on("channel-approved", onConversationsChanged);
     sock.on("notification:new", onNotif);
     sock.on("chat-cleared", onChatCleared);
+    sock.on("messages:status", onStatus);
+    sock.on("messages:call-updated", onCallUpdated);
     sock.on("message-deleted", onCacheMessageDeleted);
     sock.on("messages-deleted", onCacheMessagesDeleted);
     sock.on("message-reaction-updated", onCacheReactionUpdated);
@@ -658,6 +910,10 @@ export default function ChatsScreen({ navigation }) {
       "rq-conversations-changed",
       onConversationsChanged
     );
+    const localLastMsgSub = DeviceEventEmitter.addListener(
+      "rq-chat-last-message",
+      onLocalLastMessage
+    );
 
     return () => {
       for (const timer of typingTimersRef.current.values()) {
@@ -666,6 +922,7 @@ export default function ChatsScreen({ navigation }) {
       typingTimersRef.current.clear();
       localClearSub?.remove?.();
       localConvSub?.remove?.();
+      localLastMsgSub?.remove?.();
       unbindPrefs?.();
       sock.off("connect", onSocketConnect);
       sock.off("disconnect", onSocketDisconnect);
@@ -678,6 +935,10 @@ export default function ChatsScreen({ navigation }) {
       sock.off("channel-msg-receive", onChannelMsg);
       sock.off("channel-file-receive", onChannelMsg);
       sock.off("channel-approved", onConversationsChanged);
+      sock.off("notification:new", onNotif);
+      sock.off("chat-cleared", onChatCleared);
+      sock.off("messages:status", onStatus);
+      sock.off("messages:call-updated", onCallUpdated);
       sock.off("notification:new", onNotif);
       sock.off("chat-cleared", onChatCleared);
       sock.off("message-deleted", onCacheMessageDeleted);

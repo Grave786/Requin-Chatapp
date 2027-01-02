@@ -1,9 +1,21 @@
-import React, { useEffect, useRef, useState } from "react";
-import { Animated, Pressable, StyleSheet, TextInput, View } from "react-native";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Animated,
+  AppState,
+  Keyboard,
+  Pressable,
+  StyleSheet,
+  TextInput,
+  View,
+} from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../theme/theme";
 import { ComposerReplyBar } from "./ReplyPreview";
+import PasteImageChip from "./PasteImageChip";
 import VoiceRecorder from "./VoiceRecorder";
+import { getClipboardImage } from "../utils/clipboardImage";
+
+const CLIPBOARD_CHECK_THROTTLE_MS = 1500;
 
 function cleanMessageText(val) {
   return String(val || "").replace(
@@ -26,6 +38,7 @@ export default function Composer({
   onTypingStop,
   onPressAttach,
   onPressCamera,
+  onPasteImage,
   replyingTo = null,
   onCancelReply,
   disabled = false,
@@ -34,12 +47,17 @@ export default function Composer({
   const { theme } = useTheme();
   const [text, setText] = useState("");
   const [recording, setRecording] = useState(false);
+  const [clipboardItem, setClipboardItem] = useState(null);
   const inputRef = useRef(null);
   const typingActiveRef = useRef(false);
   const lastTypingEmitRef = useRef(0);
   const stopTimerRef = useRef(null);
   const scaleAnim = useRef(new Animated.Value(1)).current;
   const prevEnabledRef = useRef(false);
+  const lastClipboardCheckRef = useRef(0);
+  const checkingClipboardRef = useRef(false);
+  const dismissedFingerprintRef = useRef("");
+  const sentFingerprintRef = useRef("");
 
   useEffect(() => {
     if (replyingTo) {
@@ -86,6 +104,70 @@ export default function Composer({
     };
   }, []);
 
+  const checkClipboard = useCallback(async () => {
+    if (disabled || !onPasteImage) return;
+    if (AppState.currentState !== "active") return;
+    const now = Date.now();
+    if (now - lastClipboardCheckRef.current < CLIPBOARD_CHECK_THROTTLE_MS) {
+      return;
+    }
+    if (checkingClipboardRef.current) return;
+    lastClipboardCheckRef.current = now;
+    checkingClipboardRef.current = true;
+    try {
+      const item = await getClipboardImage();
+      if (!item || !item.fingerprint) {
+        setClipboardItem(null);
+        return;
+      }
+      if (
+        item.fingerprint === dismissedFingerprintRef.current ||
+        item.fingerprint === sentFingerprintRef.current
+      ) {
+        setClipboardItem(null);
+        return;
+      }
+      setClipboardItem(item);
+    } finally {
+      checkingClipboardRef.current = false;
+    }
+  }, [disabled, onPasteImage]);
+
+  useEffect(() => {
+    const appSub = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "active") {
+        checkClipboard();
+      }
+    });
+    const kbSub = Keyboard.addListener("keyboardDidShow", () => {
+      checkClipboard();
+    });
+    return () => {
+      appSub?.remove?.();
+      kbSub?.remove?.();
+    };
+  }, [checkClipboard]);
+
+  const handlePressPasteChip = useCallback(
+    (item) => {
+      if (!item) return;
+      sentFingerprintRef.current = item.fingerprint || "";
+      setClipboardItem(null);
+      const caption = cleanMessageText(text);
+      if (hasVisibleText(caption)) {
+        stopTypingNow();
+        setText("");
+      }
+      onPasteImage?.(item, caption);
+    },
+    [text, onPasteImage]
+  );
+
+  const handleDismissPasteChip = useCallback((fingerprint) => {
+    dismissedFingerprintRef.current = fingerprint || "";
+    setClipboardItem(null);
+  }, []);
+
   const handleChangeText = (val) => {
     setText(val);
     if (hasVisibleText(val)) {
@@ -113,6 +195,13 @@ export default function Composer({
   return (
     <View style={{ backgroundColor: theme.chatBg }}>
       <ComposerReplyBar replyingTo={replyingTo} onCancel={onCancelReply} />
+      {!recording ? (
+        <PasteImageChip
+          item={clipboardItem}
+          onPress={handlePressPasteChip}
+          onDismiss={handleDismissPasteChip}
+        />
+      ) : null}
       {recording ? (
         <VoiceRecorder
           onCancel={() => setRecording(false)}
@@ -139,6 +228,7 @@ export default function Composer({
               ref={inputRef}
               value={text}
               onChangeText={handleChangeText}
+              onFocus={checkClipboard}
               onBlur={stopTypingNow}
               placeholder={placeholder}
               placeholderTextColor={theme.textSecondary}

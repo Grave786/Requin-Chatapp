@@ -27,19 +27,25 @@ function getMsgId(m) {
 
 function normalizeNewestFirst(messages) {
   if (!Array.isArray(messages)) return [];
-  const seen = new Set();
-  const out = [];
+  const byId = new Map();
+  const noId = [];
   for (const m of messages) {
     if (!m) continue;
     const id = getMsgId(m);
     if (id) {
-      if (seen.has(id)) continue;
-      seen.add(id);
+      const prev = byId.get(id);
+      byId.set(id, prev ? { ...prev, ...m } : m);
+    } else {
+      noId.push(m);
     }
-    out.push(m);
-    if (out.length >= MAX_CACHED_MESSAGES) break;
   }
-  return out;
+  return [...Array.from(byId.values()), ...noId]
+    .sort((a, b) => {
+      const ta = new Date(a?.date || a?.createdAt || 0).getTime() || 0;
+      const tb = new Date(b?.date || b?.createdAt || 0).getTime() || 0;
+      return tb - ta;
+    })
+    .slice(0, MAX_CACHED_MESSAGES);
 }
 
 function persistMessageEntry(conversationId, entry) {
@@ -52,6 +58,14 @@ function persistMessageEntry(conversationId, entry) {
   for (let i = MAX_PERSISTED_CONVERSATIONS; i < allMsgEntries.length; i += 1) {
     removePersistent(allMsgEntries[i].name);
   }
+}
+
+export function getNewestCachedMessage(userId, conversationId) {
+  const entry = getCached(userId, conversationId);
+  if (!entry || !Array.isArray(entry.messages) || entry.messages.length === 0) {
+    return null;
+  }
+  return entry.messages[0] || null;
 }
 
 export function getCached(userId, conversationId) {

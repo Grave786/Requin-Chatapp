@@ -1,12 +1,16 @@
-import { AppState, DeviceEventEmitter, NativeModules, Platform } from "react-native";
+import { AppState, DeviceEventEmitter, Linking, NativeModules, Platform } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import Constants from "expo-constants";
 import { io } from "socket.io-client";
 import { API_URL } from "../config/env";
 import { PUSH_ENABLED } from "../config/features";
 import { getStoredUserProfile, getToken } from "../storage/secureStore";
 import { appendDiagLog } from "../notifications/diagnosticsLog";
+import { isCallTerminated, markCallTerminated } from "./constants";
 
 export const INCOMING_CALL_CHANNEL_ID = "incoming_calls_v4";
+export const LAST_CALL_PUSH_KEY = "@requin:lastCallPushAt";
+export const LAST_CALL_NOTIF_KEY = "@requin:lastCallNotifAt";
 const PENDING_CALL_ACTION_KEY = "@requin:pendingCallAction";
 const PENDING_ACTION_TTL_MS = 60000;
 
@@ -142,6 +146,7 @@ export async function displayIncomingCallNotification(payload = {}) {
         channelId: INCOMING_CALL_CHANNEL_ID,
         category: AndroidCategory.CALL,
         importance: AndroidImportance.HIGH,
+        smallIcon: "ic_launcher",
         sound: "ringtone",
         loopSound: true,
         ongoing: true,
@@ -162,8 +167,9 @@ export async function displayIncomingCallNotification(payload = {}) {
         ],
       },
     });
+    AsyncStorage.setItem(LAST_CALL_NOTIF_KEY, String(Date.now())).catch(() => {});
     logCallPush("call shown");
-    logCallUi("shown");
+    logCallUi("notification shown");
     appendDiagLog({
       source: "callNotif",
       event: "displayed",
@@ -205,9 +211,18 @@ export async function cancelIncomingCallNotification(callerId = "", payload = nu
         }
       }
     }
+    const callId = String(payload?.callId || payload?.callMessageId || "").trim();
+    const alreadyTerminated = Boolean(callId && isCallTerminated(callId));
+    if (callId) {
+      markCallTerminated(callId);
+    }
+    const tsNum = Number(payload?.ts || 0);
+    const isStaleCancel = tsNum > 0 && Date.now() - tsNum > 120000;
     const reason = String(payload?.reason || "").trim().toLowerCase();
     const shouldShowMissed =
       Boolean(payload) &&
+      !alreadyTerminated &&
+      !isStaleCancel &&
       reason !== "handled-elsewhere" &&
       reason !== "accepted" &&
       reason !== "declined" &&
@@ -451,12 +466,40 @@ export function registerForegroundNotifeeHandler() {
 
 export async function getFullScreenIntentStatus() {
   const mod = getNotifee();
-  if (!mod) return null;
+  if (!mod) {
+    logCallUi("fullscreen allowed=unknown");
+    return null;
+  }
   try {
     const settings = await mod.default.getNotificationSettings();
-    return settings?.android?.fullScreenIntent ?? null;
+    const val = settings?.android?.fullScreenIntent ?? null;
+    logCallUi(
+      `fullscreen allowed=${val === 1 ? "true" : val === 0 ? "false" : "unknown"}`
+    );
+    return val;
   } catch {
+    logCallUi("fullscreen allowed=unknown");
     return null;
+  }
+}
+
+export async function openFullScreenIntentSettings() {
+  if (Platform.OS !== "android") return false;
+  const pkg =
+    Constants.expoConfig?.android?.package || "com.gaurav_kt_09.requinchat";
+  try {
+    await Linking.sendIntent(
+      "android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT",
+      [{ key: "android.provider.extra.APP_PACKAGE", value: pkg }]
+    );
+    return true;
+  } catch {
+    try {
+      await Linking.openSettings();
+      return true;
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -468,7 +511,7 @@ export async function getIncomingCallChannelStatus() {
     const ch = await mod.default.getChannel(INCOMING_CALL_CHANNEL_ID);
     const blocked = Boolean(ch?.blocked);
     const importance = Number(ch?.importance ?? 4);
-    logCallUi(`channel blocked=${blocked} importance=${importance}`);
+    logCallUi(`channel importance=${importance} blocked=${blocked}`);
     return { blocked, importance };
   } catch {
     return null;
@@ -500,7 +543,7 @@ export async function getActiveCallNotification() {
   }
 }
 
-export async function triggerTestIncomingCallNotification() {
+export async function triggerTestIncomingCallNotification(delayMs = 8000) {
   const mod = getNotifee();
   if (!mod) return false;
   await ensureIncomingCallChannel();
@@ -518,6 +561,6 @@ export async function triggerTestIncomingCallNotification() {
     setTimeout(() => {
       cancelIncomingCallNotification("test-caller").catch(() => {});
     }, 40000);
-  }, 8000);
+  }, Math.max(0, Number(delayMs) || 0));
   return true;
 }

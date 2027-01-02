@@ -67,6 +67,7 @@ function getDocumentMeta(file) {
 export default function AttachmentPreview({
   visible = false,
   files = [],
+  initialCaption = "",
   onClose,
   onSend,
   onAddMore,
@@ -92,12 +93,13 @@ export default function AttachmentPreview({
     }
     const initial = Array.isArray(files) ? files.slice(0, MAX_PREVIEW_ITEMS) : [];
     setItems(initial);
+    setCaption(String(initialCaption || ""));
     setActiveIdx(0);
     setBannerDismissed(false);
     fetchUploadConfig().then((limit) => {
       if (limit) setMaxBytes(limit);
     });
-  }, [visible, files]);
+  }, [visible, files, initialCaption]);
 
   const validated = useMemo(
     () =>

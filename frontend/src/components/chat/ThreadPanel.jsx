@@ -14,6 +14,7 @@ import { threadsRoute, deleteMessageRoute } from "../../utilis/APIRoutes";
 import { uploadFileDirectToSpaces } from "../../utilis/uploadToSpaces";
 import { DownloadProgressButton, openInlineFile } from "../../utilis/downloadFile";
 import { applyFormatShortcut, renderRichText } from "../../utilis/richText";
+import { getPastedFiles, hasNonEmptyPlainText } from "../../utilis/clipboardFiles";
 import ReadableBytes from "../../utilis/ReadableBytes";
 import { Avatar, IconButton, Spinner, AudioPlayer, EmptyState } from "../ui";
 import { isResolvableProfile, openUserProfile } from "../../api/chatUsers";
@@ -796,11 +797,20 @@ export default function ThreadPanel({
               }
             }}
             onPaste={(e) => {
-              const pasted = Array.from(e.clipboardData?.files || []);
-              if (pasted.length > 0) {
-                e.preventDefault();
-                setPendingUploadFiles(pasted);
+              const pastedFiles = getPastedFiles(e.clipboardData);
+              if (pastedFiles.length === 0) return;
+              if (hasNonEmptyPlainText(e.clipboardData)) return;
+              e.preventDefault();
+              const initialCaption = replyText;
+              if (initialCaption) {
+                setReplyText("");
+                if (e.currentTarget) {
+                  e.currentTarget.style.height = "auto";
+                }
               }
+              setPendingUploadFiles(
+                Object.assign(pastedFiles, { initialCaption })
+              );
             }}
             placeholder="Reply in thread..."
             disabled={sending}

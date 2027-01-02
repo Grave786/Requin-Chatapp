@@ -1,21 +1,35 @@
 import React, { memo, useState } from "react";
 import {
   ActivityIndicator,
+  Dimensions,
   Image,
   Pressable,
   StyleSheet,
   Text,
   View,
 } from "react-native";
-import * as FileSystem from "expo-file-system";
-import * as Sharing from "expo-sharing";
 import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../theme/theme";
 import { useAlert } from "./AppAlert";
+import ScreenErrorBoundary from "./ScreenErrorBoundary";
 import { getFriendlyError } from "../api/client";
 import { getSignedFileUrl } from "../api/messages";
-import { sanitizeFileName } from "../api/upload";
+import { downloadToCache, openOrShare } from "../utils/fileOpen";
 import { toId } from "../utils/format";
+
+const SCREEN_WIDTH = Dimensions.get("window").width;
+const MEDIA_WIDTH = Math.min(260, Math.round(SCREEN_WIDTH * 0.72));
+const MIN_MEDIA_HEIGHT = Math.round(MEDIA_WIDTH * 0.75);
+const MAX_MEDIA_HEIGHT = Math.round(MEDIA_WIDTH * 1.35);
+
+function clampMediaHeight(aspectRatio) {
+  const ratio = Number(aspectRatio);
+  if (!Number.isFinite(ratio) || ratio <= 0) {
+    return Math.round(MEDIA_WIDTH * 0.75);
+  }
+  const rawH = Math.round(MEDIA_WIDTH / ratio);
+  return Math.max(MIN_MEDIA_HEIGHT, Math.min(MAX_MEDIA_HEIGHT, rawH));
+}
 
 function formatBytes(bytes) {
   const n = Number(bytes);
@@ -69,6 +83,12 @@ function FileMessage({
   const [imgLoading, setImgLoading] = useState(false);
   const [imgError, setImgError] = useState(false);
   const [imgRetryTick, setImgRetryTick] = useState(0);
+  const initialWidth = Number(message?.messageDetails?.width || 0);
+  const initialHeight = Number(message?.messageDetails?.height || 0);
+  const [aspectRatio, setAspectRatio] = useState(
+    initialWidth > 0 && initialHeight > 0 ? initialWidth / initialHeight : 4 / 3
+  );
+  const mediaHeight = clampMediaHeight(aspectRatio);
 
   const uri = String(message?.localUri || message?.message || "").trim();
   const thumbUri = String(
@@ -119,18 +139,26 @@ function FileMessage({
       const targetUrl = signedUrl || uri;
       if (!targetUrl) throw new Error("Download link unavailable");
 
-      const safeName = sanitizeFileName(fileName);
-      const localPath = `${FileSystem.cacheDirectory}${Date.now()}-${safeName}`;
-      const result = await FileSystem.downloadAsync(targetUrl, localPath);
+      const dl = await downloadToCache(targetUrl, fileName);
+      if (!dl.ok || !dl.uri) {
+        if (typeof __DEV__ !== "undefined" && __DEV__) {
+          console.log("[viewer] open kind=file failed");
+        }
+        throw new Error(dl.error || "Could not open this file");
+      }
 
-      const canShare = await Sharing.isAvailableAsync();
-      if (canShare) {
-        await Sharing.shareAsync(result.uri);
-      } else {
+      const shared = await openOrShare(
+        dl.uri,
+        message?.messageDetails?.mimeType || message?.messageDetails?.files?.type
+      );
+      if (typeof __DEV__ !== "undefined" && __DEV__) {
+        console.log(`[viewer] open kind=file ${shared.ok ? "ok" : "failed"}`);
+      }
+      if (!shared.ok) {
         showAlert({
           type: "info",
           title: "Downloaded",
-          message: `${safeName} saved to app cache.`,
+          message: shared.error || "Saved to app cache.",
         });
       }
     } catch (err) {
@@ -209,14 +237,28 @@ function FileMessage({
           <Image
             key={`${displayUri}:${imgRetryTick}`}
             source={{ uri: displayUri, cache: "force-cache" }}
-            style={[styles.imageThumb, { backgroundColor: theme.surfaceAlt }]}
+            style={[
+              styles.imageThumb,
+              {
+                width: MEDIA_WIDTH,
+                height: mediaHeight,
+                backgroundColor: theme.surfaceAlt,
+              },
+            ]}
             resizeMode="cover"
             fadeDuration={150}
             onLoadStart={() => {
               setImgError(false);
               setImgLoading(true);
             }}
-            onLoad={() => setImgLoading(false)}
+            onLoad={(e) => {
+              setImgLoading(false);
+              const w = Number(e?.nativeEvent?.source?.width || 0);
+              const h = Number(e?.nativeEvent?.source?.height || 0);
+              if (w > 0 && h > 0) {
+                setAspectRatio(w / h);
+              }
+            }}
             onError={() => {
               setImgLoading(false);
               setImgError(true);
@@ -227,7 +269,11 @@ function FileMessage({
             style={[
               styles.imageThumb,
               styles.imageFallback,
-              { backgroundColor: theme.surfaceAlt },
+              {
+                width: MEDIA_WIDTH,
+                height: mediaHeight,
+                backgroundColor: theme.surfaceAlt,
+              },
             ]}
           >
             <Ionicons
@@ -258,7 +304,12 @@ function FileMessage({
         delayLongPress={300}
         style={[
           styles.videoBox,
-          { backgroundColor: theme.surfaceAlt, borderColor: theme.border },
+          {
+            width: MEDIA_WIDTH,
+            height: mediaHeight,
+            backgroundColor: theme.surfaceAlt,
+            borderColor: theme.border,
+          },
         ]}
       >
         <View style={styles.playCircle}>
@@ -342,15 +393,14 @@ function FileMessage({
 const styles = StyleSheet.create({
   mediaWrap: {
     position: "relative",
-    maxWidth: 240,
-    borderRadius: 12,
+    width: MEDIA_WIDTH,
+    borderRadius: 14,
     overflow: "hidden",
-    marginBottom: 4,
   },
   imageThumb: {
-    width: 220,
-    height: 180,
-    borderRadius: 12,
+    width: MEDIA_WIDTH,
+    height: MIN_MEDIA_HEIGHT,
+    borderRadius: 14,
   },
   imageFallback: {
     alignItems: "center",
@@ -369,14 +419,13 @@ const styles = StyleSheet.create({
   },
   videoBox: {
     position: "relative",
-    width: 220,
-    height: 150,
-    borderRadius: 12,
+    width: MEDIA_WIDTH,
+    height: MIN_MEDIA_HEIGHT,
+    borderRadius: 14,
     borderWidth: StyleSheet.hairlineWidth,
     alignItems: "center",
     justifyContent: "center",
     overflow: "hidden",
-    marginBottom: 4,
   },
   playCircle: {
     width: 48,
@@ -469,4 +518,12 @@ const styles = StyleSheet.create({
   },
 });
 
-export default memo(FileMessage);
+function SafeFileMessage(props) {
+  return (
+    <ScreenErrorBoundary title="Could not open this file">
+      <FileMessage {...props} />
+    </ScreenErrorBoundary>
+  );
+}
+
+export default memo(SafeFileMessage);

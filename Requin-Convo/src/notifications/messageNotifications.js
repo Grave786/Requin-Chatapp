@@ -292,7 +292,12 @@ export async function showMessageNotification(data = {}) {
   const messageId = String(data?.messageId || "").trim();
   const conversationType = String(data?.conversationType || "dm").trim();
   const messageType = String(data?.messageType || "").trim().toLowerCase();
-  if (messageType === "voice_call" || messageType === "video_call") {
+  if (
+    messageType === "voice_call" ||
+    messageType === "video_call" ||
+    messageType === "call" ||
+    messageType === "missed_call"
+  ) {
     return false;
   }
   const senderName = String(data?.senderName || data?.conversationName || "Someone").trim();
@@ -620,7 +625,12 @@ export async function handleMessageNotificationEvent({ type, detail }) {
         });
         logMsgNotif("read ok");
 
-        const existing = await loadStoredLines(conversationId);
+        const existing = (await loadStoredLines(conversationId)).filter(
+          (l) =>
+            !/^(missed (voice|video )?call|voice call|video call|call)$/i.test(
+              String(l?.text || "").trim()
+            )
+        );
         const nextLines = [
           ...existing,
           {

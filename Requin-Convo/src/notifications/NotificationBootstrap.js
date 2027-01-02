@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ActivityIndicator, AppState, DeviceEventEmitter, Modal, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, AppState, DeviceEventEmitter, Modal, Platform, StyleSheet, Text, View } from "react-native";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useAuth } from "../auth/AuthContext";
 import { useTheme } from "../theme/theme";
 import { useAlert } from "../components/AppAlert";
@@ -18,11 +19,15 @@ import { appendDiagLog } from "./diagnosticsLog";
 import {
   cancelIncomingCallNotification,
   getActiveCallNotification,
+  getFullScreenIntentStatus,
   getIncomingCallChannelStatus,
   getNotifee,
+  openFullScreenIntentSettings,
   openIncomingCallChannelSettings,
   registerForegroundNotifeeHandler,
 } from "../calls/callNotifications";
+
+const FSI_PROMPT_KEY = "@requin:fsiPromptShown";
 import { consumePendingMessageNav } from "./messageNotifications";
 import {
   dismissConversationNotifications,
@@ -85,8 +90,6 @@ export default function NotificationBootstrap({ navigationRef }) {
         return;
       }
 
-      if (!navigationRef?.isReady?.()) return;
-
       if (type === "call") {
         if (String(data.isTest || "") === "1") {
           DeviceEventEmitter.emit("rq-callui-press", {
@@ -95,18 +98,11 @@ export default function NotificationBootstrap({ navigationRef }) {
           });
           return;
         }
-        if (callState?.state && callState.state !== "idle") {
-          appendDiagLog({
-            source: "notifBootstrap",
-            event: "call-action-skipped",
-            type: "call",
-            testId: callId,
-            ok: true,
-            detail: `state=${callState.state}`,
-          });
-          return;
-        }
-        const ringDeadline = Number(data.ringDeadline || 0);
+        const tsNum = Number(data.ts || 0);
+        const ttlNum = Number(data.ttlMs || 40000);
+        const ringDeadline = Number(
+          data.ringDeadline || (tsNum > 0 ? tsNum + ttlNum : 0)
+        );
         if (
           isCallTerminated(callId) ||
           (ringDeadline > 0 && Date.now() >= ringDeadline)
@@ -125,35 +121,20 @@ export default function NotificationBootstrap({ navigationRef }) {
         }
         appendDiagLog({
           source: "notifBootstrap",
-          event: "call-action-wait",
+          event: "call-action-push-ui",
           type: "call",
           testId: callId,
           ok: true,
         });
-        const remainingWait =
-          ringDeadline > 0
-            ? Math.min(8000, Math.max(1500, ringDeadline - Date.now()))
-            : 8000;
-        setConnectingCall(true);
-        if (callWaitTimerRef.current) clearTimeout(callWaitTimerRef.current);
-        callWaitTimerRef.current = setTimeout(() => {
-          callWaitTimerRef.current = null;
-          setConnectingCall(false);
-          showAlert({
-            type: "info",
-            title: "Call unavailable",
-            message: "The call has ended or was missed",
-          });
-        }, remainingWait);
-
-        try {
-          await waitForSocketConnected(5000);
-          reRegisterSocketUser();
-        } catch {
-          // wait timer will handle missed state
-        }
+        setConnectingCall(false);
+        DeviceEventEmitter.emit("rq-call-from-push", data);
+        waitForSocketConnected(5000)
+          .then(() => reRegisterSocketUser())
+          .catch(() => {});
         return;
       }
+
+      if (!navigationRef?.isReady?.()) return;
 
       if (type === "message") {
         const cid = toId(data.conversationId);
@@ -372,6 +353,34 @@ export default function NotificationBootstrap({ navigationRef }) {
           }
         })
         .catch(() => {});
+
+      if (Platform.OS === "android") {
+        getFullScreenIntentStatus()
+          .then(async (fsiStatus) => {
+            if (fsiStatus !== 0) return;
+            const already = await AsyncStorage.getItem(FSI_PROMPT_KEY).catch(
+              () => null
+            );
+            if (already) return;
+            await AsyncStorage.setItem(FSI_PROMPT_KEY, "1").catch(() => {});
+            showAlert({
+              type: "warning",
+              title: "Allow full-screen calls",
+              message:
+                "Without full-screen permission, incoming calls appear only as a banner when your phone is locked.",
+              buttons: [
+                { text: "Later", style: "cancel" },
+                {
+                  text: "Open settings",
+                  onPress: () => {
+                    openFullScreenIntentSettings().catch(() => {});
+                  },
+                },
+              ],
+            });
+          })
+          .catch(() => {});
+      }
     }
 
     if (promptedUserRef.current === uid) return;

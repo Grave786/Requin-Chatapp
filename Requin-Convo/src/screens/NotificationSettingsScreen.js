@@ -10,6 +10,7 @@ import {
   Text,
   View,
 } from "react-native";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import Constants from "expo-constants";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
@@ -38,8 +39,13 @@ import {
   setupNotificationChannels,
 } from "../notifications/pushClient";
 import {
+  LAST_CALL_NOTIF_KEY,
+  LAST_CALL_PUSH_KEY,
   getFullScreenIntentStatus,
+  getIncomingCallChannelStatus,
   getNotifee,
+  openFullScreenIntentSettings,
+  openIncomingCallChannelSettings,
   triggerTestIncomingCallNotification,
 } from "../calls/callNotifications";
 import { getBackgroundCapabilities } from "../notifications/backgroundTask";
@@ -75,6 +81,9 @@ export default function NotificationSettingsScreen({ navigation }) {
   const [fixing, setFixing] = useState(false);
   const [testing, setTesting] = useState(false);
   const [fullScreenStatus, setFullScreenStatus] = useState(null);
+  const [callChannelStatus, setCallChannelStatus] = useState(null);
+  const [lastCallPushAt, setLastCallPushAt] = useState(0);
+  const [lastCallNotifAt, setLastCallNotifAt] = useState(0);
   const [teamSummary, setTeamSummary] = useState(null);
   const [teamTestUid, setTeamTestUid] = useState("");
   const autoFixAttemptedRef = React.useRef(false);
@@ -90,6 +99,9 @@ export default function NotificationSettingsScreen({ navigation }) {
         serverPrefs,
         serverStatus,
         fsiStatus,
+        chStatus,
+        pushTsRaw,
+        notifTsRaw,
         regTs,
         summaryRes,
       ] = await Promise.all([
@@ -100,12 +112,18 @@ export default function NotificationSettingsScreen({ navigation }) {
         PUSH_ENABLED ? getDevicePrefsApi(did).catch(() => null) : Promise.resolve(null),
         isAdmin ? getDeviceStatusApi(did).catch(() => null) : Promise.resolve(null),
         getFullScreenIntentStatus().catch(() => null),
+        getIncomingCallChannelStatus().catch(() => null),
+        AsyncStorage.getItem(LAST_CALL_PUSH_KEY).catch(() => null),
+        AsyncStorage.getItem(LAST_CALL_NOTIF_KEY).catch(() => null),
         user?._id ? getLastRegistrationAt(user._id) : Promise.resolve(0),
         isSuperAdmin ? getAdminPushSummaryApi({ limit: 50 }).catch(() => null) : Promise.resolve(null),
       ]);
       setPerm(pStatus);
       if (serverPrefs) setPrefs(serverPrefs);
       setLastRegAt(Number(regTs || 0));
+      setLastCallPushAt(Number(pushTsRaw || 0));
+      setLastCallNotifAt(Number(notifTsRaw || 0));
+      setCallChannelStatus(chStatus);
       setTeamSummary(summaryRes);
       setDiag({
         runtimeSupported: isPushNotificationsAvailable(),
@@ -243,16 +261,7 @@ export default function NotificationSettingsScreen({ navigation }) {
   };
 
   const handleOpenFullScreenSettings = async () => {
-    const pkg =
-      Constants?.expoConfig?.android?.package || "com.gaurav_kt_09.requinchat";
-    try {
-      await Linking.sendIntent(
-        "android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT",
-        [{ key: "android.provider.extra.APP_PACKAGE", value: pkg }]
-      );
-    } catch {
-      await Linking.openSettings();
-    }
+    await openFullScreenIntentSettings();
   };
 
   const handleOpenBatterySettings = async () => {
@@ -267,7 +276,7 @@ export default function NotificationSettingsScreen({ navigation }) {
 
   const handleTestIncomingCall = async () => {
     try {
-      const ok = await triggerTestIncomingCallNotification();
+      const ok = await triggerTestIncomingCallNotification(12000);
       if (!ok) {
         showAlert({
           type: "warning",
@@ -278,8 +287,8 @@ export default function NotificationSettingsScreen({ navigation }) {
       }
       showAlert({
         type: "info",
-        title: "Test call scheduled",
-        message: "Lock your phone now. Ringing in 8 seconds.",
+        title: "Lock-screen test scheduled",
+        message: "Lock the phone now. The call screen should appear in about 10 seconds.",
       });
     } catch (err) {
       showAlert({
@@ -553,57 +562,140 @@ export default function NotificationSettingsScreen({ navigation }) {
             ]}
           >
             <Text style={[styles.diagTitle, { color: theme.text }]}>
-              Calls when the app is closed
+              Call display check
             </Text>
 
-            <Pressable
-              onPress={handleOpenFullScreenSettings}
-              style={[
-                styles.row,
-                {
-                  paddingHorizontal: 0,
-                  paddingVertical: 10,
-                  borderBottomWidth: StyleSheet.hairlineWidth,
-                  borderBottomColor: theme.border,
-                },
-              ]}
-            >
-              <Ionicons
-                name="phone-portrait-outline"
-                size={20}
-                color={theme.primary}
-                style={styles.rowIcon}
-              />
-              <View style={styles.rowBody}>
-                <Text style={[styles.rowTitle, { color: theme.text }]}>
-                  Allow full-screen calls
-                </Text>
-                <Text style={[styles.rowSub, { color: theme.textSecondary }]}>
-                  {fullScreenStatus === 1
+            {[
+              {
+                key: "bgCalls",
+                label: "Background calls active",
+                status: bgCallsActive ? "ok" : "fail",
+                hint: bgCallsActive
+                  ? "Ready for background data pushes"
+                  : "Background task or Notifee inactive",
+              },
+              {
+                key: "notifPerm",
+                label: "Notification permission",
+                status: perm.granted ? "ok" : "fail",
+                hint: perm.granted ? "Allowed" : "Turn on Notifications in settings",
+              },
+              {
+                key: "callChan",
+                label: "Incoming call channel",
+                status: !callChannelStatus
+                  ? "unknown"
+                  : !callChannelStatus.blocked && callChannelStatus.importance >= 4
+                  ? "ok"
+                  : "fail",
+                hint: !callChannelStatus
+                  ? "Notifee unavailable"
+                  : callChannelStatus.blocked
+                  ? "Blocked by user — tap channel settings"
+                  : callChannelStatus.importance >= 4
+                  ? `Importance ${callChannelStatus.importance} (High)`
+                  : `Importance ${callChannelStatus.importance} (must be High)`,
+              },
+              {
+                key: "fsi",
+                label: "Full-screen calls allowed",
+                status:
+                  fullScreenStatus === 1
+                    ? "ok"
+                    : fullScreenStatus === 0
+                    ? "fail"
+                    : "unknown",
+                hint:
+                  fullScreenStatus === 1
                     ? "Allowed"
                     : fullScreenStatus === 0
-                    ? "Not allowed · Tap to enable"
-                    : "Tap to check Android full-screen permission"}
-                </Text>
-              </View>
-              <Ionicons
-                name="chevron-forward"
-                size={18}
-                color={theme.textSecondary}
-              />
-            </Pressable>
+                    ? "Not allowed — tap Allow full-screen calls"
+                    : "Check in settings",
+              },
+              {
+                key: "lastPush",
+                label: "Last call push received",
+                status: lastCallPushAt ? "ok" : "unknown",
+                hint: lastCallPushAt
+                  ? formatMessageTime(new Date(lastCallPushAt).toISOString())
+                  : "never",
+              },
+              {
+                key: "lastNotif",
+                label: "Last call notification shown",
+                status: lastCallNotifAt ? "ok" : "unknown",
+                hint: lastCallNotifAt
+                  ? formatMessageTime(new Date(lastCallNotifAt).toISOString())
+                  : "never",
+              },
+            ].map((item) => {
+              const iconName =
+                item.status === "ok"
+                  ? "checkmark-circle"
+                  : item.status === "fail"
+                  ? "close-circle"
+                  : "help-circle";
+              const iconColor =
+                item.status === "ok"
+                  ? theme.success
+                  : item.status === "fail"
+                  ? theme.danger
+                  : theme.textSecondary;
+              return (
+                <View key={item.key} style={styles.diagRow}>
+                  <Ionicons name={iconName} size={19} color={iconColor} />
+                  <View style={styles.diagRowBody}>
+                    <Text style={[styles.diagRowLabel, { color: theme.text }]}>
+                      {item.label}
+                    </Text>
+                    <Text
+                      style={[
+                        styles.diagRowHint,
+                        { color: theme.textSecondary },
+                      ]}
+                    >
+                      {item.hint}
+                    </Text>
+                  </View>
+                </View>
+              );
+            })}
 
-            <Text
-              style={[
-                styles.bgNote,
-                {
-                  color: bgCallsActive ? theme.success : theme.textSecondary,
-                  marginTop: 8,
-                },
-              ]}
-            >
-              {`Background calls: ${bgCallsActive ? "active" : "inactive"}`}
-            </Text>
+            <View style={styles.diagActions}>
+              <Pressable
+                onPress={handleOpenFullScreenSettings}
+                style={[
+                  styles.diagBtn,
+                  {
+                    backgroundColor: theme.surfaceAlt,
+                    borderColor: theme.border,
+                    borderWidth: StyleSheet.hairlineWidth,
+                  },
+                ]}
+              >
+                <Text style={[styles.diagBtnTextAlt, { color: theme.text }]}>
+                  Allow full-screen calls
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => openIncomingCallChannelSettings()}
+                disabled={!getNotifee()}
+                style={[
+                  styles.diagBtn,
+                  {
+                    backgroundColor: theme.surfaceAlt,
+                    borderColor: theme.border,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    opacity: getNotifee() ? 1 : 0.55,
+                  },
+                ]}
+              >
+                <Text style={[styles.diagBtnTextAlt, { color: theme.text }]}>
+                  Incoming call channel settings
+                </Text>
+              </Pressable>
+            </View>
 
             <View style={styles.diagActions}>
               <Pressable
@@ -633,36 +725,12 @@ export default function NotificationSettingsScreen({ navigation }) {
                   },
                 ]}
               >
-                <Text style={styles.diagBtnText}>Test incoming call</Text>
-              </Pressable>
-            </View>
-
-            <View style={styles.diagActions}>
-              <Pressable
-                onPress={handleTestMessageNotif}
-                disabled={!getNotifee()}
-                style={[
-                  styles.diagBtn,
-                  {
-                    backgroundColor: theme.surfaceAlt,
-                    borderColor: theme.border,
-                    borderWidth: StyleSheet.hairlineWidth,
-                    opacity: getNotifee() ? 1 : 0.55,
-                  },
-                ]}
-              >
-                <Text style={[styles.diagBtnTextAlt, { color: theme.text }]}>
-                  Test message notification
-                </Text>
+                <Text style={styles.diagBtnText}>Lock-screen test</Text>
               </Pressable>
             </View>
 
             <Text style={[styles.bgNote, { color: theme.textSecondary }]}>
-              Reply and Mark as read need the latest app build
-            </Text>
-
-            <Text style={[styles.bgNote, { color: theme.textSecondary }]}>
-              Some phones (Xiaomi, Oppo, Vivo) also need Autostart and Lock screen permission in their own settings.
+              Xiaomi, Oppo, Vivo, Realme: also enable Autostart, 'Display pop-up windows while running in the background' and Lock screen notifications. Do not swipe the app away from Recents on some phones, and never use Force stop.
             </Text>
           </View>
         ) : null}

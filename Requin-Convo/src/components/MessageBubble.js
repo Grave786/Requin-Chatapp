@@ -325,6 +325,7 @@ export default function MessageBubble({
           delayLongPress={300}
           style={({ pressed }) => [
             styles.bubble,
+            isVisualMedia ? styles.mediaBubble : null,
             bubbleRadiusStyle,
             lightElevation,
             {
@@ -558,6 +559,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 8,
   },
+  mediaBubble: {
+    paddingHorizontal: 3,
+    paddingVertical: 3,
+  },
   reactionsRow: {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -625,8 +630,8 @@ const styles = StyleSheet.create({
   },
   mediaMetaOverlay: {
     position: "absolute",
-    right: 16,
-    bottom: 14,
+    right: 10,
+    bottom: 10,
     backgroundColor: "rgba(0,0,0,0.58)",
     paddingHorizontal: 7,
     paddingVertical: 2,

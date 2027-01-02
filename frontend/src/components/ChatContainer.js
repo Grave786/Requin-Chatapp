@@ -133,16 +133,21 @@ function getMessageKey(msg) {
 
 function mergeUniqueMessages(existing, incoming, { prepend = false } = {}) {
   const combined = prepend ? [...incoming, ...existing] : [...existing, ...incoming];
-  const seen = new Set();
-  const result = [];
+  const byKey = new Map();
   for (const item of combined) {
+    if (!item) continue;
     const key = getMessageKey(item);
-    if (!seen.has(key)) {
-      seen.add(key);
-      result.push(item);
-    }
+    const prev = byKey.get(key);
+    byKey.set(key, prev ? { ...prev, ...item } : item);
   }
-  return result;
+  return Array.from(byKey.values()).sort((a, b) => {
+    const ta = new Date(a?.date || a?.createdAt || 0).getTime() || 0;
+    const tb = new Date(b?.date || b?.createdAt || 0).getTime() || 0;
+    if (ta !== tb) return ta - tb;
+    const ia = String(a?.id || a?.Id || a?._id || "");
+    const ib = String(b?.id || b?.Id || b?._id || "");
+    return ia.localeCompare(ib);
+  });
 }
 
 function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUsers, typingUsers = [], onOpenSidebar, socketStatus = "connected", socketReconnectKey = 0, onStartVoiceCall, onStartVideoCall, isCallCoveringChat = false, isAnyCallActive = false, activeGroupCallStatus = null, onJoinGroupCall, savedMessageIds, onToggleSave, initialThreadParentId = null, onClearInitialThread, jumpToMessageId = null, onClearJumpToMessage, onChatCleared, convPrefs = {}, onUpdateConvPref }) {
@@ -1245,17 +1250,18 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       }
     };
     //handle receiving message
-    const handleMessage = ({ id, message, messageType, feedback, attachments, sender, replyTo, date }) => {
+    const handleMessage = ({ id, message, messageType, call, feedback, attachments, sender, replyTo, date, createdAt }) => {
       if (currentChat && currentChat.username === sender) {
         setArrivalMessage({
           id,
           fromSelf: false,
           message,
           messageType: messageType || undefined,
+          call: call || null,
           feedback: feedback || null,
           attachments: Array.isArray(attachments) ? attachments : [],
           replyTo: replyTo || null,
-          date: date || new Date(),
+          date: date || createdAt || new Date(),
         });
 
         if (typeof Notification !== "undefined" && Notification.permission === "granted") {
@@ -1422,21 +1428,58 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       });
     };
 
-    const handleCallUpdated = ({ messageId, id, call, message }) => {
-      const targetId = String(messageId || id || "");
+    const handleCallUpdated = (payload = {}) => {
+      const targetId = String(payload?.messageId || payload?.id || payload?._id || "");
+      const call = payload?.call;
       if (!targetId || !call) return;
-      setMessages((prev) =>
-        prev.map((m) => {
+      const belongsToCurrent = (() => {
+        if (!currentChat) return false;
+        if (currentChat.isGroupChat) {
+          return payload?.chatId
+            ? String(payload.chatId) === String(currentChat._id)
+            : true;
+        }
+        if (currentChat.isChannel) return false;
+        if (payload?.chatId) return false;
+        const peerLower = String(currentChat.username || "").trim().toLowerCase();
+        const sLower = String(payload?.sender || "").trim().toLowerCase();
+        const tLower = String(payload?.to || "").trim().toLowerCase();
+        if (!sLower && !tLower) return true;
+        return peerLower === sLower || peerLower === tLower;
+      })();
+
+      setMessages((prev) => {
+        const exists = prev.some(
+          (m) => String(m.id || m.Id || m._id || "") === targetId
+        );
+        if (!exists && !belongsToCurrent) return prev;
+        scrollModeRef.current = "none";
+        const myNameLower = String(userDetails?.username || "").trim().toLowerCase();
+        const senderLower = String(payload?.sender || "").trim().toLowerCase();
+        const incomingMsg = {
+          id: targetId,
+          fromSelf: Boolean(myNameLower && senderLower && myNameLower === senderLower),
+          message:
+            payload?.message ||
+            (call?.kind === "video" ? "Video Call" : "Voice Call"),
+          messageType: "call",
+          call,
+          date: payload?.createdAt || payload?.date || new Date().toISOString(),
+        };
+        if (!exists) {
+          return mergeUniqueMessages(prev, [incomingMsg]);
+        }
+        return prev.map((m) => {
           const mid = String(m.id || m.Id || m._id || "");
           if (mid !== targetId) return m;
           return {
             ...m,
             messageType: "call",
             call,
-            ...(message ? { message } : {}),
+            ...(payload?.message ? { message: payload.message } : {}),
           };
-        })
-      );
+        });
+      });
     };
 
     const handleThreadCountUpdated = (payload) => {
@@ -1641,16 +1684,19 @@ function ChatContainer({ currentChat, currentUser, userDetails, socket, onlineUs
       const detail = event?.detail;
       const targetId = String(detail?._id || detail?.id || detail?.messageId || "");
       if (!targetId || !detail?.call) return;
+      scrollModeRef.current = "none";
       setMessages((prev) =>
-        prev.map((m) => {
-          const mid = String(m.id || m.Id || m._id || "");
-          if (mid !== targetId) return m;
-          return {
-            ...m,
+        mergeUniqueMessages(prev, [
+          {
+            id: targetId,
             messageType: "call",
             call: detail.call,
-          };
-        })
+            ...(detail?.message?.text || detail?.message
+              ? { message: detail?.message?.text || detail?.message }
+              : {}),
+            date: detail?.createdAt || detail?.date || new Date().toISOString(),
+          },
+        ])
       );
     };
 

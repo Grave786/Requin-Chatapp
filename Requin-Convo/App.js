@@ -1,5 +1,5 @@
 import React, { useMemo } from "react";
-import { View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import {
   createNavigationContainerRef,
@@ -30,19 +30,62 @@ try {
 class AppErrorBoundary extends React.Component {
   constructor(props) {
     super(props);
-    this.state = { error: null };
+    this.state = { error: null, hasRendered: false };
   }
 
   static getDerivedStateFromError(error) {
     return { error };
   }
 
+  componentDidMount() {
+    this.setState({ hasRendered: true });
+  }
+
+  handleRetry = () => {
+    this.setState({ error: null });
+  };
+
   render() {
     if (this.state.error) {
       if (typeof __DEV__ !== "undefined" && __DEV__) {
         throw this.state.error;
       }
-      return <BootErrorScreen error={this.state.error} />;
+      if (!this.state.hasRendered) {
+        return <BootErrorScreen error={this.state.error} />;
+      }
+      return (
+        <View
+          style={{
+            flex: 1,
+            backgroundColor: "#0B141A",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 24,
+            gap: 12,
+          }}
+        >
+          <Text style={{ color: "#F87171", fontSize: 19, fontWeight: "700" }}>
+            Something went wrong
+          </Text>
+          <Text style={{ color: "#E9EDEF", fontSize: 14, textAlign: "center" }}>
+            {String(this.state.error?.message || "An unexpected error occurred.").slice(0, 240)}
+          </Text>
+          <Pressable
+            onPress={this.handleRetry}
+            style={{
+              marginTop: 8,
+              backgroundColor: "#00A884",
+              paddingHorizontal: 20,
+              paddingVertical: 11,
+              borderRadius: 10,
+            }}
+          >
+            <Text style={{ color: "#FFFFFF", fontSize: 14, fontWeight: "600" }}>
+              Try again
+            </Text>
+          </Pressable>
+        </View>
+      );
     }
     return this.props.children;
   }

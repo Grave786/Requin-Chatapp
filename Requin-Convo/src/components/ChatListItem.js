@@ -46,8 +46,27 @@ function ChatListItem({
             .trim()
             .slice(0, 40)}`,
         }
-      : getPreviewMeta(item.lastMessagePreview)
+      : getPreviewMeta(
+          item.lastMessagePreview,
+          item.lastMessageDetails,
+          item.lastMessageType
+        )
     : null;
+
+  const isDeleted =
+    Boolean(item?.lastMessageDeleted) ||
+    rawPreview === "This message was deleted";
+  const isGroupOrChannel =
+    item?.type === "group" || item?.type === "channel";
+  const senderPrefix = !hasMessage || isDeleted
+    ? ""
+    : item?.lastMessageFromSelf
+    ? "You: "
+    : isGroupOrChannel &&
+      item?.lastMessageSenderName &&
+      item.lastMessageSenderName !== "Unknown member"
+    ? `${item.lastMessageSenderName}: `
+    : "";
 
   const peopleSubtitle =
     !hasMessage && item?.type === "dm"
@@ -158,7 +177,11 @@ function ChatListItem({
                 <>
                   {hasMessage && item?.lastMessageFromSelf ? (
                     <Ionicons
-                      name={item?.lastMessageRead ? "checkmark-done" : "checkmark"}
+                      name={
+                        item?.lastMessageRead || item?.lastMessageDelivered
+                          ? "checkmark-done"
+                          : "checkmark"
+                      }
                       size={15}
                       color={
                         item?.lastMessageRead ? theme.tickSeen : theme.textSecondary
@@ -185,7 +208,7 @@ function ChatListItem({
                         },
                       ]}
                     >
-                      {stripRichText(previewMeta?.text || "")}
+                      {`${senderPrefix}${stripRichText(previewMeta?.text || "")}`}
                     </Text>
                   ) : peopleSubtitle ? (
                     <Text

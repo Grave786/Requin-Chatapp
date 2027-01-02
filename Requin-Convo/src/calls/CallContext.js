@@ -356,6 +356,10 @@ export function CallProvider({ navigationRef, children }) {
   const pendingAcceptRef = useRef(false);
   const activeCallMessageIdRef = useRef(null);
   const activeCallIdRef = useRef("");
+  const callerPeerIdRef = useRef("");
+  const pushInviteMetaRef = useRef(null);
+  const pushInviteWaitersRef = useRef([]);
+  const fallbackCallTimerRef = useRef(null);
   const pendingFinalStatusRef = useRef(null);
   const connectedAtRef = useRef(null);
   const finalizedRef = useRef(false);
@@ -441,6 +445,22 @@ export function CallProvider({ navigationRef, children }) {
     if (slowServerTimerRef.current) {
       clearTimeout(slowServerTimerRef.current);
       slowServerTimerRef.current = null;
+    }
+    if (fallbackCallTimerRef.current) {
+      clearTimeout(fallbackCallTimerRef.current);
+      fallbackCallTimerRef.current = null;
+    }
+    callerPeerIdRef.current = "";
+    pushInviteMetaRef.current = null;
+    if (pushInviteWaitersRef.current.length > 0) {
+      const waiters = pushInviteWaitersRef.current.splice(0);
+      waiters.forEach((fn) => {
+        try {
+          fn(false);
+        } catch {
+          // ignore
+        }
+      });
     }
   }, []);
 
@@ -672,6 +692,17 @@ export function CallProvider({ navigationRef, children }) {
       }
 
       mediaCall.on("stream", (stream) => {
+        if (fallbackCallTimerRef.current) {
+          clearTimeout(fallbackCallTimerRef.current);
+          fallbackCallTimerRef.current = null;
+        }
+        if (typeof __DEV__ !== "undefined" && __DEV__) {
+          console.log(
+            `[call] step=connected role=${
+              callerPeerIdRef.current ? "callee" : "caller"
+            } platform=mobile`
+          );
+        }
         stopSounds();
         if (inviteAckTimerRef.current) {
           clearTimeout(inviteAckTimerRef.current);
@@ -856,6 +887,18 @@ export function CallProvider({ navigationRef, children }) {
         return;
       }
 
+      if (
+        (curState === "connected" || remoteStreamRef.current) &&
+        activeMediaCallRef.current
+      ) {
+        try {
+          incomingCall.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
       const type = meta.callType === "video" ? "video" : "voice";
 
       if (
@@ -863,9 +906,25 @@ export function CallProvider({ navigationRef, children }) {
         localStreamRef.current
       ) {
         pendingAcceptRef.current = false;
+        if (fallbackCallTimerRef.current) {
+          clearTimeout(fallbackCallTimerRef.current);
+          fallbackCallTimerRef.current = null;
+        }
+        if (activeMediaCallRef.current && activeMediaCallRef.current !== incomingCall) {
+          try {
+            activeMediaCallRef.current.close();
+          } catch {
+            // ignore
+          }
+          activeMediaCallRef.current = null;
+        }
         incomingCall.answer(localStreamRef.current);
         if (typeof __DEV__ !== "undefined" && __DEV__) {
-          console.log("[call] media answered");
+          console.log(
+            `[call] step=answer role=${
+              callerPeerIdRef.current ? "callee" : "caller"
+            } platform=mobile`
+          );
         }
         attachMediaCall(incomingCall, type);
         return;
@@ -922,9 +981,17 @@ export function CallProvider({ navigationRef, children }) {
       if (remainingMs <= 0) {
         return;
       }
-      if (typeof __DEV__ !== "undefined" && __DEV__) {
-        console.log(`[call] invite received type=${type}`);
-      }
+        if (typeof __DEV__ !== "undefined" && __DEV__) {
+          console.log(
+            `[call] step=incoming role=callee platform=mobile callId=${
+              incomingCallId || "none"
+            } type=${type}`
+          );
+        }
+      callerPeerIdRef.current =
+        typeof payload?.callerPeerId === "string"
+          ? payload.callerPeerId.trim()
+          : "";
       appendDiagLog({
         source: "callFlow",
         event: "invite-received",
@@ -962,6 +1029,36 @@ export function CallProvider({ navigationRef, children }) {
             String(cur.peerUser?.name || "").trim().toLowerCase() ===
               String(fromName).trim().toLowerCase());
         if (isSameCall) {
+          if (cur.source === "push") {
+            if (!activeCallMessageIdRef.current && payload?.callMessageId) {
+              activeCallMessageIdRef.current = payload.callMessageId;
+            }
+            if (incomingCallId && !activeCallIdRef.current) {
+              activeCallIdRef.current = incomingCallId;
+            }
+            if (typeof payload?.callerPeerId === "string" && payload.callerPeerId.trim()) {
+              callerPeerIdRef.current = payload.callerPeerId.trim();
+            }
+            setCallState((prev) => ({
+              ...prev,
+              source: "socket",
+              ringTimeoutMs: remainingMs,
+              peerUser: {
+                ...(prev.peerUser || {}),
+                id: String(payload?.callerId || prev.peerUser?.id || ""),
+                name: fromName,
+                avatar: payload?.profilePicture || prev.peerUser?.avatar || "",
+              },
+            }));
+            const waiters = pushInviteWaitersRef.current.splice(0);
+            waiters.forEach((fn) => {
+              try {
+                fn(true);
+              } catch {
+                // ignore
+              }
+            });
+          }
           appendDiagLog({
             source: "callFlow",
             event: "duplicate-invite-ignored",
@@ -1053,6 +1150,13 @@ export function CallProvider({ navigationRef, children }) {
       ) {
         return;
       }
+      if (typeof __DEV__ !== "undefined" && __DEV__) {
+        console.log(
+          `[call] step=accepted role=caller platform=mobile callId=${
+            callId || activeCallIdRef.current || "none"
+          } hasPeerId=${Boolean(peerId)}`
+        );
+      }
       stopSounds();
       if (inviteAckTimerRef.current) {
         clearTimeout(inviteAckTimerRef.current);
@@ -1087,12 +1191,20 @@ export function CallProvider({ navigationRef, children }) {
 
       const placeMediaCall = (activePeer = peer) => {
         if (!activePeer || activePeer.destroyed || !targetPeerId || !localStreamRef.current) return;
+        if (typeof __DEV__ !== "undefined" && __DEV__) {
+          console.log(
+            `[call] step=peercall role=caller platform=mobile callId=${
+              activeCallIdRef.current || "none"
+            }`
+          );
+        }
         const mediaCall = activePeer.call(targetPeerId, localStreamRef.current, {
           metadata: {
             callType: cur.type,
             callerId: uid,
             callerName: username || "",
             callerAvatar: userRef.current?.profilePicture || "",
+            ...(activeCallIdRef.current ? { callId: activeCallIdRef.current } : {}),
           },
         });
         if (mediaCall) {
@@ -1339,10 +1451,111 @@ export function CallProvider({ navigationRef, children }) {
       }
     );
 
+    const onFromPush = DeviceEventEmitter.addListener(
+      "rq-call-from-push",
+      (data = {}) => {
+        if (typeof __DEV__ !== "undefined" && __DEV__) {
+          console.log("[callui] launched from notification");
+        }
+        const pushCallId = String(
+          data?.callId || data?.callMessageId || ""
+        ).trim();
+        const pushCallerId = String(data?.callerId || "").trim();
+        const pushCallerName = String(
+          data?.callerName || data?.callerUsername || "Incoming caller"
+        ).trim();
+        const pushCallerUsername = String(
+          data?.callerUsername || data?.callerName || ""
+        ).trim();
+        const pushType = data?.callType === "video" ? "video" : "voice";
+        const tsNum = Number(data?.ts || Date.now());
+        const ttlNum = Number(data?.ttlMs || CALL_RING_TIMEOUT_MS);
+        const deadline = Number(
+          data?.ringDeadline || (tsNum > 0 ? tsNum + ttlNum : 0)
+        );
+        const remainingMs =
+          deadline > 0 ? deadline - Date.now() : CALL_RING_TIMEOUT_MS;
+
+        if (isCallTerminated(pushCallId) || remainingMs <= 0) {
+          cancelIncomingCallNotification(pushCallerId).catch(() => {});
+          showAlert({
+            type: "info",
+            title: "Call unavailable",
+            message: "The call has ended or was missed",
+          });
+          return;
+        }
+
+        const cur = callStateRef.current;
+        if (cur.state !== "idle") {
+          if (
+            cur.state === "incoming" &&
+            data?.action === "accept" &&
+            ((pushCallId && pushCallId === activeCallIdRef.current) ||
+              (pushCallerId && pushCallerId === String(cur.peerUser?.id || "")))
+          ) {
+            acceptCallRef.current?.();
+          }
+          return;
+        }
+
+        finalizedRef.current = false;
+        pendingFinalStatusRef.current = null;
+        activeCallMessageIdRef.current = data?.callMessageId || null;
+        activeCallIdRef.current = pushCallId;
+        callerPeerIdRef.current =
+          typeof data?.callerPeerId === "string"
+            ? data.callerPeerId.trim()
+            : "";
+        pushInviteMetaRef.current = {
+          callerId: pushCallerId,
+          callerName: pushCallerName,
+          callerUsername: pushCallerUsername || pushCallerName,
+          callType: pushType,
+          callId: pushCallId,
+          ts: tsNum,
+          ttlMs: ttlNum,
+        };
+
+        if (incomingSafetyTimerRef.current) {
+          clearTimeout(incomingSafetyTimerRef.current);
+        }
+        incomingSafetyTimerRef.current = setTimeout(() => {
+          incomingSafetyTimerRef.current = null;
+          if (callStateRef.current.state === "incoming") {
+            cleanupCall();
+          }
+        }, remainingMs);
+
+        if (typeof __DEV__ !== "undefined" && __DEV__) {
+          console.log("[callui] modal from push data");
+        }
+        setCallState({
+          ...INITIAL_CALL_STATE,
+          state: "incoming",
+          source: "push",
+          type: pushType,
+          ringTimeoutMs: remainingMs,
+          peerUser: {
+            id: pushCallerId,
+            name: pushCallerUsername || pushCallerName,
+            avatar: "",
+          },
+        });
+        cancelIncomingCallNotification(pushCallerId).catch(() => {});
+        if (data?.action === "accept") {
+          acceptCallRef.current?.();
+        } else {
+          startRingtone();
+        }
+      }
+    );
+
     return () => {
       unsubMedia();
       onPushCancelled?.remove?.();
       onTestOrUiPress?.remove?.();
+      onFromPush?.remove?.();
       sock.off("connect", onReconnectFlush);
       sock.off("incoming-voice-call", onVoiceInvite);
       sock.off("incoming-video-call", onVideoInvite);
@@ -1511,6 +1724,7 @@ export function CallProvider({ navigationRef, children }) {
           toUserId: String(peerUser.id),
           profilePicture: curUser.profilePicture || "",
           callId: clientCallId,
+          ...(getMyPeerId() ? { callerPeerId: getMyPeerId() } : {}),
         };
 
         const sendInviteAttempt = (attempt) => {
@@ -1563,8 +1777,20 @@ export function CallProvider({ navigationRef, children }) {
             });
           }, 5000);
 
+          if (typeof __DEV__ !== "undefined" && __DEV__) {
+            console.log(
+              `[call] step=invite role=caller platform=mobile callId=${clientCallId} type=${effectiveType}`
+            );
+          }
           sock?.emit(eventName, invitePayload, (ack) => {
             acked = true;
+            if (typeof __DEV__ !== "undefined" && __DEV__) {
+              console.log(
+                `[call] step=ack role=caller platform=mobile callId=${
+                  ack?.callId || clientCallId
+                } ok=${Boolean(ack?.ok)} delivered=${Boolean(ack?.delivered)}`
+              );
+            }
             if (inviteAckTimerRef.current) {
               clearTimeout(inviteAckTimerRef.current);
               inviteAckTimerRef.current = null;
@@ -1892,27 +2118,123 @@ export function CallProvider({ navigationRef, children }) {
         localStream: stream,
       }));
 
-      if (cur.peerUser?.name) {
-        getSocket()?.emit("accept-incoming-call", {
-          to: cur.peerUser.name,
+      if (cur.source === "push") {
+        const pushMeta = pushInviteMetaRef.current;
+        const tsNum = Number(pushMeta?.ts || 0);
+        const ttlNum = Number(pushMeta?.ttlMs || CALL_RING_TIMEOUT_MS);
+        const gotSocketInvite = await new Promise((resolve) => {
+          if (callStateRef.current.source === "socket") {
+            resolve(true);
+            return;
+          }
+          const maxWait =
+            tsNum > 0
+              ? Math.max(0, Math.min(6000, tsNum + ttlNum - Date.now()))
+              : 6000;
+          if (maxWait <= 0) {
+            resolve(false);
+            return;
+          }
+          const timer = setTimeout(() => {
+            const idx = pushInviteWaitersRef.current.indexOf(onInvite);
+            if (idx >= 0) pushInviteWaitersRef.current.splice(idx, 1);
+            resolve(false);
+          }, maxWait);
+          const onInvite = (arrived) => {
+            clearTimeout(timer);
+            resolve(Boolean(arrived));
+          };
+          pushInviteWaitersRef.current.push(onInvite);
+        });
+
+        if (callSessionRef.current !== sessionId) return;
+
+        if (!gotSocketInvite && tsNum > 0 && Date.now() > tsNum + ttlNum) {
+          acceptInFlightRef.current = false;
+          cleanupCall();
+          showAlert({
+            type: "info",
+            title: "Call unavailable",
+            message: "The call has ended or was missed",
+          });
+          return;
+        }
+        if (!gotSocketInvite && typeof __DEV__ !== "undefined" && __DEV__) {
+          console.log("[callui] accept from push data");
+        }
+      }
+
+      const targetName =
+        callStateRef.current.peerUser?.name ||
+        pushInviteMetaRef.current?.callerUsername ||
+        cur.peerUser?.name;
+
+      if (targetName) {
+        let sock = getSocket();
+        if (!sock?.connected) {
+          await waitForSocketConnected(5000).catch(() => {});
+          sock = getSocket();
+        }
+        if (typeof __DEV__ !== "undefined" && __DEV__) {
+          console.log(
+            `[call] step=accept role=callee platform=mobile callId=${
+              activeCallIdRef.current || "none"
+            } sockConnected=${Boolean(sock?.connected)}`
+          );
+        }
+        sock?.emit("accept-incoming-call", {
+          to: targetName,
           callType: effectiveType,
           peerId: getMyPeerId() || `rq-${curUser._id}`,
           ...(activeCallIdRef.current ? { callId: activeCallIdRef.current } : {}),
         });
-        if (typeof __DEV__ !== "undefined" && __DEV__) {
-          console.log("[call] accept emitted");
-        }
       }
 
       if (incomingMediaCallRef.current) {
         incomingMediaCallRef.current.answer(stream);
         if (typeof __DEV__ !== "undefined" && __DEV__) {
-          console.log("[call] media answered");
+          console.log("[call] step=answer role=callee platform=mobile");
         }
         attachMediaCall(incomingMediaCallRef.current, effectiveType);
         incomingMediaCallRef.current = null;
       } else {
         pendingAcceptRef.current = true;
+        if (callerPeerIdRef.current && !fallbackCallTimerRef.current) {
+          const targetCallerPeer = callerPeerIdRef.current;
+          fallbackCallTimerRef.current = setTimeout(() => {
+            fallbackCallTimerRef.current = null;
+            if (
+              callStateRef.current.state !== "connecting" ||
+              activeMediaCallRef.current ||
+              !localStreamRef.current
+            ) {
+              return;
+            }
+            const curPeer = getPeer();
+            if (!curPeer || curPeer.destroyed) return;
+            if (typeof __DEV__ !== "undefined" && __DEV__) {
+              console.log("[call] step=peercall role=callee platform=mobile");
+            }
+            const fallbackCall = curPeer.call(
+              targetCallerPeer,
+              localStreamRef.current,
+              {
+                metadata: {
+                  callType: effectiveType,
+                  callerId: curUser._id,
+                  callerName: curUser.username || "",
+                  ...(activeCallIdRef.current
+                    ? { callId: activeCallIdRef.current }
+                    : {}),
+                  isFallback: true,
+                },
+              }
+            );
+            if (fallbackCall) {
+              attachMediaCall(fallbackCall, effectiveType);
+            }
+          }, 4000);
+        }
       }
     } catch (err) {
       acceptInFlightRef.current = false;

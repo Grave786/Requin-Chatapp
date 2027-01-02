@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Animated,
   Modal,
@@ -14,6 +14,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../theme/theme";
 import { useAlert } from "./AppAlert";
 import { MAX_UPLOAD_FILES } from "../api/upload";
+import { getClipboardImage, hasClipboardImage } from "../utils/clipboardImage";
 
 function mapImageAsset(a, idx) {
   const isVideo = a.type === "video";
@@ -38,8 +39,10 @@ export default function AttachmentSheet({
   const { theme } = useTheme();
   const { showAlert } = useAlert();
   const slideAnim = useRef(new Animated.Value(260)).current;
+  const [hasClipboard, setHasClipboard] = useState(false);
 
   useEffect(() => {
+    let active = true;
     if (visible) {
       slideAnim.setValue(260);
       Animated.spring(slideAnim, {
@@ -48,7 +51,15 @@ export default function AttachmentSheet({
         stiffness: 220,
         useNativeDriver: true,
       }).start();
+      hasClipboardImage().then((ok) => {
+        if (active) setHasClipboard(ok);
+      });
+    } else {
+      setHasClipboard(false);
     }
+    return () => {
+      active = false;
+    };
   }, [visible, slideAnim]);
 
   const handlePickGallery = async () => {
@@ -125,6 +136,20 @@ export default function AttachmentSheet({
     }
   };
 
+  const handlePickClipboard = async () => {
+    onClose?.();
+    const item = await getClipboardImage();
+    if (item) {
+      onPicked?.([item]);
+    } else {
+      showAlert({
+        type: "warning",
+        title: "Clipboard empty",
+        message: "No image was found in the clipboard.",
+      });
+    }
+  };
+
   const options = [
     {
       key: "gallery",
@@ -147,6 +172,17 @@ export default function AttachmentSheet({
       bg: "#2563EB",
       onPress: handlePickDocuments,
     },
+    ...(hasClipboard
+      ? [
+          {
+            key: "clipboard",
+            label: "Clipboard",
+            icon: "clipboard-outline",
+            bg: "#0EA5E9",
+            onPress: handlePickClipboard,
+          },
+        ]
+      : []),
   ];
 
   return (

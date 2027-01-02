@@ -398,17 +398,31 @@ export default function ChatScreen({ route, navigation }) {
     }
   }, [user?._id, user?.username, cid, type, title]);
 
-  // Keep in-memory cache synchronized after send, receive, delete, or reaction
+  // Keep in-memory cache and chat list preview synchronized after send, receive, delete, or reaction
   useEffect(() => {
     if (loadingInitial || !user?._id || !cid) return;
-    if (messages.length === 0) return;
+    if (messages.length === 0) {
+      DeviceEventEmitter.emit("rq-chat-last-message", {
+        type,
+        conversationId: cid,
+        message: null,
+        forceReplace: true,
+      });
+      return;
+    }
     const newest30 = messages.slice(-MESSAGE_PAGE_SIZE).reverse();
     setCached(user._id, cid, {
       messages: newest30,
       cursor: nextCursor || getMsgId(newest30[newest30.length - 1]) || null,
       hasMore,
     });
-  }, [messages, loadingInitial, user?._id, cid, nextCursor, hasMore]);
+    DeviceEventEmitter.emit("rq-chat-last-message", {
+      type,
+      conversationId: cid,
+      message: messages[messages.length - 1],
+      forceReplace: true,
+    });
+  }, [messages, loadingInitial, type, user?._id, cid, nextCursor, hasMore]);
 
   useEffect(() => {
     loadInitial();
@@ -544,9 +558,11 @@ export default function ChatScreen({ route, navigation }) {
             id: payload?.id,
             fromSelf: false,
             message: payload?.message,
+            messageType: payload?.messageType || undefined,
+            call: payload?.call || null,
             messageDetails: payload?.messageDetails,
             replyTo: payload?.replyTo || null,
-            date: payload?.date || new Date().toISOString(),
+            date: payload?.date || payload?.createdAt || new Date().toISOString(),
           },
         ])
       );
@@ -568,9 +584,11 @@ export default function ChatScreen({ route, navigation }) {
               username: payload?.senderName || "Unknown member",
             },
             message: payload?.message,
+            messageType: payload?.messageType || undefined,
+            call: payload?.call || null,
             messageDetails: payload?.messageDetails,
             replyTo: payload?.replyTo || null,
-            date: payload?.date || new Date().toISOString(),
+            date: payload?.date || payload?.createdAt || new Date().toISOString(),
           },
         ])
       );
@@ -592,9 +610,11 @@ export default function ChatScreen({ route, navigation }) {
               username: payload?.senderName || "Unknown member",
             },
             message: payload?.message,
+            messageType: payload?.messageType || undefined,
+            call: payload?.call || null,
             messageDetails: payload?.messageDetails,
             replyTo: payload?.replyTo || null,
-            date: payload?.date || new Date().toISOString(),
+            date: payload?.date || payload?.createdAt || new Date().toISOString(),
           },
         ])
       );
@@ -718,21 +738,54 @@ export default function ChatScreen({ route, navigation }) {
       }
     };
 
-    const onCallUpdated = ({ messageId, id, call, message }) => {
-      const targetId = toId(messageId || id || "");
+    const onCallUpdated = (payload = {}) => {
+      const targetId = toId(payload?.messageId || payload?.id || payload?._id || "");
+      const call = payload?.call;
       if (!targetId || !call) return;
-      setMessages((prev) =>
-        prev.map((m) =>
+      const belongsHere = (() => {
+        if (type === "group") {
+          return payload?.chatId ? toId(payload.chatId) === cid : true;
+        }
+        if (type !== "dm") return false;
+        if (payload?.chatId) return false;
+        const peerLower = String(title || "").trim().toLowerCase();
+        const sLower = String(payload?.sender || "").trim().toLowerCase();
+        const tLower = String(payload?.to || "").trim().toLowerCase();
+        if (!sLower && !tLower) return true;
+        return peerLower === sLower || peerLower === tLower;
+      })();
+
+      setMessages((prev) => {
+        const exists = prev.some((m) => getMsgId(m) === targetId);
+        if (!exists && !belongsHere) return prev;
+        const myLower = String(user?.username || "").trim().toLowerCase();
+        const sLower = String(payload?.sender || "").trim().toLowerCase();
+        if (!exists) {
+          return mergeUniqueMessages(prev, [
+            {
+              id: targetId,
+              fromSelf: Boolean(myLower && sLower && myLower === sLower),
+              message:
+                payload?.message ||
+                (call?.kind === "video" ? "Video Call" : "Voice Call"),
+              messageType: "call",
+              call,
+              date:
+                payload?.createdAt || payload?.date || new Date().toISOString(),
+            },
+          ]);
+        }
+        return prev.map((m) =>
           getMsgId(m) === targetId
             ? {
                 ...m,
                 messageType: "call",
                 call,
-                ...(message ? { message } : {}),
+                ...(payload?.message ? { message: payload.message } : {}),
               }
             : m
-        )
-      );
+        );
+      });
     };
 
     sock.on("connect", onReconnect);
@@ -2397,6 +2450,15 @@ export default function ChatScreen({ route, navigation }) {
             onTypingStop={() => emitTyping("typing:stop")}
             onPressAttach={() => setAttachmentSheetOpen(true)}
             onPressCamera={handleQuickCamera}
+            onPasteImage={(item, captionText) => {
+              if (!item) return;
+              setPreviewFiles([
+                {
+                  ...item,
+                  initialCaption: captionText || "",
+                },
+              ]);
+            }}
             focusTrigger={composerFocusTick}
           />
         </View>
@@ -2412,6 +2474,7 @@ export default function ChatScreen({ route, navigation }) {
       <AttachmentPreview
         visible={previewFiles.length > 0}
         files={previewFiles}
+        initialCaption={previewFiles[0]?.initialCaption || ""}
         onClose={() => {
           setPreviewFiles([]);
           setComposerFocusTick((t) => t + 1);

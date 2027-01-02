@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Animated,
@@ -11,8 +11,6 @@ import {
   Text,
   View,
 } from "react-native";
-import * as FileSystem from "expo-file-system";
-import * as Sharing from "expo-sharing";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { VideoView, useVideoPlayer } from "expo-video";
 import {
@@ -22,10 +20,10 @@ import {
 } from "react-native-gesture-handler";
 import { Ionicons } from "@expo/vector-icons";
 import { useAlert } from "../components/AppAlert";
-import { getFriendlyError } from "../api/client";
+import ScreenErrorBoundary from "../components/ScreenErrorBoundary";
 import { getSignedFileUrl } from "../api/messages";
-import { sanitizeFileName } from "../api/upload";
 import { formatChatListTime } from "../utils/format";
+import { downloadToCache, openOrShare } from "../utils/fileOpen";
 
 const { width: SCREEN_W, height: SCREEN_H } = Dimensions.get("window");
 
@@ -36,17 +34,84 @@ try {
   ExpoImage = null;
 }
 
-function safeLogUrl(url) {
-  return String(url || "").split("?")[0].slice(0, 160);
+function logViewerOpen(kind, ok) {
+  if (typeof __DEV__ !== "undefined" && __DEV__) {
+    const safeKind =
+      kind === "video" ? "video" : kind === "file" ? "file" : "image";
+    console.log(`[viewer] open kind=${safeKind} ${ok ? "ok" : "failed"}`);
+  }
 }
 
-function VideoPlayerBox({ uri }) {
-  const player = useVideoPlayer(uri, (p) => {
-    p.play();
+function VideoPlayerBox({ uri, onClose }) {
+  const [videoError, setVideoError] = useState(false);
+  const [retryTick, setRetryTick] = useState(0);
+
+  const player = useVideoPlayer(uri || null, (p) => {
+    try {
+      p.play();
+    } catch {
+      // ignore autoplay failure
+    }
   });
+
+  useEffect(() => {
+    if (!player) {
+      setVideoError(true);
+      logViewerOpen("video", false);
+      return;
+    }
+    logViewerOpen("video", true);
+    let sub = null;
+    try {
+      sub = player.addListener?.("statusChange", (payload) => {
+        if (payload?.status === "error") {
+          setVideoError(true);
+          logViewerOpen("video", false);
+        }
+      });
+    } catch {
+      // ignore listener errors
+    }
+    return () => {
+      try {
+        sub?.remove?.();
+      } catch {
+        // ignore cleanup errors
+      }
+    };
+  }, [player, retryTick]);
+
+  if (!uri || videoError) {
+    return (
+      <View style={styles.errorCard}>
+        <Ionicons name="alert-circle-outline" size={40} color="#F87171" />
+        <Text style={styles.errorTitle}>Could not open this file</Text>
+        <View style={styles.errorActions}>
+          <Pressable
+            onPress={() => {
+              setVideoError(false);
+              setRetryTick((t) => t + 1);
+              try {
+                player?.play?.();
+              } catch {
+                // ignore
+              }
+            }}
+            style={styles.retryBtn}
+          >
+            <Text style={styles.retryBtnText}>Retry</Text>
+          </Pressable>
+          <Pressable onPress={onClose} style={styles.closeBtn}>
+            <Text style={styles.closeBtnText}>Close</Text>
+          </Pressable>
+        </View>
+      </View>
+    );
+  }
 
   return (
     <VideoView
+      key={`${uri}:${retryTick}`}
       player={player}
       style={styles.media}
       nativeControls
@@ -55,7 +120,13 @@ function VideoPlayerBox({ uri }) {
   );
 }
 
-function ZoomableImageSlide({ uri, thumbnailUri, onToggleChrome, onZoomChange }) {
+function ZoomableImageSlide({
+  uri,
+  thumbnailUri,
+  onToggleChrome,
+  onZoomChange,
+  onClose,
+}) {
   const [loading, setLoading] = useState(Boolean(uri));
   const [loadError, setLoadError] = useState(false);
   const [retryTick, setRetryTick] = useState(0);
@@ -95,28 +166,30 @@ function ZoomableImageSlide({ uri, thumbnailUri, onToggleChrome, onZoomChange })
     }
   };
 
-  if (!uri) {
+  if (!uri || loadError) {
     return (
       <View style={styles.slide}>
-        <Text style={styles.missing}>Media unavailable</Text>
-      </View>
-    );
-  }
-
-  if (loadError) {
-    return (
-      <View style={styles.slide}>
-        <Pressable
-          onPress={() => {
-            setLoadError(false);
-            setLoading(true);
-            setRetryTick((t) => t + 1);
-          }}
-          style={styles.errorBox}
-        >
-          <Ionicons name="refresh-circle-outline" size={40} color="#CCCCCC" />
-          <Text style={styles.missing}>Failed to load image · Tap to retry</Text>
-        </Pressable>
+        <View style={styles.errorCard}>
+          <Ionicons name="alert-circle-outline" size={40} color="#F87171" />
+          <Text style={styles.errorTitle}>Could not open this file</Text>
+          <View style={styles.errorActions}>
+            {uri ? (
+              <Pressable
+                onPress={() => {
+                  setLoadError(false);
+                  setLoading(true);
+                  setRetryTick((t) => t + 1);
+                }}
+                style={styles.retryBtn}
+              >
+                <Text style={styles.retryBtnText}>Retry</Text>
+              </Pressable>
+            ) : null}
+            <Pressable onPress={onClose} style={styles.closeBtn}>
+              <Text style={styles.closeBtnText}>Close</Text>
+            </Pressable>
+          </View>
+        </View>
       </View>
     );
   }
@@ -165,13 +238,15 @@ function ZoomableImageSlide({ uri, thumbnailUri, onToggleChrome, onZoomChange })
                       setLoadError(false);
                       setLoading(true);
                     }}
-                    onLoad={() => setLoading(false)}
+                    onLoad={() => {
+                      setLoading(false);
+                      logViewerOpen("image", true);
+                    }}
                     onLoadEnd={() => setLoading(false)}
-                    onError={(err) => {
-                      const errMsg = err?.error || err?.nativeEvent?.error || "load failed";
-                      console.warn("[media] viewer error:", safeLogUrl(uri), errMsg);
+                    onError={() => {
                       setLoading(false);
                       setLoadError(true);
+                      logViewerOpen("image", false);
                     }}
                   />
                 ) : (
@@ -185,13 +260,15 @@ function ZoomableImageSlide({ uri, thumbnailUri, onToggleChrome, onZoomChange })
                       setLoadError(false);
                       setLoading(true);
                     }}
-                    onLoad={() => setLoading(false)}
+                    onLoad={() => {
+                      setLoading(false);
+                      logViewerOpen("image", true);
+                    }}
                     onLoadEnd={() => setLoading(false)}
-                    onError={(err) => {
-                      const errMsg = err?.nativeEvent?.error || "load failed";
-                      console.warn("[media] viewer error:", safeLogUrl(uri), errMsg);
+                    onError={() => {
                       setLoading(false);
                       setLoadError(true);
+                      logViewerOpen("image", false);
                     }}
                   />
                 )}
@@ -210,7 +287,7 @@ function ZoomableImageSlide({ uri, thumbnailUri, onToggleChrome, onZoomChange })
   );
 }
 
-export default function MediaViewerScreen({ route, navigation }) {
+function MediaViewerContent({ route, navigation }) {
   const insets = useSafeAreaInsets();
   const { showAlert } = useAlert();
   const {
@@ -231,16 +308,27 @@ export default function MediaViewerScreen({ route, navigation }) {
     return [{ id: "single", kind, uri, thumbnailUri, title, senderName, createdAt }];
   }, [paramItems, kind, uri, thumbnailUri, title, senderName, createdAt]);
 
-  const safeInitial = Math.max(0, Math.min(slides.length - 1, Number(initialIndex) || 0));
+  const safeInitial = Math.max(
+    0,
+    Math.min(slides.length - 1, Number(initialIndex) || 0)
+  );
   const [activeIndex, setActiveIndex] = useState(safeInitial);
   const [isZoomed, setIsZoomed] = useState(false);
-  const [downloading, setDownloading] = useState(false);
+  const [sharing, setSharing] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(true);
   const [signedCache, setSignedCache] = useState({});
 
   const currentSlide = slides[activeIndex] || slides[0] || {};
   const activeUri = signedCache[currentSlide.id] || currentSlide.uri || "";
   const topOffset = Math.max(insets.top, StatusBar.currentHeight || 0) + 10;
+
+  const handleClose = useCallback(() => {
+    try {
+      navigation?.goBack?.();
+    } catch {
+      // ignore navigation errors
+    }
+  }, [navigation]);
 
   const ensureSignedForIndex = useCallback(
     async (idx) => {
@@ -258,33 +346,41 @@ export default function MediaViewerScreen({ route, navigation }) {
     [slides, signedCache]
   );
 
-  const handleDownload = async () => {
-    if (!activeUri || downloading) return;
-    setDownloading(true);
+  const handleShare = async () => {
+    if (!activeUri || sharing) return;
+    setSharing(true);
     try {
-      const safeName = sanitizeFileName(
-        currentSlide.title || (currentSlide.kind === "video" ? "video.mp4" : "image.jpg")
+      const fallbackName =
+        currentSlide.kind === "video" ? "video.mp4" : "image.jpg";
+      const dl = await downloadToCache(
+        activeUri,
+        currentSlide.title || fallbackName
       );
-      const localPath = `${FileSystem.cacheDirectory}${Date.now()}-${safeName}`;
-      const result = await FileSystem.downloadAsync(activeUri, localPath);
-      const canShare = await Sharing.isAvailableAsync();
-      if (canShare) {
-        await Sharing.shareAsync(result.uri);
-      } else {
+      if (!dl.ok || !dl.uri) {
+        showAlert({
+          type: "danger",
+          title: "Could not open this file",
+          message: dl.error || "Download failed.",
+        });
+        return;
+      }
+
+      const shared = await openOrShare(dl.uri);
+      if (!shared.ok) {
         showAlert({
           type: "info",
           title: "Saved",
-          message: `${safeName} saved to app cache.`,
+          message: shared.error || "Saved to app cache.",
         });
       }
-    } catch (err) {
+    } catch {
       showAlert({
         type: "danger",
-        title: "Download failed",
-        message: getFriendlyError(err),
+        title: "Could not open this file",
+        message: "Unable to share this file right now.",
       });
     } finally {
-      setDownloading(false);
+      setSharing(false);
     }
   };
 
@@ -318,10 +414,10 @@ export default function MediaViewerScreen({ route, navigation }) {
         }}
         renderItem={({ item }) => {
           const itemUri = signedCache[item.id] || item.uri || "";
-          if (item.kind === "video" && itemUri) {
+          if (item.kind === "video") {
             return (
               <View style={styles.slide}>
-                <VideoPlayerBox uri={itemUri} />
+                <VideoPlayerBox uri={itemUri} onClose={handleClose} />
               </View>
             );
           }
@@ -331,23 +427,30 @@ export default function MediaViewerScreen({ route, navigation }) {
               thumbnailUri={item.thumbnailUri || item.uri || ""}
               onToggleChrome={() => setChromeVisible((v) => !v)}
               onZoomChange={setIsZoomed}
+              onClose={handleClose}
             />
           );
         }}
       />
 
       {chromeVisible ? (
-        <View style={[styles.floatingBar, { top: topOffset }]} pointerEvents="box-none">
+        <View
+          style={[
+            styles.floatingBar,
+            { top: topOffset, paddingLeft: insets.left, paddingRight: insets.right },
+          ]}
+          pointerEvents="box-none"
+        >
           <View style={styles.headerLeft}>
             <Pressable
-              onPress={() => navigation.goBack()}
+              onPress={handleClose}
               hitSlop={10}
               style={styles.iconBtn}
               accessibilityLabel="Close media viewer"
             >
               <Ionicons name="close" size={24} color="#FFFFFF" />
             </Pressable>
-            {(currentSlide.senderName || dateLabel) ? (
+            {currentSlide.senderName || dateLabel ? (
               <View style={styles.headerMeta}>
                 {currentSlide.senderName ? (
                   <Text style={styles.headerName} numberOfLines={1}>
@@ -365,21 +468,43 @@ export default function MediaViewerScreen({ route, navigation }) {
 
           {activeUri ? (
             <Pressable
-              onPress={handleDownload}
+              onPress={handleShare}
               hitSlop={10}
               style={styles.iconBtn}
-              accessibilityLabel="Save or share media"
+              accessibilityLabel="Share media"
             >
-              {downloading ? (
+              {sharing ? (
                 <ActivityIndicator size="small" color="#FFFFFF" />
               ) : (
-                <Ionicons name="download-outline" size={22} color="#FFFFFF" />
+                <Ionicons name="share-outline" size={22} color="#FFFFFF" />
               )}
             </Pressable>
           ) : null}
         </View>
       ) : null}
     </View>
+  );
+}
+
+export default function MediaViewerScreen(props) {
+  const [retryKey, setRetryKey] = useState(0);
+  const handleClose = useCallback(() => {
+    try {
+      props.navigation?.goBack?.();
+    } catch {
+      // ignore
+    }
+  }, [props.navigation]);
+
+  return (
+    <ScreenErrorBoundary
+      title="Could not open this file"
+      onClose={handleClose}
+      onRetry={() => setRetryKey((k) => k + 1)}
+      onError={() => logViewerOpen(props.route?.params?.kind || "image", false)}
+    >
+      <MediaViewerContent key={retryKey} {...props} />
+    </ScreenErrorBoundary>
   );
 }
 
@@ -442,14 +567,43 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-  errorBox: {
+  errorCard: {
     alignItems: "center",
     justifyContent: "center",
-    gap: 10,
-    padding: 20,
+    gap: 12,
+    paddingHorizontal: 28,
   },
-  missing: {
-    color: "#CCCCCC",
-    fontSize: 15,
+  errorTitle: {
+    color: "#FFFFFF",
+    fontSize: 16,
+    fontWeight: "600",
+    textAlign: "center",
+  },
+  errorActions: {
+    flexDirection: "row",
+    gap: 12,
+    marginTop: 4,
+  },
+  retryBtn: {
+    backgroundColor: "#2563EB",
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    borderRadius: 10,
+  },
+  retryBtnText: {
+    color: "#FFFFFF",
+    fontSize: 14,
+    fontWeight: "600",
+  },
+  closeBtn: {
+    backgroundColor: "rgba(255,255,255,0.14)",
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    borderRadius: 10,
+  },
+  closeBtnText: {
+    color: "#FFFFFF",
+    fontSize: 14,
+    fontWeight: "600",
   },
 });

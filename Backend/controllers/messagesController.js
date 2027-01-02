@@ -1615,6 +1615,170 @@ const getAudioUrlForGroup = async (req, res) => {
     });
   }
 };
+const TERMINAL_CALL_STATUSES = ["completed", "missed", "declined", "cancelled", "failed"];
+
+async function emitCallMessageRealtime({
+  req,
+  ioOverride = null,
+  messageDoc,
+  conversationType = "dm",
+  isCreate = false,
+} = {}) {
+  const io = ioOverride || req?.app?.get?.("io");
+  const onlineUsers = global.onlineUsers;
+  if (!io || !messageDoc?._id) return;
+
+  const doc = messageDoc;
+  const docId = String(doc._id);
+  const createdAt = doc.createdAt || new Date();
+  const deletedSet = new Set(
+    Array.isArray(doc.deletedFor) ? doc.deletedFor.map(String) : []
+  );
+
+  const orgUsers = await listAuthorizedChatUsers({
+    excludeId: null,
+    orgId: req?.identity?.orgId || "",
+    isGlobalSuper: req?.identity?.globalRole === "super_admin",
+  }).catch(() => []);
+
+  const nameToId = new Map();
+  const idToName = new Map();
+  for (const u of orgUsers || []) {
+    if (!u?._id) continue;
+    const uid = String(u._id);
+    const uname = String(u.username || "").trim();
+    if (uname) nameToId.set(uname.toLowerCase(), uid);
+    idToName.set(uid, uname);
+  }
+
+  const rawParticipants = Array.isArray(doc.users) ? doc.users : [];
+  const participantIds = new Set();
+  for (const entry of rawParticipants) {
+    const raw =
+      entry && typeof entry === "object"
+        ? String(entry.userId || entry._id || "")
+        : String(entry || "");
+    if (!raw) continue;
+    if (/^[0-9a-fA-F]{24}$/.test(raw)) {
+      participantIds.add(raw);
+    } else {
+      const mapped = nameToId.get(raw.trim().toLowerCase());
+      if (mapped) participantIds.add(mapped);
+    }
+  }
+  if (doc.sender) {
+    const sRaw = String(doc.sender);
+    if (/^[0-9a-fA-F]{24}$/.test(sRaw)) participantIds.add(sRaw);
+    else {
+      const mapped = nameToId.get(sRaw.trim().toLowerCase());
+      if (mapped) participantIds.add(mapped);
+    }
+  }
+
+  const convIdForPref =
+    conversationType === "group" && doc.chat ? String(doc.chat) : "";
+  const clearedMap = new Map();
+  if (participantIds.size > 0) {
+    try {
+      const ConversationPreference = require("../models/ConversationPreferenceModel");
+      const prefQuery = {
+        userId: { $in: Array.from(participantIds) },
+        conversationType,
+        clearedAt: { $ne: null },
+      };
+      if (convIdForPref) prefQuery.conversationId = convIdForPref;
+      const prefs = await ConversationPreference.find(prefQuery)
+        .select("userId conversationId clearedAt")
+        .lean();
+      for (const p of prefs || []) {
+        if (p?.userId && p?.clearedAt) {
+          clearedMap.set(
+            `${String(p.userId)}:${String(p.conversationId || "")}`,
+            new Date(p.clearedAt).getTime()
+          );
+        }
+      }
+    } catch {
+      // ignore pref lookup errors
+    }
+  }
+
+  const msgTs = new Date(createdAt).getTime();
+  const senderLower = String(doc.sender || "").trim().toLowerCase();
+  const dmPeerName =
+    conversationType === "dm"
+      ? rawParticipants.find(
+          (u) => typeof u === "string" && u.trim().toLowerCase() !== senderLower
+        ) || ""
+      : "";
+
+  const callUpdatePayload = {
+    id: docId,
+    messageId: docId,
+    messageType: "call",
+    call: doc.call || null,
+    message: doc.message?.text || "",
+    sender: doc.sender || "",
+    to: dmPeerName,
+    ...(doc.chat ? { chatId: String(doc.chat) } : {}),
+    createdAt,
+    date: createdAt,
+  };
+
+  if (isCreate && conversationType === "group" && doc.chat) {
+    io.to(String(doc.chat)).emit("group-msg-receive", {
+      id: docId,
+      message: doc.message?.text || "",
+      messageType: "call",
+      call: doc.call || null,
+      senderName: doc.sender || "Unknown",
+      chatName: doc.chatName || "",
+      sender: nameToId.get(senderLower) || String(doc.sender || ""),
+      chatId: String(doc.chat),
+      date: createdAt,
+      createdAt,
+    });
+  }
+
+  for (const uid of participantIds) {
+    if (deletedSet.has(uid)) continue;
+    const uname = idToName.get(uid) || "";
+    const otherUid =
+      conversationType === "dm"
+        ? Array.from(participantIds).find((id) => id !== uid) || ""
+        : convIdForPref;
+    const clearedTs = clearedMap.get(`${uid}:${otherUid}`) || 0;
+    if (clearedTs && msgTs <= clearedTs) continue;
+
+    if (
+      isCreate &&
+      conversationType === "dm" &&
+      uname.trim().toLowerCase() !== senderLower
+    ) {
+      io.to(`user:${uid}`).emit("msg-recieve", {
+        id: docId,
+        message: doc.message?.text || "",
+        messageType: "call",
+        call: doc.call || null,
+        sender: doc.sender || "",
+        date: createdAt,
+        createdAt,
+      });
+    }
+    io.to(`user:${uid}`).emit("messages:call-updated", callUpdatePayload);
+  }
+
+  if (participantIds.size === 0 && onlineUsers) {
+    for (const uname of rawParticipants) {
+      if (typeof uname !== "string") continue;
+      const sockId = onlineUsers.get(uname);
+      if (sockId) {
+        io.to(sockId).emit("messages:call-updated", callUpdatePayload);
+      }
+    }
+  }
+}
+
 //start voice call api 
 const startCall = async(req, res) => {
   try {
@@ -1636,6 +1800,22 @@ const startCall = async(req, res) => {
       
       if (voiceCall) {
           emitCallLogUpdated({ req, messageDoc: voiceCall }).catch(() => {});
+          emitCallMessageRealtime({
+            req,
+            messageDoc: voiceCall,
+            conversationType: "dm",
+            isCreate: true,
+          }).catch(() => {});
+          try {
+            global.onCallMessageCreated?.({
+              callMessageId: String(voiceCall._id),
+              createdAt: voiceCall.createdAt,
+              callerKey: from,
+              calleeKey: to,
+            });
+          } catch {
+            // watchdog failure must never break a call
+          }
           dispatchDmNotification({
             req,
             toUsername: to,
@@ -1684,6 +1864,22 @@ const startVideoCall = async (req, res) => {
 
     if (videoCall) {
       emitCallLogUpdated({ req, messageDoc: videoCall }).catch(() => {});
+      emitCallMessageRealtime({
+        req,
+        messageDoc: videoCall,
+        conversationType: "dm",
+        isCreate: true,
+      }).catch(() => {});
+      try {
+        global.onCallMessageCreated?.({
+          callMessageId: String(videoCall._id),
+          createdAt: videoCall.createdAt,
+          callerKey: from,
+          calleeKey: to,
+        });
+      } catch {
+        // watchdog failure must never break a call
+      }
       dispatchDmNotification({
         req,
         toUsername: to,
@@ -1718,14 +1914,29 @@ const startGroupCall = async (req, res) => {
     const chat = await Chat.findById(chatId);
 
     const groupVoiceCall = await Messages.create({
-      message: { text: message },
+      message: { text: message || "Voice Call" },
       chat: chatId,
+      chatName: chat?.chatName || "",
       users: chat.users,
       sender: from,
+      messageType: "call",
+      call: {
+        kind: "voice",
+        status: "ringing",
+        startedAt: null,
+        endedAt: null,
+        durationSec: 0,
+      },
     });
 
     if (groupVoiceCall) {
       emitCallLogUpdated({ req, messageDoc: groupVoiceCall }).catch(() => {});
+      emitCallMessageRealtime({
+        req,
+        messageDoc: groupVoiceCall,
+        conversationType: "group",
+        isCreate: true,
+      }).catch(() => {});
       dispatchGroupNotification({
         req,
         chat,
@@ -1762,13 +1973,28 @@ const startGroupVideoCall = async (req, res) => {
     const groupChat = await Chat.findById(chatId);
 
     const groupVideoCall = await Messages.create({
-      message: { text: message },
+      message: { text: message || "Video Call" },
       chat: chatId,
+      chatName: groupChat?.chatName || "",
       users: groupChat.users,
       sender: from,
+      messageType: "call",
+      call: {
+        kind: "video",
+        status: "ringing",
+        startedAt: null,
+        endedAt: null,
+        durationSec: 0,
+      },
     });
     if (groupVideoCall) {
       emitCallLogUpdated({ req, messageDoc: groupVideoCall }).catch(() => {});
+      emitCallMessageRealtime({
+        req,
+        messageDoc: groupVideoCall,
+        conversationType: "group",
+        isCreate: true,
+      }).catch(() => {});
       dispatchGroupNotification({
         req,
         chat: groupChat,
@@ -2198,13 +2424,39 @@ const getRecentChats = async (req, res) => {
     const myUsername = hrmsUser.username;
     const fortyEightHoursAgo = new Date(Date.now() - 48 * 60 * 60 * 1000);
 
+    const myUsernameLower = myUsername.trim().toLowerCase();
+    const buildRecentLastMessage = (doc, isGroupOrChannel = false) => {
+      if (!doc || !doc._id) return null;
+      const deleted = isMessageDeletedForEveryone(doc);
+      const senderStr = String(doc.sender || "").trim();
+      const fromSelf = isGroupOrChannel
+        ? senderStr === String(userId) ||
+          (doc.senderName &&
+            String(doc.senderName).trim().toLowerCase() === myUsernameLower)
+        : senderStr.toLowerCase() === myUsernameLower;
+      return {
+        id: String(doc._id),
+        _id: String(doc._id),
+        message: deleted ? "" : String(doc.message?.text || ""),
+        messageType: deleted ? "text" : doc.messageType || "",
+        messageDetails: deleted ? null : doc.messageDetails || null,
+        call: deleted ? null : doc.call || null,
+        sender: senderStr,
+        senderName: String(doc.senderName || (!isGroupOrChannel ? senderStr : "")),
+        fromSelf,
+        deliveredAt: doc.deliveredAt || null,
+        readAt: doc.readAt || null,
+        isDeletedForEveryone: deleted,
+        createdAt: doc.createdAt,
+        date: doc.createdAt,
+      };
+    };
+
     const dmPromise = Messages.aggregate([
       {
         $match: {
           users: myUsername,
           parentMessageId: null,
-          isDeleted: { $ne: true },
-          isDeletedForEveryone: { $ne: true },
           "deletedFor.userId": { $ne: String(userId) },
           createdAt: { $gte: fortyEightHoursAgo },
           $and: [
@@ -2213,9 +2465,20 @@ const getRecentChats = async (req, res) => {
           ],
         },
       },
+      { $sort: { createdAt: -1, _id: -1 } },
       {
         $project: {
+          _id: 1,
           createdAt: 1,
+          sender: 1,
+          "message.text": 1,
+          messageType: 1,
+          messageDetails: 1,
+          call: 1,
+          deliveredAt: 1,
+          readAt: 1,
+          isDeleted: 1,
+          isDeletedForEveryone: 1,
           otherUser: {
             $first: {
               $filter: {
@@ -2235,19 +2498,12 @@ const getRecentChats = async (req, res) => {
       {
         $group: {
           _id: "$otherUser",
-          lastMessageAt: { $max: "$createdAt" },
+          lastMessageAt: { $first: "$createdAt" },
+          lastDoc: { $first: "$$ROOT" },
         },
       },
       { $sort: { lastMessageAt: -1 } },
-      { $limit: 5 },
-      {
-        $project: {
-          _id: 0,
-          type: { $literal: "dm" },
-          username: "$_id",
-          lastMessageAt: 1,
-        },
-      },
+      { $limit: 20 },
     ]);
 
     const groupPromise = (async () => {
@@ -2272,20 +2528,21 @@ const getRecentChats = async (req, res) => {
         {
           $match: {
             chat: { $in: groupIds },
-            isDeleted: { $ne: true },
-            isDeletedForEveryone: { $ne: true },
+            parentMessageId: null,
             "deletedFor.userId": { $ne: String(userId) },
             createdAt: { $gte: fortyEightHoursAgo },
           },
         },
+        { $sort: { createdAt: -1, _id: -1 } },
         {
           $group: {
             _id: "$chat",
-            lastMessageAt: { $max: "$createdAt" },
+            lastMessageAt: { $first: "$createdAt" },
+            lastDoc: { $first: "$$ROOT" },
           },
         },
         { $sort: { lastMessageAt: -1 } },
-        { $limit: 5 },
+        { $limit: 20 },
       ]);
 
       return groupAgg.map((g) => ({
@@ -2293,22 +2550,78 @@ const getRecentChats = async (req, res) => {
         chatId: String(g._id),
         chatName: nameById.get(String(g._id)) || "",
         lastMessageAt: g.lastMessageAt,
+        lastMessage: buildRecentLastMessage(g.lastDoc, true),
       }));
     })();
 
-    const [dmRecent, groupRecent, clearedMap] = await Promise.all([
+    const channelPromise = (async () => {
+      const userChannels = await Channel.find({
+        isChannel: true,
+        status: { $ne: "rejected" },
+        "participants.user": userId,
+      })
+        .select("_id name")
+        .lean();
+
+      if (!userChannels.length) return [];
+      const channelIds = userChannels.map((c) => c._id);
+      const nameById = new Map(userChannels.map((c) => [String(c._id), c.name]));
+
+      const chAgg = await Messages.aggregate([
+        {
+          $match: {
+            channels: { $in: channelIds },
+            parentMessageId: null,
+            "deletedFor.userId": { $ne: String(userId) },
+            createdAt: { $gte: fortyEightHoursAgo },
+          },
+        },
+        { $sort: { createdAt: -1, _id: -1 } },
+        {
+          $group: {
+            _id: "$channels",
+            lastMessageAt: { $first: "$createdAt" },
+            lastDoc: { $first: "$$ROOT" },
+          },
+        },
+        { $sort: { lastMessageAt: -1 } },
+        { $limit: 20 },
+      ]);
+
+      return chAgg.map((c) => ({
+        type: "channel",
+        channelId: String(c._id),
+        channelName: nameById.get(String(c._id)) || "",
+        lastMessageAt: c.lastMessageAt,
+        lastMessage: buildRecentLastMessage(c.lastDoc, true),
+      }));
+    })();
+
+    const [dmRecentRaw, groupRecent, channelRecent, clearedMap] = await Promise.all([
       dmPromise,
       groupPromise,
+      channelPromise,
       getClearedAtMap(userId),
     ]);
 
-    let recentCandidates = [...dmRecent, ...groupRecent];
+    const dmRecent = dmRecentRaw.map((d) => ({
+      type: "dm",
+      username: d._id,
+      lastMessageAt: d.lastMessageAt,
+      lastMessage: buildRecentLastMessage(d.lastDoc, false),
+    }));
+
+    let recentCandidates = [...dmRecent, ...groupRecent, ...channelRecent];
     if (clearedMap.size > 0) {
       const dmNames = dmRecent.map((d) => d.username).filter(Boolean);
       const dmResolvedMap = dmNames.length > 0 ? await resolveSenders(dmNames, { actorId: userId }) : new Map();
       recentCandidates = recentCandidates.filter((item) => {
         if (item.type === "group") {
           const clearedAt = clearedMap.get(`group:${item.chatId}`);
+          return !clearedAt || new Date(item.lastMessageAt) > clearedAt;
+        }
+        if (item.type === "channel") {
+          const clearedAt = clearedMap.get(`channel:${item.channelId}`);
           return !clearedAt || new Date(item.lastMessageAt) > clearedAt;
         }
         const resolved = dmResolvedMap.get(String(item.username || "").trim());
@@ -2319,7 +2632,7 @@ const getRecentChats = async (req, res) => {
 
     const recent = recentCandidates
       .sort((a, b) => new Date(b.lastMessageAt) - new Date(a.lastMessageAt))
-      .slice(0, 5);
+      .slice(0, 20);
 
     return res.status(200).json({ status: true, data: recent });
   } catch (error) {
@@ -2516,6 +2829,121 @@ const markMessagesRead = async (req, res) => {
   }
 };
 
+async function finalizeCallMessageById({
+  id,
+  status = "completed",
+  startedAt = null,
+  endedAt = null,
+  durationSec = 0,
+  req = null,
+  io = null,
+} = {}) {
+  if (!id || !mongoose.isValidObjectId(id)) return null;
+  const allowedStatuses = ["completed", "missed", "declined", "cancelled", "failed"];
+  const safeStatus = allowedStatuses.includes(status) ? status : "completed";
+
+  const existing = await Messages.findById(id).lean();
+  if (!existing) return null;
+
+  if (existing.call?.status && TERMINAL_CALL_STATUSES.includes(existing.call.status)) {
+    try {
+      global.onCallMessageFinalized?.(String(id));
+    } catch {
+      // ignore
+    }
+    return { doc: existing, alreadyFinalized: true };
+  }
+
+  const startMs = startedAt ? Date.parse(startedAt) : NaN;
+  const endMs = endedAt ? Date.parse(endedAt) : Date.now();
+  const computedDuration =
+    Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs
+      ? Math.round((endMs - startMs) / 1000)
+      : Math.max(0, Number(durationSec) || 0);
+
+  const nextCall = {
+    kind:
+      existing.call?.kind ||
+      (/video/i.test(existing.message?.text || "") ? "video" : "voice"),
+    status: safeStatus,
+    startedAt: Number.isFinite(startMs) ? new Date(startMs) : existing.call?.startedAt || null,
+    endedAt: Number.isFinite(endMs) ? new Date(endMs) : new Date(),
+    durationSec: safeStatus === "completed" ? Math.min(4 * 3600, computedDuration) : 0,
+  };
+
+  const updated = await Messages.findOneAndUpdate(
+    {
+      _id: id,
+      "call.status": { $nin: TERMINAL_CALL_STATUSES },
+    },
+    {
+      $set: {
+        messageType: "call",
+        call: nextCall,
+      },
+    },
+    { new: true }
+  ).lean();
+
+  try {
+    global.onCallMessageFinalized?.(String(id));
+  } catch {
+    // ignore
+  }
+
+  if (!updated) {
+    const latest = await Messages.findById(id).lean();
+    return { doc: latest || existing, alreadyFinalized: true };
+  }
+
+  const activeIo = io || req?.app?.get?.("io");
+  const convType = updated.chat ? "group" : "dm";
+  if (activeIo) {
+    emitCallMessageRealtime({
+      req,
+      ioOverride: activeIo,
+      messageDoc: updated,
+      conversationType: convType,
+      isCreate: false,
+    }).catch(() => {});
+
+    if (safeStatus === "missed" && !updated.chat && !updated.channels && Array.isArray(updated.users)) {
+      try {
+        const orgUsers = await listAuthorizedChatUsers({
+          excludeId: null,
+          orgId: req?.identity?.orgId || "",
+          isGlobalSuper: req?.identity?.globalRole === "super_admin",
+        }).catch(() => []);
+        const nameToId = new Map(
+          (orgUsers || []).map((u) => [String(u.username || "").trim().toLowerCase(), String(u._id)])
+        );
+        const callerLower = String(updated.sender || "").trim().toLowerCase();
+        const calleeName = updated.users.find(
+          (u) => u && String(u).trim().toLowerCase() !== callerLower
+        );
+        const calleeId = calleeName
+          ? nameToId.get(String(calleeName).trim().toLowerCase())
+          : "";
+        const callerId = callerLower ? nameToId.get(callerLower) || "" : "";
+        if (calleeId) {
+          sendFcmMissedCall({
+            calleeId,
+            callType: updated.call?.kind || "voice",
+            callerName: updated.sender || "Someone",
+            conversationId: callerId,
+          }).catch(() => {});
+        }
+      } catch {
+        // fire-and-forget
+      }
+    }
+
+    emitCallLogUpdated({ req, messageDoc: updated }).catch(() => {});
+  }
+
+  return { doc: updated, alreadyFinalized: false };
+}
+
 const finalizeCallMessage = async (req, res) => {
   try {
     const userId = req.identity?.subjectId || req.user?.id;
@@ -2526,8 +2954,6 @@ const finalizeCallMessage = async (req, res) => {
 
     const { id } = req.params;
     const { status, startedAt, endedAt, durationSec } = req.body || {};
-    const allowedStatuses = ["completed", "missed", "declined", "cancelled", "failed"];
-    const safeStatus = allowedStatuses.includes(status) ? status : "completed";
 
     const existing = await Messages.findById(id).lean();
     if (!existing) {
@@ -2541,102 +2967,22 @@ const finalizeCallMessage = async (req, res) => {
       return res.status(403).json({ status: false, msg: "Forbidden" });
     }
 
-    const TERMINAL_CALL_STATUSES = ["completed", "missed", "declined", "cancelled", "failed"];
-    if (existing.call?.status && TERMINAL_CALL_STATUSES.includes(existing.call.status)) {
-      return res.status(200).json({ status: true, data: existing, alreadyFinalized: true });
+    const result = await finalizeCallMessageById({
+      id,
+      status,
+      startedAt,
+      endedAt,
+      durationSec,
+      req,
+    });
+    if (!result?.doc) {
+      return res.status(404).json({ status: false, msg: "Call message not found" });
     }
-
-    const startMs = startedAt ? Date.parse(startedAt) : NaN;
-    const endMs = endedAt ? Date.parse(endedAt) : Date.now();
-    const computedDuration =
-      Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs
-        ? Math.round((endMs - startMs) / 1000)
-        : Math.max(0, Number(durationSec) || 0);
-
-    const nextCall = {
-      kind: existing.call?.kind || (/video/i.test(existing.message?.text || "") ? "video" : "voice"),
-      status: safeStatus,
-      startedAt: Number.isFinite(startMs) ? new Date(startMs) : existing.call?.startedAt || null,
-      endedAt: Number.isFinite(endMs) ? new Date(endMs) : new Date(),
-      durationSec: safeStatus === "completed" ? computedDuration : 0,
-    };
-
-    const updated = await Messages.findOneAndUpdate(
-      {
-        _id: id,
-        "call.status": { $nin: TERMINAL_CALL_STATUSES },
-      },
-      {
-        $set: {
-          messageType: "call",
-          call: nextCall,
-        },
-      },
-      { new: true }
-    ).lean();
-
-    if (!updated) {
-      const latest = await Messages.findById(id).lean();
-      return res.status(200).json({ status: true, data: latest || existing, alreadyFinalized: true });
-    }
-
-    const io = req.app?.get("io");
-    const onlineUsers = global.onlineUsers;
-    const callUpdatePayload = {
-      id: String(updated._id),
-      messageId: String(updated._id),
-      messageType: "call",
-      call: updated.call,
-    };
-    if (io && Array.isArray(updated.users)) {
-      const orgUsers = await listAuthorizedChatUsers({
-        excludeId: null,
-        orgId: req.identity?.orgId || "",
-        isGlobalSuper: req.identity?.globalRole === "super_admin",
-      }).catch(() => []);
-      const nameToId = new Map(
-        (orgUsers || []).map((u) => [String(u.username || "").trim().toLowerCase(), String(u._id)])
-      );
-      for (const uname of updated.users) {
-        const uid = nameToId.get(String(uname || "").trim().toLowerCase());
-        if (uid) {
-          io.to(`user:${uid}`).emit("messages:call-updated", callUpdatePayload);
-        } else if (onlineUsers) {
-          const sockId = onlineUsers.get(uname);
-          if (sockId) {
-            io.to(sockId).emit("messages:call-updated", callUpdatePayload);
-          }
-        }
-      }
-
-      if (safeStatus === "missed" && !updated.chat && !updated.channels) {
-        try {
-          const callerLower = String(updated.sender || "").trim().toLowerCase();
-          const calleeName = updated.users.find(
-            (u) => u && String(u).trim().toLowerCase() !== callerLower
-          );
-          const calleeId = calleeName
-            ? nameToId.get(String(calleeName).trim().toLowerCase())
-            : "";
-          const callerId = callerLower ? nameToId.get(callerLower) || "" : "";
-          if (calleeId) {
-            sendFcmMissedCall({
-              calleeId,
-              callType: updated.call?.kind || "voice",
-              callerName: updated.sender || "Someone",
-              conversationId: callerId,
-            }).catch(() => {});
-          }
-        } catch {
-          // fire-and-forget
-        }
-      }
-    }
-
-    if (io) {
-      emitCallLogUpdated({ req, messageDoc: updated }).catch(() => {});
-    }
-    return res.status(200).json({ status: true, data: updated });
+    return res.status(200).json({
+      status: true,
+      data: result.doc,
+      ...(result.alreadyFinalized ? { alreadyFinalized: true } : {}),
+    });
   } catch (error) {
     console.error("finalizeCallMessage error:", error.message);
     return res.status(500).json({ status: false, msg: "Server error" });
@@ -4126,6 +4472,7 @@ module.exports = {
   markMessagesDelivered,
   markMessagesRead,
   finalizeCallMessage,
+  finalizeCallMessageById,
   getMsgHistory,
   getAdminConversations,
   getAdminConversationMessages,

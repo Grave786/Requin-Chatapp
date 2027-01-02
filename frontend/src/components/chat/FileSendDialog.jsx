@@ -153,6 +153,7 @@ export function FileSendDialog({
     });
 
     setItems(nextItems);
+    setCaption(String(files?.initialCaption || ""));
     setTimeout(() => captionRef.current?.focus(), 20);
 
     return () => {

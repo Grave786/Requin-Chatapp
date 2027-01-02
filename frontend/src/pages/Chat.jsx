@@ -239,6 +239,9 @@ export default function Chat() {
   const lastInboundBytesRef = useRef(0);
   const staleStatsCountRef = useRef(0);
   const pendingAcceptRef = useRef(false);
+  const activeCallIdRef = useRef("");
+  const callerPeerIdRef = useRef("");
+  const fallbackCallTimerRef = useRef(null);
   const finalizedRef = useRef(false);
   const endingGuardRef = useRef(false);
   const pendingEndEmitRef = useRef(null);
@@ -658,6 +661,18 @@ export default function Chat() {
           String(fromName).trim().toLowerCase()
       );
       finalizedRef.current = false;
+      activeCallIdRef.current = String(
+        payload?.callId || payload?.callMessageId || ""
+      ).trim();
+      callerPeerIdRef.current =
+        typeof payload?.callerPeerId === "string"
+          ? payload.callerPeerId.trim()
+          : "";
+      console.log(
+        `[call] step=incoming role=callee platform=web callId=${
+          activeCallIdRef.current || "none"
+        } type=${type}`
+      );
       setRemoteMuted(false);
       setRemoteCameraOff(false);
       setCallType(type);
@@ -882,10 +897,22 @@ export default function Chat() {
       }
     };
 
-    const handleRemoteCallAccepted = ({ from, peerId } = {}) => {
+    const handleRemoteCallAccepted = ({ from, peerId, callId } = {}) => {
       if (callStateRef.current !== "outgoing" && callStateRef.current !== "ringing") {
         return;
       }
+      if (
+        callId &&
+        activeCallIdRef.current &&
+        String(callId) !== activeCallIdRef.current
+      ) {
+        return;
+      }
+      console.log(
+        `[call] step=accepted role=caller platform=web callId=${
+          callId || activeCallIdRef.current || "none"
+        } hasPeerId=${Boolean(peerId)}`
+      );
       stopCallSounds();
       if (inviteAckTimerRef.current) {
         clearTimeout(inviteAckTimerRef.current);
@@ -911,6 +938,7 @@ export default function Chat() {
               sock.emit(t === "voice" ? "end-voice-call" : "end-video-call", {
                 from: username,
                 to: p.username,
+                ...(activeCallIdRef.current ? { callId: activeCallIdRef.current } : {}),
               });
             }
             toast.error("Connection failed", { toastId: "call-conn-failed" });
@@ -929,13 +957,19 @@ export default function Chat() {
           : "";
 
       const placeMediaCall = () => {
-        if (!peerRef.current || !targetPeerId || !localStreamRef.current) return;
+        if (!peerRef.current || peerRef.current.destroyed || !targetPeerId || !localStreamRef.current) return;
+        console.log(
+          `[call] step=peercall role=caller platform=web callId=${
+            activeCallIdRef.current || "none"
+          }`
+        );
         const mediaCall = peerRef.current.call(targetPeerId, localStreamRef.current, {
           metadata: {
             callType: type,
             callerId: userDetails?._id || "",
             callerName: username || "",
             callerAvatar: userDetails?.profilePicture || "",
+            ...(activeCallIdRef.current ? { callId: activeCallIdRef.current } : {}),
           },
         });
         if (mediaCall) {
@@ -945,31 +979,6 @@ export default function Chat() {
 
       if (!activeMediaCallRef.current && targetPeerId && localStreamRef.current) {
         placeMediaCall();
-        if (callRetryTimerRef.current) {
-          clearTimeout(callRetryTimerRef.current);
-        }
-        callRetryTimerRef.current = setTimeout(() => {
-          callRetryTimerRef.current = null;
-          if (callStateRef.current !== "connecting") return;
-          const existing = activeMediaCallRef.current;
-          const pc = existing?.peerConnection;
-          const connected =
-            pc &&
-            (pc.iceConnectionState === "connected" ||
-              pc.iceConnectionState === "completed" ||
-              pc.connectionState === "connected");
-          if (!connected) {
-            if (existing) {
-              try {
-                existing.close();
-              } catch {
-                // ignore
-              }
-              activeMediaCallRef.current = null;
-            }
-            placeMediaCall();
-          }
-        }, 2000);
       }
     };
 
@@ -1140,8 +1149,14 @@ export default function Chat() {
     try {
       stopRingtone();
       activeCallMessageIdRef.current = null;
+      activeCallIdRef.current = "";
+      callerPeerIdRef.current = "";
       callConnectedAtRef.current = null;
       pendingAcceptRef.current = false;
+      if (fallbackCallTimerRef.current) {
+        clearTimeout(fallbackCallTimerRef.current);
+        fallbackCallTimerRef.current = null;
+      }
       if (noAnswerTimerRef.current) {
         clearTimeout(noAnswerTimerRef.current);
         noAnswerTimerRef.current = null;
@@ -1261,6 +1276,15 @@ export default function Chat() {
       }
 
       mediaCall.on("stream", (stream) => {
+        console.log(
+          `[call] step=connected role=${
+            callerPeerIdRef.current ? "callee" : "caller"
+          } platform=web`
+        );
+        if (fallbackCallTimerRef.current) {
+          clearTimeout(fallbackCallTimerRef.current);
+          fallbackCallTimerRef.current = null;
+        }
         if (noAnswerTimerRef.current) {
           clearTimeout(noAnswerTimerRef.current);
           noAnswerTimerRef.current = null;
@@ -1458,13 +1482,47 @@ export default function Chat() {
           return;
         }
 
-        const type = meta.callType === "video" ? "video" : "voice";
+        if (callStateRef.current === "connected" && activeMediaCallRef.current) {
+          try {
+            incomingCall.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+
+        const expectedPeer = callPeerRef.current;
+        const expectedCallerId = expectedPeer?._id ? String(expectedPeer._id) : "";
+        const metaCallerId = meta.callerId ? String(meta.callerId) : "";
+        const matchesPeer =
+          !expectedCallerId ||
+          !metaCallerId ||
+          expectedCallerId === metaCallerId ||
+          (callerPeerIdRef.current && incomingCall.peer === callerPeerIdRef.current);
 
         if (
           (callStateRef.current === "connecting" || pendingAcceptRef.current) &&
-          localStreamRef.current
+          localStreamRef.current &&
+          matchesPeer
         ) {
           pendingAcceptRef.current = false;
+          if (fallbackCallTimerRef.current) {
+            clearTimeout(fallbackCallTimerRef.current);
+            fallbackCallTimerRef.current = null;
+          }
+          if (activeMediaCallRef.current && activeMediaCallRef.current !== incomingCall) {
+            try {
+              activeMediaCallRef.current.close();
+            } catch {
+              // ignore
+            }
+            activeMediaCallRef.current = null;
+          }
+          console.log(
+            `[call] step=answer role=${
+              callerPeerIdRef.current ? "callee" : "caller"
+            } platform=web`
+          );
           incomingCall.answer(localStreamRef.current);
           attachMediaCallEvents(incomingCall, type);
           return;
@@ -1473,6 +1531,18 @@ export default function Chat() {
         incomingMediaCallRef.current = incomingCall;
         if (callStateRef.current === "idle") {
           finalizedRef.current = false;
+      activeCallIdRef.current = String(
+        payload?.callId || payload?.callMessageId || ""
+      ).trim();
+      callerPeerIdRef.current =
+        typeof payload?.callerPeerId === "string"
+          ? payload.callerPeerId.trim()
+          : "";
+      console.log(
+        `[call] step=incoming role=callee platform=web callId=${
+          activeCallIdRef.current || "none"
+        } type=${type}`
+      );
       setRemoteMuted(false);
       setRemoteCameraOff(false);
       setCallType(type);
@@ -1585,6 +1655,18 @@ export default function Chat() {
       }
 
       finalizedRef.current = false;
+      activeCallIdRef.current = String(
+        payload?.callId || payload?.callMessageId || ""
+      ).trim();
+      callerPeerIdRef.current =
+        typeof payload?.callerPeerId === "string"
+          ? payload.callerPeerId.trim()
+          : "";
+      console.log(
+        `[call] step=incoming role=callee platform=web callId=${
+          activeCallIdRef.current || "none"
+        } type=${type}`
+      );
       setRemoteMuted(false);
       setRemoteCameraOff(false);
       setCallType(type);
@@ -1603,6 +1685,11 @@ export default function Chat() {
 
         const eventName =
           type === "voice" ? "outgoing-voice-call" : "outgoing-video-call";
+        const clientCallId = `${userDetails._id}:${Date.now()}:${Math.random()
+          .toString(36)
+          .slice(2, 8)}`;
+        activeCallIdRef.current = clientCallId;
+        callerPeerIdRef.current = "";
         let acked = false;
         inviteAckTimerRef.current = setTimeout(() => {
           if (!acked && callStateRef.current === "outgoing") {
@@ -1612,15 +1699,29 @@ export default function Chat() {
           }
         }, 5000);
 
+        console.log(
+          `[call] step=invite role=caller platform=web callId=${clientCallId} type=${type}`
+        );
         socket.current?.emit(
           eventName,
           {
             from: userDetails.username,
             to: target.username,
+            toUserId: String(target._id),
             profilePicture: userDetails.profilePicture || "",
+            callId: clientCallId,
+            callerPeerId: getMyPeerId(),
           },
           (ack) => {
             acked = true;
+            if (ack?.callId) {
+              activeCallIdRef.current = String(ack.callId);
+            }
+            console.log(
+              `[call] step=ack role=caller platform=web callId=${
+                activeCallIdRef.current || clientCallId
+              } ok=${Boolean(ack?.ok)} delivered=${Boolean(ack?.delivered)}`
+            );
             if (inviteAckTimerRef.current) {
               clearTimeout(inviteAckTimerRef.current);
               inviteAckTimerRef.current = null;
@@ -1720,19 +1821,60 @@ export default function Chat() {
       setLocalStream(stream);
 
       if (peer?.username) {
+        console.log(
+          `[call] step=accept role=callee platform=web callId=${
+            activeCallIdRef.current || "none"
+          }`
+        );
         socket.current?.emit("accept-incoming-call", {
           to: peer.username,
           callType: type,
           peerId: getMyPeerId(),
+          ...(activeCallIdRef.current ? { callId: activeCallIdRef.current } : {}),
         });
       }
 
       if (incomingMediaCallRef.current) {
+        console.log("[call] step=answer role=callee platform=web");
         incomingMediaCallRef.current.answer(stream);
         attachMediaCallEvents(incomingMediaCallRef.current, type);
         incomingMediaCallRef.current = null;
       } else {
         pendingAcceptRef.current = true;
+        if (callerPeerIdRef.current && !fallbackCallTimerRef.current) {
+          const targetCallerPeer = callerPeerIdRef.current;
+          fallbackCallTimerRef.current = setTimeout(() => {
+            fallbackCallTimerRef.current = null;
+            if (
+              callStateRef.current !== "connecting" ||
+              activeMediaCallRef.current ||
+              !localStreamRef.current ||
+              !peerRef.current ||
+              peerRef.current.destroyed
+            ) {
+              return;
+            }
+            console.log("[call] step=peercall role=callee platform=web");
+            const fallbackCall = peerRef.current.call(
+              targetCallerPeer,
+              localStreamRef.current,
+              {
+                metadata: {
+                  callType: type,
+                  callerId: userDetails?._id || "",
+                  callerName: userDetails?.username || "",
+                  ...(activeCallIdRef.current
+                    ? { callId: activeCallIdRef.current }
+                    : {}),
+                  isFallback: true,
+                },
+              }
+            );
+            if (fallbackCall) {
+              attachMediaCallEvents(fallbackCall, type);
+            }
+          }, 4000);
+        }
       }
     } catch (err) {
       stopAllMediaTracks();

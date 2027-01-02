@@ -1,8 +1,160 @@
 import apiClient from "./client";
-import { formatMessagePreview, toId } from "../utils/format";
+import { formatMessagePreview, resolveSenderName, toId } from "../utils/format";
+import { getNewestCachedMessage } from "../utils/messageCache";
 import { set as setPersistent, TTL_PEOPLE_MS } from "../utils/persistentCache";
 
 const UNKNOWN_MEMBER = "Unknown member";
+
+export function toTimestamp(dateValue) {
+  if (!dateValue) return 0;
+  const t = new Date(dateValue).getTime();
+  return Number.isFinite(t) ? t : 0;
+}
+
+export function buildLastMessageFromMessage(msg, currentUserId = "") {
+  if (!msg || typeof msg !== "object") return null;
+  const uid = toId(currentUserId);
+  const id = toId(msg.id || msg.Id || msg._id || msg.tempId || "");
+  const createdAt = msg.date || msg.createdAt || null;
+  const isDeleted = Boolean(msg.isDeletedForEveryone || msg.isDeleted);
+  const senderId = toId(msg.sender?.id || msg.sender?._id || msg.sender);
+  const fromSelf = Boolean(msg.fromSelf) || Boolean(uid && senderId && senderId === uid);
+  const senderName = !fromSelf
+    ? resolveSenderName(msg.sender || msg.senderName)
+    : "";
+  const messageType = msg.messageType || (msg.call?.kind ? "call" : "");
+  const messageDetails = msg.messageDetails || null;
+  const rawText =
+    typeof msg.message === "string"
+      ? msg.message
+      : msg.message?.text || "";
+  const preview = isDeleted
+    ? "This message was deleted"
+    : formatMessagePreview(rawText, messageDetails, messageType);
+
+  return {
+    lastMessageId: id,
+    lastMessagePreview: preview,
+    lastMessageType: isDeleted ? "text" : messageType,
+    lastMessageDetails: isDeleted ? null : messageDetails,
+    lastMessageAt: createdAt,
+    lastMessageFromSelf: fromSelf,
+    lastMessageSenderName:
+      senderName && senderName !== UNKNOWN_MEMBER ? senderName : "",
+    lastMessageDelivered: Boolean(msg.deliveredAt || msg.readAt),
+    lastMessageRead: Boolean(msg.readAt),
+    lastMessageDeleted: isDeleted,
+  };
+}
+
+function applyLastMessageFields(base, source) {
+  if (!source) return base;
+  return {
+    ...base,
+    lastMessageId: source.lastMessageId ?? base.lastMessageId ?? "",
+    lastMessagePreview: source.lastMessagePreview ?? "",
+    lastMessageType: source.lastMessageType ?? "",
+    lastMessageDetails: source.lastMessageDetails ?? null,
+    lastMessageAt: source.lastMessageAt ?? null,
+    lastMessageFromSelf: Boolean(source.lastMessageFromSelf),
+    lastMessageSenderName: source.lastMessageSenderName ?? "",
+    lastMessageDelivered: Boolean(source.lastMessageDelivered),
+    lastMessageRead: Boolean(source.lastMessageRead),
+    lastMessageDeleted: Boolean(source.lastMessageDeleted),
+  };
+}
+
+export function pickNewestLastMessage(currentItem, candidate, { forceReplace = false } = {}) {
+  if (!candidate) return currentItem;
+  if (!currentItem) return candidate;
+  if (forceReplace) {
+    return applyLastMessageFields(currentItem, candidate);
+  }
+
+  const curId = String(currentItem.lastMessageId || "");
+  const candId = String(candidate.lastMessageId || "");
+  const curHasPreview = Boolean(currentItem.lastMessagePreview);
+  const candHasPreview = Boolean(candidate.lastMessagePreview);
+
+  const curTs = toTimestamp(currentItem.lastMessageAt);
+  const candTs = toTimestamp(candidate.lastMessageAt);
+
+  if (!curHasPreview && candHasPreview) {
+    return applyLastMessageFields(currentItem, candidate);
+  }
+  if (curHasPreview && !candHasPreview && candTs <= curTs) {
+    return currentItem;
+  }
+
+  if (candTs > curTs) {
+    return applyLastMessageFields(currentItem, candidate);
+  }
+  if (candTs < curTs) {
+    return currentItem;
+  }
+
+  // Equal timestamps: never let an older id replace a newer id
+  if (curId && candId && curId === candId) {
+    return applyLastMessageFields(currentItem, {
+      ...currentItem,
+      ...candidate,
+      lastMessageDelivered: Boolean(
+        currentItem.lastMessageDelivered || candidate.lastMessageDelivered
+      ),
+      lastMessageRead: Boolean(
+        currentItem.lastMessageRead || candidate.lastMessageRead
+      ),
+      lastMessageDeleted: Boolean(
+        currentItem.lastMessageDeleted || candidate.lastMessageDeleted
+      ),
+    });
+  }
+  if (curId.startsWith("temp-") && candId && !candId.startsWith("temp-")) {
+    return applyLastMessageFields(currentItem, candidate);
+  }
+  if (
+    /^[0-9a-fA-F]{24}$/.test(curId) &&
+    /^[0-9a-fA-F]{24}$/.test(candId)
+  ) {
+    return candId > curId
+      ? applyLastMessageFields(currentItem, candidate)
+      : currentItem;
+  }
+
+  return curHasPreview ? currentItem : applyLastMessageFields(currentItem, candidate);
+}
+
+export function mergeConversationLists(prevList = [], nextList = [], sessionMap = null) {
+  const prevByKey = new Map();
+  for (const item of prevList || []) {
+    if (item?.key) prevByKey.set(item.key, item);
+  }
+  return (nextList || []).map((item) => {
+    let merged = item;
+    const prev = prevByKey.get(item.key);
+    if (prev) {
+      merged = pickNewestLastMessage(prev, merged);
+      merged = {
+        ...item,
+        lastMessageId: merged.lastMessageId,
+        lastMessagePreview: merged.lastMessagePreview,
+        lastMessageType: merged.lastMessageType,
+        lastMessageDetails: merged.lastMessageDetails,
+        lastMessageAt: merged.lastMessageAt,
+        lastMessageFromSelf: merged.lastMessageFromSelf,
+        lastMessageSenderName: merged.lastMessageSenderName,
+        lastMessageDelivered: merged.lastMessageDelivered,
+        lastMessageRead: merged.lastMessageRead,
+        lastMessageDeleted: merged.lastMessageDeleted,
+      };
+    }
+    const sess = sessionMap?.get(item.key);
+    if (sess) {
+      merged = pickNewestLastMessage(merged, sess);
+    }
+    return merged;
+  });
+}
 
 async function fetchAllPagesUsers(uid) {
   const all = [];
@@ -113,11 +265,14 @@ export async function fetchConversations({ userId, role = "user" } = {}) {
 
   const recentByDmUsername = new Map();
   const recentByGroupId = new Map();
+  const recentByChannelId = new Map();
   for (const r of recentList) {
     if (r?.type === "dm" && r.username) {
-      recentByDmUsername.set(String(r.username).trim().toLowerCase(), r.lastMessageAt);
+      recentByDmUsername.set(String(r.username).trim().toLowerCase(), r);
     } else if (r?.type === "group" && r.chatId) {
-      recentByGroupId.set(toId(r.chatId), r.lastMessageAt);
+      recentByGroupId.set(toId(r.chatId), r);
+    } else if (r?.type === "channel" && r.channelId) {
+      recentByChannelId.set(toId(r.channelId), r);
     }
   }
 
@@ -138,27 +293,44 @@ export async function fetchConversations({ userId, role = "user" } = {}) {
     const full = [u.firstName, u.lastName].filter(Boolean).join(" ").trim();
     const title = String(u.username || u.name || full || "").trim() || UNKNOWN_MEMBER;
     const unameLower = title.toLowerCase();
+    const recentDm = recentByDmUsername.get(unameLower);
     const lastNotif = latestNotifByConv.get(id);
     const lastActivity =
-      recentByDmUsername.get(unameLower) ||
+      recentDm?.lastMessageAt ||
       lastNotif?.createdAt ||
       u.updatedAt ||
       null;
     const unreadCount =
       unreadByConv.get(id) || unreadByConv.get(`name:${unameLower}`) || 0;
 
-    items.push({
+    let dmItem = {
       key: `dm:${id}`,
       conversationId: id,
       type: "dm",
       title,
       avatar: u.profilePicture || "",
+      lastMessageId: toId(lastNotif?.messageId || lastNotif?._id || ""),
       lastMessagePreview: lastNotif?.preview || "",
+      lastMessageType: lastNotif?.type || "",
+      lastMessageDetails: null,
       lastMessageFromSelf: false,
+      lastMessageSenderName: "",
+      lastMessageDelivered: false,
+      lastMessageRead: false,
+      lastMessageDeleted: false,
       lastMessageAt: lastActivity,
       unreadCount,
       raw: u,
-    });
+    };
+    if (recentDm?.lastMessage) {
+      dmItem = pickNewestLastMessage(
+        dmItem,
+        buildLastMessageFromMessage(recentDm.lastMessage, uid)
+      );
+    }
+    const cachedMsg = getNewestCachedMessage(uid, id);
+    const cachedCandidate = buildLastMessageFromMessage(cachedMsg, uid);
+    items.push(pickNewestLastMessage(dmItem, cachedCandidate));
   }
 
   for (const g of rawGroups) {
@@ -170,31 +342,65 @@ export async function fetchConversations({ userId, role = "user" } = {}) {
     groupCount += 1;
 
     const latest = g.latestMessage;
-    const latestText =
-      typeof latest === "object"
-        ? formatMessagePreview(latest?.message?.text, latest?.messageDetails, latest?.messageType)
+    const latestIsObj = latest && typeof latest === "object";
+    const latestDeleted = Boolean(
+      latestIsObj && (latest.isDeletedForEveryone || latest.isDeleted)
+    );
+    const latestText = latestIsObj
+      ? latestDeleted
+        ? "This message was deleted"
+        : formatMessagePreview(latest?.message?.text, latest?.messageDetails, latest?.messageType)
+      : "";
+    const latestSenderId = latestIsObj ? toId(latest?.sender) : "";
+    const latestFromSelf = Boolean(latestSenderId && latestSenderId === uid);
+    const latestSenderName =
+      latestIsObj && !latestFromSelf
+        ? resolveSenderName(latest?.senderName || latest?.sender)
         : "";
-    const latestSenderId = typeof latest === "object" ? toId(latest?.sender) : "";
     const lastNotif = latestNotifByConv.get(id);
 
-    items.push({
+    const recentGroup = recentByGroupId.get(id);
+    let groupItem = {
       key: `group:${id}`,
       conversationId: id,
       type: "group",
       title: g.chatName || "Unnamed Group",
       avatar: "",
+      lastMessageId: latestIsObj
+        ? toId(latest._id || latest.id)
+        : toId(lastNotif?.messageId || lastNotif?._id || ""),
       lastMessagePreview: latestText || lastNotif?.preview || "",
-      lastMessageFromSelf: Boolean(latestSenderId && latestSenderId === uid),
+      lastMessageType: latestIsObj ? latest?.messageType || "" : "",
+      lastMessageDetails: latestIsObj ? latest?.messageDetails || null : null,
+      lastMessageFromSelf: latestFromSelf,
+      lastMessageSenderName:
+        latestSenderName && latestSenderName !== UNKNOWN_MEMBER
+          ? latestSenderName
+          : !latestFromSelf && !latestText && lastNotif?.senderName
+          ? lastNotif.senderName
+          : "",
+      lastMessageDelivered: Boolean(latestIsObj && (latest?.deliveredAt || latest?.readAt)),
+      lastMessageRead: Boolean(latestIsObj && latest?.readAt),
+      lastMessageDeleted: latestDeleted,
       lastMessageAt:
-        recentByGroupId.get(id) ||
-        (typeof latest === "object" ? latest?.createdAt : null) ||
+        (latestIsObj ? latest?.createdAt : null) ||
+        recentGroup?.lastMessageAt ||
         lastNotif?.createdAt ||
         g.updatedAt ||
         g.createdAt ||
         null,
       unreadCount: unreadByConv.get(id) || 0,
       raw: g,
-    });
+    };
+    if (recentGroup?.lastMessage) {
+      groupItem = pickNewestLastMessage(
+        groupItem,
+        buildLastMessageFromMessage(recentGroup.lastMessage, uid)
+      );
+    }
+    const cachedMsg = getNewestCachedMessage(uid, id);
+    const cachedCandidate = buildLastMessageFromMessage(cachedMsg, uid);
+    items.push(pickNewestLastMessage(groupItem, cachedCandidate));
   }
 
   for (const ch of rawChannels) {
@@ -205,18 +411,40 @@ export async function fetchConversations({ userId, role = "user" } = {}) {
     channelCount += 1;
     const lastNotif = latestNotifByConv.get(id);
 
-    items.push({
+    const recentCh = recentByChannelId.get(id);
+    let channelItem = {
       key: `channel:${id}`,
       conversationId: id,
       type: "channel",
       title: ch.name || "Unnamed Channel",
       avatar: "",
+      lastMessageId: toId(lastNotif?.messageId || lastNotif?._id || ""),
       lastMessagePreview: lastNotif?.preview || ch.description || "",
+      lastMessageType: "",
+      lastMessageDetails: null,
       lastMessageFromSelf: false,
-      lastMessageAt: lastNotif?.createdAt || ch.updatedAt || ch.createdAt || null,
+      lastMessageSenderName: lastNotif?.senderName || "",
+      lastMessageDelivered: false,
+      lastMessageRead: false,
+      lastMessageDeleted: false,
+      lastMessageAt:
+        recentCh?.lastMessageAt ||
+        lastNotif?.createdAt ||
+        ch.updatedAt ||
+        ch.createdAt ||
+        null,
       unreadCount: unreadByConv.get(id) || 0,
       raw: ch,
-    });
+    };
+    if (recentCh?.lastMessage) {
+      channelItem = pickNewestLastMessage(
+        channelItem,
+        buildLastMessageFromMessage(recentCh.lastMessage, uid)
+      );
+    }
+    const cachedMsg = getNewestCachedMessage(uid, id);
+    const cachedCandidate = buildLastMessageFromMessage(cachedMsg, uid);
+    items.push(pickNewestLastMessage(channelItem, cachedCandidate));
   }
 
   items.sort((a, b) => {

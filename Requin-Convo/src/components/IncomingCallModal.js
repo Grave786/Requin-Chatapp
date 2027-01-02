@@ -1,9 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Animated, Image, Modal, Pressable, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake";
 import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../theme/theme";
 import Avatar from "./Avatar";
+
+const INCOMING_AWAKE_TAG = "requin-incoming-call";
 
 export default function IncomingCallModal({
   visible = false,
@@ -27,10 +30,18 @@ export default function IncomingCallModal({
 
   useEffect(() => {
     if (!visible) return undefined;
+    activateKeepAwakeAsync(INCOMING_AWAKE_TAG).catch(() => {});
     const timer = setTimeout(() => {
       onTimeout?.();
     }, timeoutMs);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      try {
+        deactivateKeepAwake(INCOMING_AWAKE_TAG);
+      } catch {
+        // ignore
+      }
+    };
   }, [visible, timeoutMs, onTimeout]);
 
   useEffect(() => {

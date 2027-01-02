@@ -11,15 +11,14 @@ import {
   View,
 } from "react-native";
 import { useNavigation } from "@react-navigation/native";
-import { File, Paths } from "expo-file-system";
-import * as Sharing from "expo-sharing";
 import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../theme/theme";
 import { useAlert } from "../components/AppAlert";
+import ScreenErrorBoundary from "../components/ScreenErrorBoundary";
 import { getFriendlyError } from "../api/client";
 import { fetchSharedFiles, FILES_PAGE_LIMIT } from "../api/files";
 import { getSignedFileUrl } from "../api/messages";
-import { sanitizeFileName } from "../api/upload";
+import { downloadToCache, openOrShare } from "../utils/fileOpen";
 import { getCache, setCache } from "../utils/cache";
 import {
   getSync as getPersistentSync,
@@ -341,27 +340,25 @@ export default function FilesScreen() {
         const targetUrl = url || item.url;
         if (!targetUrl) throw new Error("Download link unavailable");
 
-        const safeName = sanitizeFileName(item.fileName);
-        const destFile = new File(Paths.cache, `${Date.now()}-${safeName}`);
-        const downloaded = await File.downloadFileAsync(targetUrl, destFile, {
-          idempotent: true,
-          onProgress: ({ bytesWritten, totalBytes }) => {
-            if (totalBytes > 0) {
-              setDownloadProgress(
-                Math.min(100, Math.round((bytesWritten * 100) / totalBytes))
-              );
-            }
-          },
+        const dl = await downloadToCache(targetUrl, item.fileName, (pct) => {
+          setDownloadProgress(pct);
         });
+        if (!dl.ok || !dl.uri) {
+          if (typeof __DEV__ !== "undefined" && __DEV__) {
+            console.log("[viewer] open kind=file failed");
+          }
+          throw new Error(dl.error || "Could not open this file");
+        }
 
-        const canShare = await Sharing.isAvailableAsync();
-        if (canShare) {
-          await Sharing.shareAsync(downloaded.uri);
-        } else {
+        const shared = await openOrShare(dl.uri, item.mimeType);
+        if (typeof __DEV__ !== "undefined" && __DEV__) {
+          console.log(`[viewer] open kind=file ${shared.ok ? "ok" : "failed"}`);
+        }
+        if (!shared.ok) {
           showAlert({
             type: "info",
             title: "Downloaded",
-            message: `${safeName} saved to app cache.`,
+            message: shared.error || "Saved to app cache.",
           });
         }
       } catch (err) {
@@ -462,6 +459,7 @@ export default function FilesScreen() {
         : "No files shared yet";
 
   return (
+    <ScreenErrorBoundary title="Could not open this file">
     <View style={[styles.container, { backgroundColor: theme.background }]}>
       <ScreenHeader title="Files" />
 
@@ -629,6 +627,7 @@ export default function FilesScreen() {
         />
       )}
     </View>
+    </ScreenErrorBoundary>
   );
 }
 
