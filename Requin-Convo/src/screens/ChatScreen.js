@@ -6,7 +6,7 @@ import {
   BackHandler,
   DeviceEventEmitter,
   FlatList,
-  ImageBackground,
+  Image,
   Platform,
   Pressable,
   StyleSheet,
@@ -53,6 +53,7 @@ import ChatMenu from "../components/ChatMenu";
 import ChatThemeModal from "../components/ChatThemeModal";
 import {
   getConversationPref,
+  loadConversationPreferences,
   saveConversationPreference,
   subscribeConversationPrefs,
 } from "../state/chatPrefsStore";
@@ -1975,6 +1976,9 @@ export default function ChatScreen({ route, navigation }) {
 
   useEffect(() => {
     setConvPref(getConversationPref(type, cid));
+    loadConversationPreferences().catch((err) => {
+      console.warn("[theme] load prefs failed:", err?.message || err);
+    });
     return subscribeConversationPrefs(() => {
       setConvPref(getConversationPref(type, cid));
     });
@@ -2098,12 +2102,18 @@ export default function ChatScreen({ route, navigation }) {
 
           <View ref={listAreaRef} collapsable={false} style={styles.listArea}>
           {resolvedChatTheme.wallpaperImage ? (
-            <ImageBackground
-              source={resolvedChatTheme.wallpaperImage}
-              resizeMode="cover"
-              style={StyleSheet.absoluteFillObject}
-              pointerEvents="none"
-            >
+            <View pointerEvents="none" style={StyleSheet.absoluteFillObject}>
+              <Image
+                source={resolvedChatTheme.wallpaperImage}
+                resizeMode="cover"
+                style={StyleSheet.absoluteFillObject}
+                onError={(e) => {
+                  console.warn(
+                    "[theme] wallpaper image failed:",
+                    e?.nativeEvent?.error || "load error"
+                  );
+                }}
+              />
               <View
                 style={[
                   StyleSheet.absoluteFillObject,
@@ -2115,7 +2125,7 @@ export default function ChatScreen({ route, navigation }) {
                   },
                 ]}
               />
-            </ImageBackground>
+            </View>
           ) : null}
           <GroupCallJoinBar
             visible={
@@ -2190,6 +2200,7 @@ export default function ChatScreen({ route, navigation }) {
           ) : (
             <FlatList
               ref={listRef}
+              style={styles.listTransparent}
               inverted
               data={invertedMessages}
               keyExtractor={keyExtractor}
@@ -2511,6 +2522,7 @@ export default function ChatScreen({ route, navigation }) {
             conversationId: cid,
             theme: themePayload,
           }).catch((err) => {
+            console.warn("[theme] save failed:", err?.message || err);
             showAlert({
               type: "danger",
               title: "Could not save theme",
@@ -2536,6 +2548,10 @@ const styles = StyleSheet.create({
   listArea: {
     flex: 1,
     position: "relative",
+  },
+  listTransparent: {
+    flex: 1,
+    backgroundColor: "transparent",
   },
   listContent: {
     paddingVertical: 10,

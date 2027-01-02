@@ -131,6 +131,7 @@ export default function ChatThemeModal({
         setWallpaperId("custom");
       }
     } catch (err) {
+      console.warn("[theme] upload wallpaper failed:", err?.message || err);
       showAlert({
         type: "danger",
         title: "Upload failed",
@@ -153,6 +154,7 @@ export default function ChatThemeModal({
       setCustomWallpaperUrl("");
       if (wallpaperId === "custom") setWallpaperId("none");
     } catch (err) {
+      console.warn("[theme] remove wallpaper failed:", err?.message || err);
       showAlert({
         type: "danger",
         title: "Remove failed",
@@ -261,6 +263,12 @@ export default function ChatThemeModal({
                 source={preview.wallpaperImage}
                 resizeMode="cover"
                 style={styles.previewImg}
+                onError={(e) => {
+                  console.warn(
+                    "[theme] preview wallpaper failed:",
+                    e?.nativeEvent?.error || "load error"
+                  );
+                }}
               >
                 {renderPreviewContent()}
               </ImageBackground>
